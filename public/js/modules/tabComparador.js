@@ -7,82 +7,278 @@
  * y Préstamos Hipotecarios UVA (tasas clientes vs no clientes, requisitos, plazos y simulador).
  */
 
-import { fetchPlazosFijos, fetchComisiones, fetchPrestamos, fetchHipotecarios } from './api.js';
+import {
+  fetchPlazosFijos,
+  fetchPlazosFijosPanel,
+  fetchPlazosFijosHistorico,
+  fetchComisiones,
+  fetchPrestamos,
+  fetchHipotecarios,
+  fetchMercadoLive,
+  fetchCotizacionesLive
+} from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, debounce } from './utils.js';
+import { formatValue, formatDate, debounce, downloadBlob, escapeHtml, sanitizeUrl, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { showToast, updateFreshnessBadge } from './ui.js';
+import { maxMinLabelPlugin, registerChart, unregisterChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { tabCripto } from './tabCripto.js';
+
+/**
+ * Calcula la cuota mensual en UVAs bajo sistema francés, soportando tasa 0%.
+ * @param {number} principalUvas
+ * @param {number} tnaPct
+ * @param {number} meses
+ * @returns {number}
+ */
+export function calcCuotaUvas(principalUvas, tnaPct, meses) {
+  if (!principalUvas || principalUvas <= 0 || !meses || meses <= 0) return 0;
+  const rMensual = (Number(tnaPct || 0) / 100) / 12;
+  if (rMensual <= 0) {
+    return principalUvas / meses;
+  }
+  const factor = Math.pow(1 + rMensual, meses);
+  return factor > 1 ? principalUvas * ((rMensual * factor) / (factor - 1)) : (principalUvas / meses);
+}
+
+const UVA_SOURCE_LABELS = {
+  criptoya: 'CriptoYa (en vivo)',
+  argentinadatos: 'ArgentinaDatos (en vivo)',
+  cached: 'Caché reciente del servidor',
+  default_fallback: 'Referencia de contingencia'
+};
 
 export const tabComparador = {
   initialized: false,
+  _initPromise: null,
+  _listenersBound: false,
+  _contingencyToastShown: false,
+  _lastModalTrigger: null,
   activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'prestamos', 'cuentasRemuneradas', 'hipotecarios'
   hipoFilter: 'todos',
 
-  async init() {
+  async init(initialSubTab = null) {
+    if (initialSubTab) {
+      this.activeTab = initialSubTab;
+      appState.comparador.activeTab = initialSubTab;
+    }
+
     if (this.initialized) {
-      this.render();
+      this.applySubTabUI(this.activeTab);
+      this.updateUvaLabel();
+      this.updateHipotecariosKpis();
+      this.recalculateSimulator();
+      if (this.activeTab !== 'hipotecarios') {
+        this.render();
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (appState.comparador.pfChart) appState.comparador.pfChart.resize();
+        });
+      }
       return;
     }
-
-    const btnPf = document.getElementById('btnShowPlazosFijos');
-    const btnCom = document.getElementById('btnShowComisiones');
-    const btnPrest = document.getElementById('btnShowPrestamos');
-    const btnRem = document.getElementById('btnShowCuentasRemuneradas');
-    const btnHipo = document.getElementById('btnShowHipotecarios');
-
-    if (btnPf) btnPf.addEventListener('click', () => this.switchSubTab('plazosFijos'));
-    if (btnCom) btnCom.addEventListener('click', () => this.switchSubTab('comisiones'));
-    if (btnPrest) btnPrest.addEventListener('click', () => this.switchSubTab('prestamos'));
-    if (btnRem) btnRem.addEventListener('click', () => this.switchSubTab('cuentasRemuneradas'));
-    if (btnHipo) btnHipo.addEventListener('click', () => this.switchSubTab('hipotecarios'));
-
-    const searchInput = document.getElementById('bankSearchInput');
-    if (searchInput) {
-      searchInput.addEventListener('input', debounce(() => this.render(), 150));
+    if (this._initPromise) {
+      this.applySubTabUI(this.activeTab);
+      return this._initPromise;
     }
 
-    // Eventos del Simulador Hipotecario
-    const hipoPropiedadInput = document.getElementById('hipoValorPropiedad');
-    const hipoLtvSelect = document.getElementById('hipoLtvSelect');
-    const hipoPlazoSelect = document.getElementById('hipoPlazoSelect');
-    const hipoCondicionSelect = document.getElementById('hipoCondicionSelect');
+    this._initPromise = (async () => {
+      if (!this._listenersBound) {
+        const btnPf = document.getElementById('btnShowPlazosFijos');
+        const btnCom = document.getElementById('btnShowComisiones');
+        const btnPrest = document.getElementById('btnShowPrestamos');
+        const btnRem = document.getElementById('btnShowCuentasRemuneradas');
+        const btnHipo = document.getElementById('btnShowHipotecarios');
 
-    if (hipoPropiedadInput) hipoPropiedadInput.addEventListener('input', debounce(() => this.recalculateSimulator(), 100));
-    if (hipoLtvSelect) hipoLtvSelect.addEventListener('change', () => this.recalculateSimulator());
-    if (hipoPlazoSelect) hipoPlazoSelect.addEventListener('change', () => this.recalculateSimulator());
-    if (hipoCondicionSelect) hipoCondicionSelect.addEventListener('change', () => this.recalculateSimulator());
+        if (btnPf) btnPf.addEventListener('click', () => this.switchSubTab('plazosFijos'));
+        if (btnCom) btnCom.addEventListener('click', () => this.switchSubTab('comisiones'));
+        if (btnPrest) btnPrest.addEventListener('click', () => this.switchSubTab('prestamos'));
+        if (btnRem) btnRem.addEventListener('click', () => this.switchSubTab('cuentasRemuneradas'));
+        if (btnHipo) btnHipo.addEventListener('click', () => this.switchSubTab('hipotecarios'));
 
-    // Filtros rápidos de la tabla hipotecaria
-    const filterContainer = document.getElementById('hipoTableFilters');
-    if (filterContainer) {
-      filterContainer.addEventListener('click', (e) => {
-        const btn = e.target.closest('.range-btn');
-        if (!btn) return;
-        filterContainer.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        this.hipoFilter = btn.getAttribute('data-filter') || 'todos';
-        this.renderHipotecarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
-      });
-    }
+        const searchInput = document.getElementById('bankSearchInput');
+        const clearSearchBtn = document.getElementById('clearBankSearchBtn');
+        if (searchInput) {
+          searchInput.addEventListener('input', debounce(() => {
+            if (clearSearchBtn) clearSearchBtn.classList.toggle('hidden', searchInput.value.length === 0);
+            this.render();
+          }, 150));
+        }
+        if (clearSearchBtn) {
+          clearSearchBtn.addEventListener('click', () => {
+            if (searchInput) {
+              searchInput.value = '';
+              searchInput.focus();
+            }
+            clearSearchBtn.classList.add('hidden');
+            this.render();
+          });
+        }
 
-    // Modal de requisitos
-    const btnCloseModal = document.getElementById('btnCloseHipoModal');
-    const modal = document.getElementById('hipoRequisitosModal');
-    if (btnCloseModal && modal) {
-      btnCloseModal.addEventListener('click', () => modal.classList.add('hidden'));
-      modal.addEventListener('click', (e) => {
-        if (e.target === modal) modal.classList.add('hidden');
-      });
-    }
+        // Eventos del Simulador Hipotecario
+        const hipoPropiedadInput = document.getElementById('hipoValorPropiedad');
+        const hipoLtvSelect = document.getElementById('hipoLtvSelect');
+        const hipoPlazoSelect = document.getElementById('hipoPlazoSelect');
+        const hipoCondicionSelect = document.getElementById('hipoCondicionSelect');
 
-    await this.fetchData();
-    this.recalculateSimulator();
-    this.initialized = true;
+        if (hipoPropiedadInput) hipoPropiedadInput.addEventListener('input', debounce(() => this.recalculateSimulator(), 100));
+        if (hipoLtvSelect) hipoLtvSelect.addEventListener('change', () => this.recalculateSimulator());
+        if (hipoPlazoSelect) hipoPlazoSelect.addEventListener('change', () => this.recalculateSimulator());
+        if (hipoCondicionSelect) hipoCondicionSelect.addEventListener('change', () => this.recalculateSimulator());
+
+        // Filtros rápidos y destino de la tabla hipotecaria
+        const filterContainer = document.getElementById('hipoTableFilters');
+        if (filterContainer) {
+          filterContainer.addEventListener('click', (e) => {
+            const btn = e.target.closest('.range-btn');
+            if (!btn) return;
+            filterContainer.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            this.hipoFilter = btn.getAttribute('data-filter') || 'todos';
+            this.renderHipotecarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+          });
+        }
+
+        const hipoDestinoSelect = document.getElementById('hipoDestinoSelect');
+        if (hipoDestinoSelect) {
+          hipoDestinoSelect.addEventListener('change', () => {
+            appState.comparador.hipoDestinoFilter = hipoDestinoSelect.value || 'todos';
+            this.renderHipotecarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+          });
+        }
+
+        // Controles de Plazos Fijos: histórico, rangos, modo y simulador
+        const pfHistRanges = document.getElementById('pfHistRanges');
+        if (pfHistRanges) {
+          pfHistRanges.addEventListener('click', (e) => {
+            const btn = e.target.closest('.range-btn');
+            if (!btn) return;
+            pfHistRanges.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            const daysAttr = btn.getAttribute('data-days');
+            appState.comparador.pfChartRange = daysAttr === 'all' ? 'all' : parseInt(daysAttr, 10);
+            this.renderPlazosFijosHistoricoChart();
+          });
+        }
+
+        const btnPfModeTasas = document.getElementById('btnPfModeTasas');
+        const btnPfModeReal = document.getElementById('btnPfModeReal');
+        if (btnPfModeTasas) btnPfModeTasas.addEventListener('click', () => this.switchPfChartMode('tasas'));
+        if (btnPfModeReal) btnPfModeReal.addEventListener('click', () => this.switchPfChartMode('real'));
+
+        ['chkPf30d', 'chkPfBadlar', 'chkPfTamar'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener('change', () => this.renderPlazosFijosHistoricoChart());
+        });
+
+        const exportPfCsvBtn = document.getElementById('exportPfHistCsvBtn');
+        if (exportPfCsvBtn) exportPfCsvBtn.addEventListener('click', () => this.exportPlazosFijosHistCsv());
+
+        const btnDownloadPf = document.getElementById('btnDownloadPfChart');
+        if (btnDownloadPf) {
+          btnDownloadPf.addEventListener('click', () => {
+            downloadChartPNG(appState.comparador.pfChart, `plazos_fijos_${appState.comparador.pfChartMode}.png`);
+          });
+        }
+
+        const pfSimCapital = document.getElementById('pfSimCapital');
+        const pfSimPlazo = document.getElementById('pfSimPlazo');
+        const pfSimPerfil = document.getElementById('pfSimPerfil');
+        const reRenderPf = () => this.renderPlazosFijos(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+        if (pfSimCapital) pfSimCapital.addEventListener('input', debounce(reRenderPf, 100));
+        if (pfSimPlazo) pfSimPlazo.addEventListener('change', reRenderPf);
+        if (pfSimPerfil) pfSimPerfil.addEventListener('change', reRenderPf);
+
+        const btnPfTrad = document.getElementById('btnPfTablaTradicional');
+        const btnPfUva = document.getElementById('btnPfTablaUva');
+        if (btnPfTrad) btnPfTrad.addEventListener('click', () => this.switchPfTableMode('tradicional'));
+        if (btnPfUva) btnPfUva.addEventListener('click', () => this.switchPfTableMode('uva'));
+
+        // Delegación única para botones "Requisitos" en tabla hipotecaria
+        const hipoTbody = document.getElementById('hipotecariosTableBody');
+        if (hipoTbody) {
+          hipoTbody.addEventListener('click', (e) => {
+            const btn = e.target.closest('.btn-ver-requisitos');
+            if (!btn) return;
+            this._lastModalTrigger = btn;
+            const id = btn.getAttribute('data-id');
+            this.showHipotecarioModal(id);
+          });
+        }
+
+        // Delegación única de ordenamiento por columnas en todas las tablas del comparador
+        const tableSortConfigs = [
+          { tableId: 'plazosFijosTable', tabKey: 'plazosFijos', defaultKey: 'tna', defaultDir: 'desc' },
+          { tableId: 'comisionesTable', tabKey: 'comisiones', defaultKey: 'mensual', defaultDir: 'asc' },
+          { tableId: 'prestamosTable', tabKey: 'prestamos', defaultKey: 'tna', defaultDir: 'asc' },
+          { tableId: 'cuentasRemuneradasTable', tabKey: 'cuentasRemuneradas', defaultKey: 'apy', defaultDir: 'desc' },
+          { tableId: 'hipotecariosTable', tabKey: 'hipotecarios', defaultKey: 'tnaClientes', defaultDir: 'asc' }
+        ];
+
+        tableSortConfigs.forEach(({ tableId, tabKey, defaultKey, defaultDir }) => {
+          const table = document.getElementById(tableId);
+          const thead = table?.querySelector('thead');
+          if (!thead) return;
+          thead.addEventListener('click', (e) => {
+            const th = e.target.closest('th[data-sort-key]');
+            if (!th) return;
+            const key = th.getAttribute('data-sort-key');
+            const prev = appState.comparador.sortState[tabKey] || { key: defaultKey, dir: defaultDir };
+            const nextDir = (prev.key === key && prev.dir === 'desc') ? 'asc' : (prev.key === key && prev.dir === 'asc' ? 'desc' : (key === 'entidad' || key === 'nombre' || key === 'producto' || key === 'canal' ? 'asc' : 'desc'));
+            appState.comparador.sortState[tabKey] = { key, dir: nextDir };
+
+            thead.querySelectorAll('th[data-sort-key]').forEach(col => {
+              const colKey = col.getAttribute('data-sort-key');
+              col.setAttribute('aria-sort', colKey === key ? (nextDir === 'asc' ? 'ascending' : 'descending') : 'none');
+            });
+
+            this.render();
+          });
+        });
+
+        // Modal de requisitos + accesibilidad Escape / restauración de foco
+        const btnCloseModal = document.getElementById('btnCloseHipoModal');
+        const modal = document.getElementById('hipoRequisitosModal');
+        if (btnCloseModal && modal) {
+          btnCloseModal.addEventListener('click', () => this.closeHipotecarioModal());
+          modal.addEventListener('click', (e) => {
+            if (e.target === modal) this.closeHipotecarioModal();
+          });
+          document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
+              this.closeHipotecarioModal();
+            }
+          });
+        }
+
+        this._listenersBound = true;
+      }
+
+      this.applySubTabUI(this.activeTab);
+      await this.fetchData();
+      this.applySubTabUI(this.activeTab);
+      this.updateUvaLabel();
+      this.updateHipotecariosKpis();
+      this.recalculateSimulator({ skipTable: true });
+      this.initialized = true;
+    })().finally(() => {
+      this._initPromise = null;
+    });
+
+    return this._initPromise;
   },
 
-  switchSubTab(tab) {
-    this.activeTab = tab;
-    appState.comparador.activeTab = tab;
+  async forceRefresh() {
+    clientCache.delete('transparencia_comparador');
+    clientCache.delete('plazos_fijos_historico');
+    await this.fetchData({ forceRefresh: true });
+    this.updateUvaLabel();
+    this.updateHipotecariosKpis();
+    this.recalculateSimulator({ skipTable: true });
+    showToast('Datos del comparador y tasas actualizados.', 'success');
+  },
 
+  applySubTabUI(tab) {
     const tabs = ['plazosFijos', 'comisiones', 'prestamos', 'cuentasRemuneradas', 'hipotecarios'];
     const tabBtns = {
       plazosFijos: document.getElementById('btnShowPlazosFijos'),
@@ -103,94 +299,245 @@ export const tabComparador = {
         if (view) view.classList.add('hidden');
       }
     });
+  },
 
+  switchSubTab(tab) {
+    this.activeTab = tab;
+    appState.comparador.activeTab = tab;
+    this.applySubTabUI(tab);
     this.render();
   },
 
-  async fetchData() {
-    const cached = clientCache.get('transparencia_comparador');
+  updateUvaLabel() {
+    const labelEl = document.getElementById('hipoValorUvaLabel');
+    if (!labelEl) return;
+    const uva = Number(appState.comparador.valorUva) || 2196.12;
+    const src = appState.comparador.uvaSource || 'default_fallback';
+    const srcText = UVA_SOURCE_LABELS[src] || src;
+    labelEl.textContent = `$${formatValue(uva)}`;
+    labelEl.title = `Fuente UVA: ${srcText}`;
+  },
+
+  closeHipotecarioModal() {
+    const modal = document.getElementById('hipoRequisitosModal');
+    if (modal) modal.classList.add('hidden');
+    if (this._lastModalTrigger && typeof this._lastModalTrigger.focus === 'function') {
+      this._lastModalTrigger.focus();
+      this._lastModalTrigger = null;
+    }
+  },
+
+  async fetchData({ forceRefresh = false } = {}) {
+    const cached = !forceRefresh ? clientCache.get('transparencia_comparador') : null;
     if (cached) {
       appState.comparador.plazosFijos = cached.plazosFijos || [];
+      appState.comparador.plazosFijosPrecancelables = cached.plazosFijosPrecancelables || [];
+      appState.comparador.plazosFijosReferencias = cached.plazosFijosReferencias || null;
+      appState.comparador.plazosFijosSource = cached.plazosFijosSource || 'argentinadatos';
       appState.comparador.comisiones = cached.comisiones || [];
       appState.comparador.prestamos = cached.prestamos || [];
       appState.comparador.hipotecarios = cached.hipotecarios || [];
+      appState.comparador.hipoResumen = cached.hipoResumen || null;
+      appState.comparador.hipoDataSource = cached.hipoDataSource || 'default_fallback';
+      appState.comparador.hipoFechaDDJJ = cached.hipoFechaDDJJ || null;
+      appState.comparador.hipoTotalLineasUva = cached.hipoTotalLineasUva || 0;
       appState.comparador.valorUva = cached.valorUva || 2196.12;
+      appState.comparador.uvaSource = cached.uvaSource || 'default_fallback';
+      this.updateUvaLabel();
+      this.updateHipotecariosKpis();
       this.render();
+      this.ensurePlazosFijosHistorico({ forceRefresh: false });
       return;
     }
 
     const loader = document.getElementById('loadingComparadorOverlay');
     if (loader) loader.classList.remove('hidden');
 
-    // 1. Plazos Fijos
-    try {
-      const pfData = await fetchPlazosFijos();
-      const rawList = pfData.results || pfData.data || pfData;
-      if (Array.isArray(rawList) && rawList.length > 0) {
-        appState.comparador.plazosFijos = rawList;
-      } else {
-        throw new Error('Datos vacíos de plazos fijos');
+    const needMep = !(appState.dolares?.live?.mep > 0) || forceRefresh;
+    const [pfPanelRes, comRes, prestRes, hipoRes, pfHistRes, mepRes] = await Promise.allSettled([
+      fetchPlazosFijosPanel({ forceRefresh }),
+      fetchComisiones({ forceRefresh }),
+      fetchPrestamos({ forceRefresh }),
+      fetchHipotecarios({ forceRefresh }),
+      fetchPlazosFijosHistorico({ forceRefresh }),
+      ...(needMep ? [fetchCotizacionesLive({ forceRefresh }).catch(() => fetchMercadoLive('mep', { forceRefresh }))] : [])
+    ]);
+
+    let usedContingency = false;
+
+    // 1. Plazos Fijos (panel consolidado 33 bancos + UVA precancelable; fallback a BCRA Transparencia)
+    if (pfPanelRes.status === 'fulfilled' && Array.isArray(pfPanelRes.value?.tradicionales) && pfPanelRes.value.tradicionales.length > 0) {
+      appState.comparador.plazosFijos = pfPanelRes.value.tradicionales;
+      appState.comparador.plazosFijosPrecancelables = pfPanelRes.value.precancelablesUva || [];
+      appState.comparador.plazosFijosReferencias = pfPanelRes.value.referencias || null;
+      appState.comparador.plazosFijosSource = pfPanelRes.value.source || 'argentinadatos';
+    } else {
+      try {
+        const legacyPf = await fetchPlazosFijos({ forceRefresh });
+        const rawList = legacyPf?.results || legacyPf?.data || legacyPf;
+        if (Array.isArray(rawList) && rawList.length > 0) {
+          appState.comparador.plazosFijos = rawList;
+          appState.comparador.plazosFijosSource = 'bcra_legacy';
+        } else {
+          usedContingency = true;
+          appState.comparador.plazosFijos = this.getMockPlazosFijos();
+        }
+      } catch (err) {
+        console.warn('Usando contingencia para plazos fijos del comparador:', err?.message);
+        usedContingency = true;
+        appState.comparador.plazosFijos = this.getMockPlazosFijos();
       }
-    } catch (e) {
-      console.warn('Usando contingencia para plazos fijos del comparador:', e.message);
-      appState.comparador.plazosFijos = this.getMockPlazosFijos();
+    }
+
+    // 1b. Histórico de Plazos Fijos
+    if (pfHistRes.status === 'fulfilled' && Array.isArray(pfHistRes.value?.diario)) {
+      appState.comparador.plazosFijosHistorico = {
+        diario: pfHistRes.value.diario,
+        mensualVsInflacion: pfHistRes.value.mensualVsInflacion || [],
+        resumen: pfHistRes.value.resumen || null
+      };
+      clientCache.set('plazos_fijos_historico', appState.comparador.plazosFijosHistorico, 15 * 60 * 1000);
     }
 
     // 2. Comisiones
-    try {
-      const comData = await fetchComisiones();
-      const rawList = comData.results || comData.data || comData;
+    if (comRes.status === 'fulfilled') {
+      const rawList = comRes.value?.results || comRes.value?.data || comRes.value;
       if (Array.isArray(rawList) && rawList.length > 0) {
         appState.comparador.comisiones = rawList;
       } else {
-        throw new Error('Datos vacíos de comisiones');
+        usedContingency = true;
+        appState.comparador.comisiones = this.getMockComisiones();
       }
-    } catch (e) {
-      console.warn('Usando contingencia para comisiones bancarias:', e.message);
+    } else {
+      console.warn('Usando contingencia para comisiones bancarias:', comRes.reason?.message);
+      usedContingency = true;
       appState.comparador.comisiones = this.getMockComisiones();
     }
 
-    // 3. Préstamos
-    try {
-      const prestData = await fetchPrestamos();
-      const rawList = prestData.results || prestData.data || prestData;
+    // 3. Préstamos Personales
+    if (prestRes.status === 'fulfilled') {
+      const rawList = prestRes.value?.results || prestRes.value?.data || prestRes.value;
       if (Array.isArray(rawList) && rawList.length > 0) {
         appState.comparador.prestamos = rawList;
       } else {
-        throw new Error('Datos vacíos de préstamos');
+        usedContingency = true;
+        appState.comparador.prestamos = this.getMockPrestamos();
       }
-    } catch (e) {
-      console.warn('Usando contingencia para préstamos personales:', e.message);
+    } else {
+      console.warn('Usando contingencia para préstamos personales:', prestRes.reason?.message);
+      usedContingency = true;
       appState.comparador.prestamos = this.getMockPrestamos();
     }
 
-    // 4. Préstamos Hipotecarios UVA
-    try {
-      const hipoData = await fetchHipotecarios();
-      const rawList = hipoData.results || hipoData.data || hipoData;
+    // 4. Préstamos Hipotecarios UVA (BCRA Transparencia en vivo + UVA live)
+    if (hipoRes.status === 'fulfilled') {
+      const hipoData = hipoRes.value;
+      const rawList = hipoData?.results || hipoData?.data || hipoData;
       if (Array.isArray(rawList) && rawList.length > 0) {
         appState.comparador.hipotecarios = rawList;
-        if (hipoData.valorUvaReferencia) {
-          appState.comparador.valorUva = hipoData.valorUvaReferencia;
+        if (hipoData?.valorUvaReferencia) {
+          appState.comparador.valorUva = Number(hipoData.valorUvaReferencia) || 2196.12;
         }
+        appState.comparador.uvaSource = hipoData?.uvaSource || 'default_fallback';
+        appState.comparador.hipoResumen = hipoData?.resumenMercado || null;
+        appState.comparador.hipoDataSource = hipoData?.dataSource || 'curated_fallback';
+        appState.comparador.hipoFechaDDJJ = hipoData?.fechaUltimaDDJJ || null;
+        appState.comparador.hipoTotalLineasUva = hipoData?.totalLineasUva || rawList.length;
       } else {
-        throw new Error('Datos vacíos de hipotecarios');
+        usedContingency = true;
+        appState.comparador.hipotecarios = this.getMockHipotecarios();
+        appState.comparador.uvaSource = 'default_fallback';
+        appState.comparador.hipoDataSource = 'curated_fallback';
       }
-    } catch (e) {
-      console.warn('Usando contingencia para préstamos hipotecarios UVA:', e.message);
+    } else {
+      console.warn('Usando contingencia para préstamos hipotecarios UVA:', hipoRes.reason?.message);
+      usedContingency = true;
       appState.comparador.hipotecarios = this.getMockHipotecarios();
+      appState.comparador.uvaSource = 'default_fallback';
+      appState.comparador.hipoDataSource = 'curated_fallback';
+    }
+
+    // 5. MEP en vivo para simulador hipotecario si se entró directo sin visitar Dólares
+    if (needMep && mepRes && mepRes.status === 'fulfilled') {
+      const rawMep = mepRes.value;
+      let parsedMep = 0;
+      if (rawMep?.live?.mep > 0) {
+        parsedMep = Number(rawMep.live.mep);
+      } else if (Array.isArray(rawMep) && rawMep.length > 0) {
+        const prices = rawMep
+          .map(r => parseFloat(r?.MEP_mark || r?.MEP_close || r?.mark || r?.close || r?.price || r?.valor || 0))
+          .filter(v => !isNaN(v) && v > 0)
+          .sort((a, b) => a - b);
+        if (prices.length > 0) {
+          parsedMep = prices[Math.floor(prices.length / 2)];
+        }
+      } else if (rawMep && typeof rawMep === 'object') {
+        parsedMep = parseFloat(rawMep.MEP_mark || rawMep.MEP_close || rawMep.price || rawMep.valor || rawMep.close || 0);
+      }
+      if (parsedMep > 0) {
+        appState.dolares.live.mep = parsedMep;
+      }
     }
 
     clientCache.set('transparencia_comparador', {
       plazosFijos: appState.comparador.plazosFijos,
+      plazosFijosPrecancelables: appState.comparador.plazosFijosPrecancelables,
+      plazosFijosReferencias: appState.comparador.plazosFijosReferencias,
+      plazosFijosSource: appState.comparador.plazosFijosSource,
       comisiones: appState.comparador.comisiones,
       prestamos: appState.comparador.prestamos,
       hipotecarios: appState.comparador.hipotecarios,
-      valorUva: appState.comparador.valorUva
+      hipoResumen: appState.comparador.hipoResumen,
+      hipoDataSource: appState.comparador.hipoDataSource,
+      hipoFechaDDJJ: appState.comparador.hipoFechaDDJJ,
+      hipoTotalLineasUva: appState.comparador.hipoTotalLineasUva,
+      valorUva: appState.comparador.valorUva,
+      uvaSource: appState.comparador.uvaSource
     }, 5 * 60 * 1000);
 
     if (loader) loader.classList.add('hidden');
+    this.updateUvaLabel();
+    this.updateHipotecariosKpis();
+    updateFreshnessBadge(
+      usedContingency ? 'Comparador • Valores de referencia parciales' : 'Comparador • Transparencia BCRA en vivo',
+      usedContingency
+    );
+
+    if (usedContingency && !this._contingencyToastShown) {
+      this._contingencyToastShown = true;
+      showToast('Algunas tasas muestran valores de referencia por contingencia del BCRA.', 'warning');
+    }
     this.render();
+  },
+
+  async ensurePlazosFijosHistorico({ forceRefresh = false } = {}) {
+    if (!forceRefresh && appState.comparador.plazosFijosHistorico?.diario?.length > 0) {
+      this.renderPlazosFijosKpis();
+      this.renderPlazosFijosHistoricoChart();
+      return;
+    }
+    const cached = !forceRefresh ? clientCache.get('plazos_fijos_historico') : null;
+    if (cached && cached.diario?.length > 0) {
+      appState.comparador.plazosFijosHistorico = cached;
+      this.renderPlazosFijosKpis();
+      this.renderPlazosFijosHistoricoChart();
+      return;
+    }
+    try {
+      const res = await fetchPlazosFijosHistorico({ forceRefresh });
+      if (res && Array.isArray(res.diario)) {
+        appState.comparador.plazosFijosHistorico = {
+          diario: res.diario,
+          mensualVsInflacion: res.mensualVsInflacion || [],
+          resumen: res.resumen || null
+        };
+        clientCache.set('plazos_fijos_historico', appState.comparador.plazosFijosHistorico, 15 * 60 * 1000);
+        this.renderPlazosFijosKpis();
+        this.renderPlazosFijosHistoricoChart();
+      }
+    } catch (err) {
+      console.warn('[Plazos Fijos Histórico] Error cargando serie histórica:', err.message);
+    }
   },
 
   render() {
@@ -210,39 +557,430 @@ export const tabComparador = {
     }
   },
 
+  switchPfChartMode(mode) {
+    appState.comparador.pfChartMode = mode === 'real' ? 'real' : 'tasas';
+    const btnTasas = document.getElementById('btnPfModeTasas');
+    const btnReal = document.getElementById('btnPfModeReal');
+    const seriesSel = document.getElementById('pfSeriesSelector');
+
+    if (btnTasas) {
+      btnTasas.classList.toggle('active', appState.comparador.pfChartMode === 'tasas');
+      btnTasas.classList.toggle('btn-primary', appState.comparador.pfChartMode === 'tasas');
+      btnTasas.classList.toggle('btn-secondary', appState.comparador.pfChartMode !== 'tasas');
+    }
+    if (btnReal) {
+      btnReal.classList.toggle('active', appState.comparador.pfChartMode === 'real');
+      btnReal.classList.toggle('btn-primary', appState.comparador.pfChartMode === 'real');
+      btnReal.classList.toggle('btn-secondary', appState.comparador.pfChartMode !== 'real');
+    }
+    if (seriesSel) {
+      seriesSel.classList.toggle('hidden', appState.comparador.pfChartMode !== 'tasas');
+    }
+    this.renderPlazosFijosHistoricoChart();
+  },
+
+  switchPfTableMode(mode) {
+    appState.comparador.plazosFijosSubMode = mode === 'uva' ? 'uva' : 'tradicional';
+    const btnTrad = document.getElementById('btnPfTablaTradicional');
+    const btnUva = document.getElementById('btnPfTablaUva');
+    const wrapTrad = document.getElementById('pfTradicionalTableWrapper');
+    const wrapUva = document.getElementById('pfUvaTableWrapper');
+    const isUva = appState.comparador.plazosFijosSubMode === 'uva';
+
+    if (btnTrad) btnTrad.classList.toggle('active', !isUva);
+    if (btnUva) btnUva.classList.toggle('active', isUva);
+    if (wrapTrad) wrapTrad.classList.toggle('hidden', isUva);
+    if (wrapUva) wrapUva.classList.toggle('hidden', !isUva);
+
+    const filterText = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
+    if (isUva) {
+      this.renderPlazosFijosUva(filterText);
+    } else {
+      this.renderPlazosFijos(filterText);
+    }
+  },
+
+  renderPlazosFijosKpis() {
+    const ref = appState.comparador.plazosFijosReferencias || {};
+    const histRes = appState.comparador.plazosFijosHistorico?.resumen || {};
+    const list = appState.comparador.plazosFijos || [];
+
+    const pf30d = Number(histRes.ultimoPf30d || ref.depositos30d || 0);
+    const fecha30d = histRes.fechaPf30d || ref.fechaDepositos30d || '';
+    const tem30d = pf30d > 0 ? ((pf30d * 30) / 365).toFixed(2) : '0.00';
+
+    const elProm = document.getElementById('pfKpiPromedio30d');
+    const elPromSub = document.getElementById('pfKpiPromedio30dSub');
+    if (elProm) elProm.textContent = pf30d > 0 ? `${pf30d.toFixed(2)}% TNA` : '-';
+    if (elPromSub) elPromSub.textContent = fecha30d ? `TEM ${tem30d}% • BCRA al ${formatDate(fecha30d)}` : `TEM ${tem30d}% (30 días)`;
+
+    const bestBank = list.reduce((best, b) => {
+      const t = parseFloat(b.tna || b.tnaClientes || b.tasaEfectivaAnualMinima || 0);
+      if (!best || t > best.tna) return { tna: t, entidad: b.entidad || b.descripcionEntidad || 'Entidad' };
+      return best;
+    }, null);
+
+    const elBest = document.getElementById('pfKpiMejorBanco');
+    const elBestSub = document.getElementById('pfKpiMejorBancoSub');
+    if (elBest) elBest.textContent = bestBank && bestBank.tna > 0 ? `${bestBank.tna.toFixed(2)}% TNA` : '-';
+    if (elBestSub) elBestSub.textContent = bestBank ? `${bestBank.entidad} (${list.length} entidades)` : 'Sin entidades';
+
+    const badlar = Number(histRes.ultimoBadlar || ref.badlar || 0);
+    const tamar = Number(histRes.ultimoTamar || ref.tamar || 0);
+    const elBT = document.getElementById('pfKpiBadlarTamar');
+    const elBTSub = document.getElementById('pfKpiBadlarTamarSub');
+    if (elBT) elBT.textContent = badlar > 0 ? `${badlar.toFixed(2)}%` : '-';
+    if (elBTSub) elBTSub.textContent = tamar > 0 ? `BADLAR • TAMAR: ${tamar.toFixed(2)}%` : 'Tasas mayoristas BCRA';
+
+    const tasaReal = histRes.tasaRealMensual;
+    const elReal = document.getElementById('pfKpiTasaReal');
+    const elRealSub = document.getElementById('pfKpiTasaRealSub');
+    if (elReal) {
+      if (tasaReal !== null && tasaReal !== undefined) {
+        const sign = tasaReal >= 0 ? '+' : '';
+        elReal.textContent = `${sign}${Number(tasaReal).toFixed(2)}%`;
+        elReal.classList.toggle('text-success', tasaReal >= 0);
+        elReal.classList.toggle('text-danger', tasaReal < 0);
+      } else {
+        elReal.textContent = '-';
+      }
+    }
+    if (elRealSub) {
+      elRealSub.textContent = (histRes.ultimaInflacion !== null && histRes.ultimaInflacion !== undefined)
+        ? `IPC ${histRes.periodoInflacion || ''}: ${Number(histRes.ultimaInflacion).toFixed(2)}% mensual`
+        : 'TEM vs. inflación mensual';
+    }
+  },
+
+  renderPlazosFijosHistoricoChart() {
+    const canvas = document.getElementById('plazosFijosHistChart');
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    const hist = appState.comparador.plazosFijosHistorico || { diario: [], mensualVsInflacion: [] };
+    const mode = appState.comparador.pfChartMode || 'tasas';
+    const range = appState.comparador.pfChartRange || 365;
+    const isDark = Boolean(document.body?.classList?.contains('dark-theme'));
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+
+    let labels = [];
+    let datasets = [];
+    let chartType = 'line';
+
+    if (mode === 'real') {
+      chartType = 'bar';
+      let rows = hist.mensualVsInflacion || [];
+      if (typeof range === 'number') {
+        const maxMonths = Math.max(3, Math.round(range / 30));
+        rows = rows.slice(-maxMonths);
+      }
+      labels = rows.map(r => r.periodo);
+      datasets = [
+        {
+          label: 'Plazo Fijo (TEM %)',
+          data: rows.map(r => r.tem),
+          backgroundColor: isDark ? 'rgba(48, 209, 88, 0.72)' : 'rgba(22, 163, 74, 0.72)',
+          borderColor: isDark ? '#30d158' : '#16a34a',
+          borderWidth: 1,
+          borderRadius: 4,
+          order: 2
+        },
+        {
+          label: 'Inflación Mensual (IPC %)',
+          data: rows.map(r => r.inflacionMensual),
+          backgroundColor: isDark ? 'rgba(244, 63, 94, 0.68)' : 'rgba(225, 29, 72, 0.68)',
+          borderColor: isDark ? '#f43f5e' : '#e11d48',
+          borderWidth: 1,
+          borderRadius: 4,
+          order: 3
+        },
+        {
+          label: 'Tasa Real Mensual (%)',
+          data: rows.map(r => r.tasaRealMensual),
+          type: 'line',
+          borderColor: isDark ? '#ffd60a' : '#d97706',
+          backgroundColor: 'transparent',
+          borderWidth: 2.5,
+          pointRadius: rows.length > 60 ? 0 : 3,
+          tension: 0.25,
+          order: 1
+        }
+      ];
+    } else {
+      let rows = hist.diario || [];
+      if (typeof range === 'number' && rows.length > 0) {
+        const latestDate = rows[rows.length - 1].fecha || getTodayIsoLocal();
+        const cutoff = shiftIsoDateDays(latestDate, -range);
+        rows = rows.filter(r => r.fecha >= cutoff);
+      }
+      // Submuestreo suave en series multi-año (>1200 días) para mantener render instantáneo
+      if (rows.length > 1200) {
+        const step = Math.ceil(rows.length / 900);
+        const sampled = [];
+        for (let i = 0; i < rows.length; i += step) sampled.push(rows[i]);
+        if (sampled[sampled.length - 1] !== rows[rows.length - 1]) sampled.push(rows[rows.length - 1]);
+        rows = sampled;
+      }
+
+      const showPf = document.getElementById('chkPf30d')?.checked !== false;
+      const showBadlar = document.getElementById('chkPfBadlar')?.checked !== false;
+      const showTamar = document.getElementById('chkPfTamar')?.checked !== false;
+      const large = rows.length > LARGE_DATASET_THRESHOLD;
+
+      labels = rows.map(r => formatDate(r.fecha));
+      if (showPf) {
+        datasets.push({
+          label: 'Plazo Fijo 30 días (TNA %)',
+          data: rows.map(r => r.pf30d),
+          borderColor: isDark ? '#ffd60a' : '#d97706',
+          backgroundColor: isDark ? 'rgba(255, 214, 10, 0.1)' : 'rgba(217, 119, 6, 0.1)',
+          borderWidth: 2.5,
+          pointRadius: large ? 0 : 1.5,
+          fill: true,
+          spanGaps: true,
+          tension: 0.2
+        });
+      }
+      if (showBadlar) {
+        datasets.push({
+          label: 'BADLAR Bancos Privados (%)',
+          data: rows.map(r => r.badlar),
+          borderColor: isDark ? '#00f0ff' : '#0284c7',
+          backgroundColor: 'transparent',
+          borderWidth: 2,
+          pointRadius: 0,
+          spanGaps: true,
+          tension: 0.2
+        });
+      }
+      if (showTamar) {
+        datasets.push({
+          label: 'TAMAR Bancos Privados (%)',
+          data: rows.map(r => r.tamar),
+          borderColor: isDark ? '#bf5af2' : '#9333ea',
+          backgroundColor: 'transparent',
+          borderWidth: 2,
+          borderDash: [5, 3],
+          pointRadius: 0,
+          spanGaps: true,
+          tension: 0.2
+        });
+      }
+    }
+
+    if (appState.comparador.pfChart && appState.comparador.pfChart.config.type !== chartType) {
+      unregisterChart(appState.comparador.pfChart);
+      appState.comparador.pfChart = null;
+    }
+
+    if (appState.comparador.pfChart) {
+      appState.comparador.pfChart.data.labels = labels;
+      appState.comparador.pfChart.data.datasets = datasets;
+      appState.comparador.pfChart.options.scales.x.ticks.color = textColor;
+      appState.comparador.pfChart.options.scales.x.grid.color = gridColor;
+      appState.comparador.pfChart.options.scales.y.ticks.color = textColor;
+      appState.comparador.pfChart.options.scales.y.grid.color = gridColor;
+      appState.comparador.pfChart.update('none');
+      return;
+    }
+
+    const ctx = canvas.getContext('2d');
+    appState.comparador.pfChart = new Chart(ctx, {
+      type: chartType,
+      data: { labels, datasets },
+      plugins: [maxMinLabelPlugin],
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            display: true,
+            labels: { color: textColor, usePointStyle: true, boxWidth: 8 }
+          },
+          tooltip: {
+            callbacks: {
+              label: (ctxItem) => {
+                const v = ctxItem.parsed?.y;
+                if (v === null || v === undefined || isNaN(v)) return null;
+                return `${ctxItem.dataset.label}: ${Number(v).toFixed(2)}%`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { color: gridColor },
+            ticks: { color: textColor, maxTicksLimit: 10, font: { size: 11 } }
+          },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { size: 11 },
+              callback: (val) => `${Number(val).toFixed(1)}%`
+            }
+          }
+        }
+      }
+    });
+    registerChart(appState.comparador.pfChart);
+  },
+
+  exportPlazosFijosHistCsv() {
+    const hist = appState.comparador.plazosFijosHistorico || { diario: [], mensualVsInflacion: [] };
+    const mode = appState.comparador.pfChartMode || 'tasas';
+    if (mode === 'real') {
+      const rows = hist.mensualVsInflacion || [];
+      if (rows.length === 0) {
+        showToast('No hay datos históricos mensuales para exportar.', 'warning');
+        return;
+      }
+      const csv = [
+        'Periodo,TNA Promedio %,TEM 30d %,Inflacion Mensual %,Tasa Real Mensual %',
+        ...rows.map(r => `${r.periodo},${r.tnaPromedio},${r.tem},${r.inflacionMensual},${r.tasaRealMensual}`)
+      ].join('\n');
+      downloadBlob(csv, 'plazos_fijos_vs_inflacion.csv', 'text/csv;charset=utf-8;');
+      showToast('CSV de Plazo Fijo vs. Inflación descargado.', 'success');
+      return;
+    }
+    const rows = hist.diario || [];
+    if (rows.length === 0) {
+      showToast('No hay datos históricos diarios para exportar.', 'warning');
+      return;
+    }
+    const csv = [
+      'Fecha,Plazo Fijo 30d TNA %,BADLAR Privados %,TAMAR Privados %',
+      ...rows.map(r => `${r.fecha},${r.pf30d ?? ''},${r.badlar ?? ''},${r.tamar ?? ''}`)
+    ].join('\n');
+    downloadBlob(csv, 'historico_tasas_plazos_fijos.csv', 'text/csv;charset=utf-8;');
+    showToast('CSV histórico de tasas descargado.', 'success');
+  },
+
   renderPlazosFijos(filterText) {
+    this.renderPlazosFijosKpis();
+    this.renderPlazosFijosHistoricoChart();
+
+    if (appState.comparador.plazosFijosSubMode === 'uva') {
+      this.renderPlazosFijosUva(filterText);
+      return;
+    }
+
     const tbody = document.getElementById('plazosFijosTableBody');
     if (!tbody) return;
     tbody.innerHTML = '';
+
+    const capital = Math.max(0, parseFloat(document.getElementById('pfSimCapital')?.value) || 1000000);
+    const plazoDias = Math.max(1, parseInt(document.getElementById('pfSimPlazo')?.value, 10) || 30);
+    const perfil = document.getElementById('pfSimPerfil')?.value || 'cliente';
+
+    const resolveEffectiveTna = (item) => {
+      // Buscar si el banco publica tramo específico para el plazo elegido
+      if (Array.isArray(item.tasasPlazos) && item.tasasPlazos.length > 0 && plazoDias > 30) {
+        const match = item.tasasPlazos.find(t => plazoDias >= t.plazoMinDias && plazoDias <= t.plazoMaxDias);
+        if (match && match.tna > 0) return match.tna;
+      }
+      if (perfil === 'no_cliente') {
+        const nc = parseFloat(item.tnaNoClientes || 0);
+        return nc > 0 ? nc : 0;
+      }
+      return parseFloat(item.tnaClientes || item.tna || item.tasaEfectivaAnualMinima || 0);
+    };
 
     const list = appState.comparador.plazosFijos.filter(item => {
       const name = (item.descripcionEntidad || item.entidad || item.descripcion || '').toLowerCase();
       return name.includes(filterText);
     });
 
+    const sortCfg = appState.comparador.sortState?.plazosFijos || { key: 'tna', dir: 'desc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
     list.sort((a, b) => {
-      const valB = parseFloat(b.tasaEfectivaAnualMinima || b.tna || 0);
-      const valA = parseFloat(a.tasaEfectivaAnualMinima || a.tna || 0);
-      return valB - valA;
+      if (sortCfg.key === 'entidad') {
+        return String(a.descripcionEntidad || a.entidad || '').localeCompare(String(b.descripcionEntidad || b.entidad || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'canal') {
+        return String(a.canalConstitucion || a.canal || '').localeCompare(String(b.canalConstitucion || b.canal || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'tnaNoClientes') {
+        return (parseFloat(a.tnaNoClientes || 0) - parseFloat(b.tnaNoClientes || 0)) * dir;
+      }
+      if (sortCfg.key === 'ganancia') {
+        const gA = capital * (resolveEffectiveTna(a) / 100) * (plazoDias / 365);
+        const gB = capital * (resolveEffectiveTna(b) / 100) * (plazoDias / 365);
+        return (gA - gB) * dir;
+      }
+      const valA = parseFloat(a.tnaClientes || a.tna || a.tasaEfectivaAnualMinima || 0);
+      const valB = parseFloat(b.tnaClientes || b.tna || b.tasaEfectivaAnualMinima || 0);
+      return (valA - valB) * dir;
     });
 
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-center">No se encontraron entidades registradas.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">No se encontraron entidades registradas.</td></tr>';
       return;
     }
 
+    const fragment = document.createDocumentFragment();
     list.forEach(item => {
-      const tna = parseFloat(item.tasaEfectivaAnualMinima || item.tna || 0);
-      const rendimientoDirecto = tna / 12;
+      const tnaCli = parseFloat(item.tnaClientes || item.tna || item.tasaEfectivaAnualMinima || 0);
+      const tnaNoCli = parseFloat(item.tnaNoClientes || 0);
+      const effTna = resolveEffectiveTna(item);
+      const tem30 = (tnaCli * 30) / 365;
+      const ganancia = effTna > 0 ? capital * (effTna / 100) * (plazoDias / 365) : 0;
+      const safeHref = item.enlace ? sanitizeUrl(item.enlace) : null;
+      const canalCell = safeHref && safeHref !== '#'
+        ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="pf-bank-link">${escapeHtml(item.canal || 'Constituir online')} <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>`
+        : escapeHtml(item.canalConstitucion || item.canal || 'Digital / Home Banking');
+
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="font-medium">${item.descripcionEntidad || item.entidad || item.descripcion || 'Entidad no informada'}</td>
-        <td class="text-right font-medium text-success" style="font-size: 14.5px;">${tna.toFixed(2)}%</td>
-        <td class="text-right">${rendimientoDirecto.toFixed(2)}%</td>
-        <td class="text-right" style="color: var(--text-secondary);">${item.canalConstitucion || item.canal || 'Digital / Home Banking'}</td>
+        <td class="font-medium">${escapeHtml(item.descripcionEntidad || item.entidad || item.descripcion || 'Entidad no informada')}</td>
+        <td class="text-right font-bold text-success cell-lg">${tnaCli > 0 ? tnaCli.toFixed(2) + '%' : '-'}</td>
+        <td class="text-right font-medium">${tnaNoCli > 0 ? tnaNoCli.toFixed(2) + '%' : '<span class="text-muted">Solo clientes</span>'}</td>
+        <td class="text-right">${tem30 > 0 ? tem30.toFixed(2) + '%' : '-'}</td>
+        <td class="text-right font-bold hipo-cuota-sim">${ganancia > 0 ? '+$' + formatValue(Math.round(ganancia)) : '-'}</td>
+        <td class="text-right text-muted">${canalCell}</td>
       `;
-      tbody.appendChild(tr);
+      fragment.appendChild(tr);
     });
+    tbody.appendChild(fragment);
+  },
+
+  renderPlazosFijosUva(filterText = '') {
+    const tbody = document.getElementById('plazosFijosUvaTableBody');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+
+    const list = (appState.comparador.plazosFijosPrecancelables || []).filter(item =>
+      String(item.entidad || '').toLowerCase().includes(filterText)
+    );
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">No se encontraron líneas de Plazo Fijo UVA Precancelable disponibles.</td></tr>';
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    list.forEach(item => {
+      const safeHref = item.enlace ? sanitizeUrl(item.enlace) : null;
+      const montoTxt = item.montoMaximo > 0
+        ? `$${formatValue(item.montoMinimo)} – $${formatValue(item.montoMaximo)}`
+        : `Desde $${formatValue(item.montoMinimo || 1000)}`;
+      const canalCell = safeHref && safeHref !== '#'
+        ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="pf-bank-link">${escapeHtml(item.canal)} <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>`
+        : escapeHtml(item.canal || 'Home Banking');
+
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td class="font-medium">${escapeHtml(item.entidad)}</td>
+        <td class="text-right font-bold text-success">UVA + ${Number(item.tnaSobreUva || 0).toFixed(2)}%</td>
+        <td class="text-right font-medium text-warning">${Number(item.tnaPrecancelacion || 0).toFixed(2)}% TNA</td>
+        <td class="text-right">${escapeHtml(item.plazoMinDias)}d (precanc. ${escapeHtml(item.plazoPrecancelacionDias)}d)</td>
+        <td class="text-right text-muted">${escapeHtml(montoTxt)}</td>
+        <td class="text-right">${canalCell}</td>
+      `;
+      fragment.appendChild(tr);
+    });
+    tbody.appendChild(fragment);
   },
 
   renderComisiones(filterText) {
@@ -255,23 +993,42 @@ export const tabComparador = {
       return name.includes(filterText);
     });
 
+    const sortCfg = appState.comparador.sortState?.comisiones;
+    if (sortCfg) {
+      const dir = sortCfg.dir === 'asc' ? 1 : -1;
+      list.sort((a, b) => {
+        if (sortCfg.key === 'entidad') {
+          return String(a.descripcionEntidad || a.entidad || '').localeCompare(String(b.descripcionEntidad || b.entidad || ''), 'es') * dir;
+        }
+        if (sortCfg.key === 'producto') {
+          return String(a.nombreCompleto || a.nombreCorto || a.producto || '').localeCompare(String(b.nombreCompleto || b.nombreCorto || b.producto || ''), 'es') * dir;
+        }
+        if (sortCfg.key === 'anual') {
+          return (parseFloat(a.anual || a.renovacion || 0) - parseFloat(b.anual || b.renovacion || 0)) * dir;
+        }
+        return (parseFloat(a.comisionMaximaMantenimiento || a.mensual || a.mantenimiento || 0) - parseFloat(b.comisionMaximaMantenimiento || b.mensual || b.mantenimiento || 0)) * dir;
+      });
+    }
+
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-center">No se encontraron productos registrados.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron productos registrados.</td></tr>';
       return;
     }
 
+    const fragment = document.createDocumentFragment();
     list.forEach(item => {
       const mensual = parseFloat(item.comisionMaximaMantenimiento || item.mensual || item.mantenimiento || 0);
       const anual = parseFloat(item.anual || item.renovacion || 0);
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="font-medium">${item.descripcionEntidad || item.entidad || 'Banco Comercial'}</td>
-        <td>${item.nombreCompleto || item.nombreCorto || item.producto || item.paquete || 'Servicio de Cuentas / Paquete'}</td>
+        <td class="font-medium">${escapeHtml(item.descripcionEntidad || item.entidad || 'Banco Comercial')}</td>
+        <td>${escapeHtml(item.nombreCompleto || item.nombreCorto || item.producto || item.paquete || 'Servicio de Cuentas / Paquete')}</td>
         <td class="text-right font-medium">${mensual > 0 ? '$' + formatValue(mensual) : 'Bonificado / Gratis'}</td>
         <td class="text-right">${anual > 0 ? '$' + formatValue(anual) : 'Gratis / N/A'}</td>
       `;
-      tbody.appendChild(tr);
+      fragment.appendChild(tr);
     });
+    tbody.appendChild(fragment);
   },
 
   renderPrestamos(filterText) {
@@ -284,30 +1041,43 @@ export const tabComparador = {
       return name.includes(filterText);
     });
 
+    const sortCfg = appState.comparador.sortState?.prestamos || { key: 'tna', dir: 'asc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
     list.sort((a, b) => {
+      if (sortCfg.key === 'entidad') {
+        return String(a.descripcionEntidad || a.entidad || '').localeCompare(String(b.descripcionEntidad || b.entidad || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'cft') {
+        return (parseFloat(a.costoFinancieroEfectivoTotalMaximo || a.cft || a.cftMaximo || 0) - parseFloat(b.costoFinancieroEfectivoTotalMaximo || b.cft || b.cftMaximo || 0)) * dir;
+      }
+      if (sortCfg.key === 'plazo') {
+        return (parseInt(a.plazoMaximoOtorgable || 60, 10) - parseInt(b.plazoMaximoOtorgable || 60, 10)) * dir;
+      }
       const valA = parseFloat(a.tasaEfectivaAnualMaxima || a.tna || a.tnaPromedio || 0);
       const valB = parseFloat(b.tasaEfectivaAnualMaxima || b.tna || b.tnaPromedio || 0);
-      return valA - valB;
+      return (valA - valB) * dir;
     });
 
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-center">No se encontraron líneas de préstamos.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron líneas de préstamos.</td></tr>';
       return;
     }
 
+    const fragment = document.createDocumentFragment();
     list.forEach(item => {
       const tna = parseFloat(item.tasaEfectivaAnualMaxima || item.tna || item.tnaPromedio || 0);
       const cft = parseFloat(item.costoFinancieroEfectivoTotalMaximo || item.cft || item.cftMaximo || 0);
       const plazoVal = item.plazoMaximoOtorgable ? `${item.plazoMaximoOtorgable} meses` : (item.plazo || 'Hasta 60 meses');
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="font-medium">${item.descripcionEntidad || item.entidad || 'Entidad Financiera'}</td>
+        <td class="font-medium">${escapeHtml(item.descripcionEntidad || item.entidad || 'Entidad Financiera')}</td>
         <td class="text-right font-medium text-warning">${tna.toFixed(2)}%</td>
         <td class="text-right font-medium text-danger">${cft > 0 ? cft.toFixed(2) + '%' : '-'}</td>
-        <td class="text-right" style="color: var(--text-secondary);">${plazoVal}</td>
+        <td class="text-right text-muted">${escapeHtml(plazoVal)}</td>
       `;
-      tbody.appendChild(tr);
+      fragment.appendChild(tr);
     });
+    tbody.appendChild(fragment);
   },
 
   getMockPlazosFijos() {
@@ -355,13 +1125,59 @@ export const tabComparador = {
     ];
   },
 
-  recalculateSimulator() {
+  updateHipotecariosKpis() {
+    const banks = appState.comparador.hipotecarios || [];
+    const res = appState.comparador.hipoResumen || {};
+
+    const minBank = banks.length > 0 ? banks.reduce((m, b) => (!m || b.tnaClientes < m.tnaClientes ? b : m), null) : null;
+    const plazoMax = res.plazoMaxSistema || banks.reduce((m, b) => Math.max(m, b.plazoMaxAnos || 0), 30);
+    const ltvMax = res.ltvMaxSistema || banks.reduce((m, b) => Math.max(m, b.ltvMax || 0), 100);
+    const bancos30 = res.bancosCon30AnosPreview || banks.filter(b => b.plazoMaxAnos >= 30).slice(0, 3).map(b => b.entidad);
+    const totalEntidades = res.totalEntidades || banks.length;
+    const totalLineas = res.totalLineasUva || appState.comparador.hipoTotalLineasUva || banks.length;
+    const fechaDdjj = res.fechaUltimaDDJJ || appState.comparador.hipoFechaDDJJ;
+
+    const elMin = document.getElementById('hipoKpiMinTasa');
+    const elMinSub = document.getElementById('hipoKpiMinTasaSub');
+    if (elMin) elMin.textContent = minBank ? `UVA + ${Number(minBank.tnaClientes).toFixed(2)}%` : '-';
+    if (elMinSub) elMinSub.textContent = minBank ? `${minBank.entidad} (TEA ${Number(minBank.teaClientes || minBank.tnaClientes).toFixed(2)}%)` : '-';
+
+    const elPlazo = document.getElementById('hipoKpiPlazoMax');
+    const elPlazoSub = document.getElementById('hipoKpiPlazoMaxSub');
+    if (elPlazo) elPlazo.textContent = `Hasta ${plazoMax} Años`;
+    if (elPlazoSub) elPlazoSub.textContent = bancos30.length > 0 ? bancos30.slice(0, 3).join(', ') : 'Plazo máximo vigente';
+
+    const elLtv = document.getElementById('hipoKpiLtvMax');
+    const elLtvSub = document.getElementById('hipoKpiLtvMaxSub');
+    if (elLtv) elLtv.textContent = `Hasta ${ltvMax}%`;
+    if (elLtvSub) elLtvSub.textContent = res.bancoLtvMax ? `Máximo en ${res.bancoLtvMax}` : 'Sobre valor de tasación';
+
+    const elEnt = document.getElementById('hipoKpiEntidades');
+    const elEntSub = document.getElementById('hipoKpiEntidadesSub');
+    if (elEnt) elEnt.textContent = `${totalEntidades} bancos`;
+    if (elEntSub) {
+      elEntSub.textContent = appState.comparador.hipoDataSource === 'bcra_transparencia_live'
+        ? `${totalLineas} líneas UVA • DDJJ BCRA${fechaDdjj ? ' al ' + formatDate(fechaDdjj) : ''}`
+        : 'Valores de referencia (respaldo)';
+    }
+
+    const badge = document.getElementById('hipoSourceBadge');
+    if (badge) {
+      if (appState.comparador.hipoDataSource === 'bcra_transparencia_live') {
+        badge.textContent = `${totalEntidades} bancos y ${totalLineas} líneas UVA oficiales • Régimen de Transparencia BCRA${fechaDdjj ? ' (DDJJ al ' + formatDate(fechaDdjj) + ')' : ''}`;
+      } else {
+        badge.textContent = `${totalEntidades} bancos con líneas UVA comparadas (referencia de respaldo)`;
+      }
+    }
+  },
+
+  recalculateSimulator({ skipTable = false } = {}) {
     const valorPropiedadUsd = parseFloat(document.getElementById('hipoValorPropiedad')?.value) || 80000;
     const ltv = parseFloat(document.getElementById('hipoLtvSelect')?.value) || 75;
     const plazoAnos = parseInt(document.getElementById('hipoPlazoSelect')?.value, 10) || 20;
     const condicion = document.getElementById('hipoCondicionSelect')?.value || 'cliente';
 
-    const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1570;
+    const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1645;
     const valorUva = (appState.comparador && appState.comparador.valorUva) || 2196.12;
 
     const valorPropiedadPesos = valorPropiedadUsd * mepPrice;
@@ -371,14 +1187,19 @@ export const tabComparador = {
     const anticipoPesos = valorPropiedadPesos * (1 - (ltv / 100));
     const anticipoUsd = valorPropiedadUsd * (1 - (ltv / 100));
 
-    // Tasa benchmark promedio de mercado según condición
-    const tnaBenchmark = condicion === 'cliente' ? 5.5 : 8.0;
-    const rMensual = (tnaBenchmark / 100) / 12;
+    // Tasa mediana real de mercado según los bancos vigentes
+    const banks = appState.comparador.hipotecarios || [];
+    const activeRates = banks
+      .map(b => Number(condicion === 'cliente' ? b.tnaClientes : b.tnaNoClientes))
+      .filter(v => v > 0 && v < 30)
+      .sort((a, b) => a - b);
+    const tnaBenchmark = activeRates.length > 0
+      ? activeRates[Math.floor(activeRates.length / 2)]
+      : (condicion === 'cliente' ? 7.5 : 9.5);
     const totalMeses = plazoAnos * 12;
 
     // Cuota en UVAs (Amortización Francesa)
-    const factor = Math.pow(1 + rMensual, totalMeses);
-    const cuotaUvas = factor > 1 ? montoPrestamoUvas * ((rMensual * factor) / (factor - 1)) : 0;
+    const cuotaUvas = calcCuotaUvas(montoPrestamoUvas, tnaBenchmark, totalMeses);
     const cuotaPesos = cuotaUvas * valorUva;
     const ingresoRequeridoPesos = cuotaPesos / 0.25;
 
@@ -402,13 +1223,13 @@ export const tabComparador = {
     if (elCuota) elCuota.textContent = `$${formatValue(Math.round(cuotaPesos))} / mes`;
 
     const elCuotaUvas = document.getElementById('simCuotaUvas');
-    if (elCuotaUvas) elCuotaUvas.textContent = `~${formatValue(Math.round(cuotaUvas))} UVAs (TNA ref. ${tnaBenchmark.toFixed(2)}%)`;
+    if (elCuotaUvas) elCuotaUvas.textContent = `~${formatValue(Math.round(cuotaUvas))} UVAs (TNA mediana ${tnaBenchmark.toFixed(2)}%)`;
 
     const elIngreso = document.getElementById('simIngresoRequerido');
     if (elIngreso) elIngreso.textContent = `$${formatValue(Math.round(ingresoRequeridoPesos))} / mes`;
 
     // Re-renderizar tabla para actualizar la columna "Cuota Sim. ($)" por cada banco
-    if (this.activeTab === 'hipotecarios') {
+    if (!skipTable && this.activeTab === 'hipotecarios') {
       const filterText = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
       this.renderHipotecarios(filterText);
     }
@@ -419,6 +1240,7 @@ export const tabComparador = {
     if (!tbody) return;
     tbody.innerHTML = '';
 
+    const destinoFilter = appState.comparador.hipoDestinoFilter || 'todos';
     const list = (appState.comparador.hipotecarios || []).filter(item => {
       const name = (item.entidad || item.linea || '').toLowerCase();
       const matchText = name.includes(filterText);
@@ -426,72 +1248,104 @@ export const tabComparador = {
 
       if (this.hipoFilter === '30' && item.plazoMaxAnos < 30) return false;
       if (this.hipoFilter === '80' && item.ltvMax < 80) return false;
+      if (this.hipoFilter === 'tasa8' && Number(item.tnaClientes || 99) > 8) return false;
+
+      if (destinoFilter !== 'todos') {
+        const cats = Array.isArray(item.destinosCategorias) ? item.destinosCategorias : [];
+        if (cats.length > 0 && !cats.includes(destinoFilter)) return false;
+      }
 
       return true;
     });
-
-    list.sort((a, b) => {
-      const valA = parseFloat(a.tnaClientes || 0);
-      const valB = parseFloat(b.tnaClientes || 0);
-      return valA - valB;
-    });
-
-    if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="9" class="text-center">No se encontraron líneas hipotecarias que coincidan con la búsqueda o filtro.</td></tr>';
-      return;
-    }
 
     const valorPropiedadUsd = parseFloat(document.getElementById('hipoValorPropiedad')?.value) || 80000;
     const ltv = parseFloat(document.getElementById('hipoLtvSelect')?.value) || 75;
     const plazoAnos = parseInt(document.getElementById('hipoPlazoSelect')?.value, 10) || 20;
     const condicion = document.getElementById('hipoCondicionSelect')?.value || 'cliente';
-    const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1570;
+    const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1645;
     const valorUva = (appState.comparador && appState.comparador.valorUva) || 2196.12;
 
     const valorPropiedadPesos = valorPropiedadUsd * mepPrice;
     const montoPrestamoPesos = valorPropiedadPesos * (ltv / 100);
     const montoPrestamoUvas = montoPrestamoPesos / valorUva;
 
-    list.forEach(item => {
-      // Calcular cuota personalizada para cada banco
+    const computeBankCuotaPesos = (item) => {
       const tnaBanco = condicion === 'cliente' ? item.tnaClientes : item.tnaNoClientes;
-      const rMensual = (tnaBanco / 100) / 12;
       const mesesEfectivos = Math.min(plazoAnos, item.plazoMaxAnos) * 12;
-      const factor = Math.pow(1 + rMensual, mesesEfectivos);
-      const cuotaUvasBanco = factor > 1 ? montoPrestamoUvas * ((rMensual * factor) / (factor - 1)) : 0;
-      const cuotaPesosBanco = cuotaUvasBanco * valorUva;
+      return calcCuotaUvas(montoPrestamoUvas, tnaBanco, mesesEfectivos) * valorUva;
+    };
+
+    const sortCfg = appState.comparador.sortState?.hipotecarios || { key: 'tnaClientes', dir: 'asc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
+    list.sort((a, b) => {
+      if (sortCfg.key === 'entidad') {
+        return String(a.entidad || '').localeCompare(String(b.entidad || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'tnaNoClientes') {
+        return (parseFloat(a.tnaNoClientes || 0) - parseFloat(b.tnaNoClientes || 0)) * dir;
+      }
+      if (sortCfg.key === 'cftMaximo') {
+        return (parseFloat(a.cftMaximo || 0) - parseFloat(b.cftMaximo || 0)) * dir;
+      }
+      if (sortCfg.key === 'plazoMaxAnos') {
+        return (parseInt(a.plazoMaxAnos || 0, 10) - parseInt(b.plazoMaxAnos || 0, 10)) * dir;
+      }
+      if (sortCfg.key === 'ltvMax') {
+        return (parseFloat(a.ltvMax || 0) - parseFloat(b.ltvMax || 0)) * dir;
+      }
+      if (sortCfg.key === 'relacionCuotaIngreso') {
+        return (parseFloat(a.relacionCuotaIngreso || 0) - parseFloat(b.relacionCuotaIngreso || 0)) * dir;
+      }
+      if (sortCfg.key === 'cuotaSim') {
+        return (computeBankCuotaPesos(a) - computeBankCuotaPesos(b)) * dir;
+      }
+      if (sortCfg.key === 'montoMaximo') {
+        return String(a.montoMaximoTexto || '').localeCompare(String(b.montoMaximoTexto || ''), 'es') * dir;
+      }
+      return (parseFloat(a.tnaClientes || 0) - parseFloat(b.tnaClientes || 0)) * dir;
+    });
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" class="text-center py-4 text-muted">No se encontraron líneas hipotecarias que coincidan con la búsqueda o filtro.</td></tr>';
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    list.forEach(item => {
+      const cuotaPesosBanco = computeBankCuotaPesos(item);
+      const tnaCliTxt = escapeHtml(item.tnaClientesTexto || 'UVA + ' + Number(item.tnaClientes || 0).toFixed(2) + '%');
+      const tnaNoCliTxt = escapeHtml(item.tnaNoClientesTexto || 'UVA + ' + Number(item.tnaNoClientes || 0).toFixed(2) + '%');
+      const teaCliSub = item.teaClientes ? `<span class="hipo-tea-sub">TEA ${Number(item.teaClientes).toFixed(2)}%</span>` : '';
+      const cftTxt = item.cftMaximo > 0 ? `${Number(item.cftMaximo).toFixed(2)}%` : '-';
+      const ddjjBadge = item.fechaInformacion ? `<span class="hipo-ddjj-pill" title="Declaración Jurada BCRA">${escapeHtml(formatDate(item.fechaInformacion))}</span>` : '';
+      const bankIdSafe = escapeHtml(item.id);
+      const entidadSafe = escapeHtml(item.entidad);
 
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>
-          <div class="hipo-bank-name">${item.entidad}</div>
+          <div class="hipo-bank-name">${entidadSafe}${ddjjBadge}</div>
           <div class="hipo-bank-tag">
-            <i class="fa-solid fa-tag"></i> ${item.destacado || item.linea}
+            <i class="fa-solid fa-tag" aria-hidden="true"></i> ${escapeHtml(item.destacado || item.linea)}
           </div>
         </td>
-        <td class="text-right font-medium hipo-tna-clientes">${item.tnaClientesTexto || 'UVA + ' + item.tnaClientes.toFixed(2) + '%'}</td>
-        <td class="text-right font-medium hipo-tna-noclients">${item.tnaNoClientesTexto || 'UVA + ' + item.tnaNoClientes.toFixed(2) + '%'}</td>
-        <td class="text-right font-medium">${item.plazoMaxAnos} años</td>
-        <td class="text-right font-medium">${item.ltvMax}%</td>
-        <td class="text-right" style="font-size: 12px; color: var(--text-secondary); max-width: 140px;">${item.montoMaximoTexto}</td>
-        <td class="text-right font-medium">${item.relacionCuotaIngreso}%</td>
+        <td class="text-right font-medium hipo-tna-clientes">${tnaCliTxt}${teaCliSub}</td>
+        <td class="text-right font-medium hipo-tna-noclients">${tnaNoCliTxt}</td>
+        <td class="text-right hipo-cft-cell">${escapeHtml(cftTxt)}</td>
+        <td class="text-right font-medium">${escapeHtml(item.plazoMaxAnos)} años</td>
+        <td class="text-right font-medium">${escapeHtml(item.ltvMax)}%</td>
+        <td class="text-right text-muted hipo-monto-max">${escapeHtml(item.montoMaximoTexto)}</td>
+        <td class="text-right font-medium">${escapeHtml(item.relacionCuotaIngreso)}%</td>
         <td class="text-right hipo-cuota-sim">$${formatValue(Math.round(cuotaPesosBanco))}</td>
         <td class="text-center">
-          <button class="btn btn-sm btn-secondary btn-ver-requisitos" data-id="${item.id}" style="padding: 4px 10px; font-size: 12px; border-radius: 6px;">
-            <i class="fa-solid fa-list-check"></i> Requisitos
+          <button type="button" class="btn btn-sm btn-secondary btn-ver-requisitos" data-id="${bankIdSafe}" aria-label="Ver requisitos de ${entidadSafe}">
+            <i class="fa-solid fa-list-check" aria-hidden="true"></i> Requisitos
           </button>
         </td>
       `;
-      tbody.appendChild(tr);
+      fragment.appendChild(tr);
     });
-
-    // Delegación de eventos para el botón de requisitos
-    tbody.querySelectorAll('.btn-ver-requisitos').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.getAttribute('data-id');
-        this.showHipotecarioModal(id);
-      });
-    });
+    tbody.appendChild(fragment);
   },
 
   showHipotecarioModal(bankId) {
@@ -502,49 +1356,109 @@ export const tabComparador = {
     const titleEl = document.getElementById('modalHipoBancoNombre');
     const lineEl = document.getElementById('modalHipoLineaNombre');
     const contentEl = document.getElementById('modalHipoDetallesContent');
+    const closeBtn = document.getElementById('btnCloseHipoModal');
 
     if (!modal || !contentEl) return;
 
     if (titleEl) titleEl.textContent = bank.entidad;
-    if (lineEl) lineEl.textContent = `${bank.linea} (${bank.tipo})`;
+    if (lineEl) {
+      const ddjjTxt = bank.fechaInformacion ? ` • DDJJ BCRA al ${formatDate(bank.fechaInformacion)}` : '';
+      lineEl.textContent = `${bank.linea} (${bank.tipo})${ddjjTxt}`;
+    }
+
+    const safeHref = sanitizeUrl(bank.sitioWeb);
+    const ingresoMinTxt = bank.ingresoMinimoMensual > 0
+      ? `$${formatValue(bank.ingresoMinimoMensual)} / mes`
+      : 'Según evaluación de cuota/ingreso';
+    const cancelTxt = bank.cargoCancelacionAnticipada !== undefined
+      ? `${Number(bank.cargoCancelacionAnticipada).toFixed(2)}% máx. (exenta tras 25% del plazo o 180 días)`
+      : 'Según normativa BCRA';
+
+    let sublinesHtml = '';
+    if (Array.isArray(bank.lineasDetalle) && bank.lineasDetalle.length > 0) {
+      const rowsHtml = bank.lineasDetalle.map(l => `
+        <tr>
+          <td>${escapeHtml(l.destino)}</td>
+          <td>${escapeHtml(l.beneficiario)}</td>
+          <td class="text-right font-medium">${Number(l.tna).toFixed(2)}%</td>
+          <td class="text-right">${Number(l.cft).toFixed(2)}%</td>
+          <td class="text-right">${escapeHtml(l.plazoAnos)}a / ${escapeHtml(l.ltv)}%</td>
+        </tr>
+      `).join('');
+      sublinesHtml = `
+        <div class="hipo-modal-section">
+          <div class="hipo-modal-section-blue"><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Líneas UVA declaradas al BCRA (${bank.lineasDetalle.length})</div>
+          <div style="overflow-x: auto;">
+            <table class="hipo-sublines-table">
+              <thead>
+                <tr>
+                  <th>Destino</th>
+                  <th>Beneficiario</th>
+                  <th class="text-right">TNA</th>
+                  <th class="text-right">CFT</th>
+                  <th class="text-right">Plazo / LTV</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    const masInfoHtml = bank.masInformacion
+      ? `<div class="hipo-modal-section">
+          <div class="hipo-modal-section-purple"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Aclaración Oficial (DDJJ BCRA)</div>
+          <div style="font-size: 12px; line-height: 1.5;">${escapeHtml(bank.masInformacion)}</div>
+        </div>`
+      : '';
 
     contentEl.innerHTML = `
       <div class="hipo-modal-section">
-        <div class="hipo-modal-section-gold"><i class="fa-solid fa-percent"></i> Tasas y Condiciones Financieras</div>
-        <div><strong>Clientes (Haberes):</strong> ${bank.tnaClientesTexto || 'UVA + ' + bank.tnaClientes.toFixed(2) + '%'}</div>
-        <div><strong>Mercado Abierto (No Clientes):</strong> ${bank.tnaNoClientesTexto || 'UVA + ' + bank.tnaNoClientes.toFixed(2) + '%'}</div>
-        <div><strong>Plazo Máximo:</strong> Hasta ${bank.plazoMaxAnos} años (${bank.plazoMaxMeses} cuotas mensuales)</div>
-        <div><strong>Financiación Máxima:</strong> Hasta el ${bank.ltvMax}% de tasación</div>
-        <div><strong>Relación Cuota / Ingreso Neto:</strong> Máximo ${bank.relacionCuotaIngreso}%</div>
-        <div><strong>Tope de Monto:</strong> ${bank.montoMaximoTexto}</div>
+        <div class="hipo-modal-section-gold"><i class="fa-solid fa-percent" aria-hidden="true"></i> Tasas y Condiciones Financieras</div>
+        <div><strong>Clientes (Haberes):</strong> ${escapeHtml(bank.tnaClientesTexto || 'UVA + ' + Number(bank.tnaClientes || 0).toFixed(2) + '%')}${bank.teaClientes ? ` (TEA ${Number(bank.teaClientes).toFixed(2)}%)` : ''}</div>
+        <div><strong>Mercado Abierto (No Clientes):</strong> ${escapeHtml(bank.tnaNoClientesTexto || 'UVA + ' + Number(bank.tnaNoClientes || 0).toFixed(2) + '%')}${bank.teaNoClientes ? ` (TEA ${Number(bank.teaNoClientes).toFixed(2)}%)` : ''}</div>
+        <div><strong>Costo Financiero Total (CFT Máx.):</strong> ${bank.cftMaximo > 0 ? Number(bank.cftMaximo).toFixed(2) + '%' : 'Según evaluación'}</div>
+        <div><strong>Plazo Máximo:</strong> Hasta ${escapeHtml(bank.plazoMaxAnos)} años (${escapeHtml(bank.plazoMaxMeses)} cuotas mensuales)</div>
+        <div><strong>Financiación Máxima:</strong> Hasta el ${escapeHtml(bank.ltvMax)}% de tasación</div>
+        <div><strong>Relación Cuota / Ingreso Neto:</strong> Máximo ${escapeHtml(bank.relacionCuotaIngreso)}%</div>
+        <div><strong>Tope de Monto:</strong> ${escapeHtml(bank.montoMaximoTexto)}</div>
+        <div><strong>Ingreso Mínimo Declarado:</strong> ${escapeHtml(ingresoMinTxt)}</div>
       </div>
 
       <div class="hipo-modal-section">
-        <div class="hipo-modal-section-green"><i class="fa-solid fa-briefcase"></i> Requisitos de Antigüedad Laboral</div>
-        <div><strong>Relación de Dependencia:</strong> ${bank.antiguedadDependencia}</div>
-        <div><strong>Independientes / Monotributo:</strong> ${bank.antiguedadIndependiente}</div>
+        <div class="hipo-modal-section-green"><i class="fa-solid fa-briefcase" aria-hidden="true"></i> Requisitos de Antigüedad Laboral</div>
+        <div><strong>Relación de Dependencia:</strong> ${escapeHtml(bank.antiguedadDependencia)}</div>
+        <div><strong>Independientes / Monotributo:</strong> ${escapeHtml(bank.antiguedadIndependiente)}</div>
       </div>
 
       <div class="hipo-modal-section">
-        <div class="hipo-modal-section-blue"><i class="fa-solid fa-users"></i> Codeudores y Límites de Edad</div>
-        <div><strong>Suma de Ingresos:</strong> ${bank.codeudores}</div>
-        <div><strong>Edad Límite:</strong> ${bank.edadLimite}</div>
+        <div class="hipo-modal-section-blue"><i class="fa-solid fa-users" aria-hidden="true"></i> Codeudores y Límites de Edad</div>
+        <div><strong>Suma de Ingresos:</strong> ${escapeHtml(bank.codeudores)}</div>
+        <div><strong>Edad Límite:</strong> ${escapeHtml(bank.edadLimite)}</div>
       </div>
 
       <div class="hipo-modal-section">
-        <div class="hipo-modal-section-purple"><i class="fa-solid fa-house"></i> Destinos y Gastos Asociados</div>
-        <div><strong>Destinos Permitidos:</strong> ${bank.destinos}</div>
-        <div><strong>Seguros y Gastos:</strong> ${bank.segurosYGastos}</div>
+        <div class="hipo-modal-section-purple"><i class="fa-solid fa-house" aria-hidden="true"></i> Destinos, Cancelación y Gastos</div>
+        <div><strong>Destinos Permitidos:</strong> ${escapeHtml(bank.destinos)}</div>
+        <div><strong>Cancelación Anticipada:</strong> ${escapeHtml(cancelTxt)}</div>
+        <div><strong>Seguros y Gastos:</strong> ${escapeHtml(bank.segurosYGastos)}</div>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; margin-top: 10px;">
-        <a href="${bank.sitioWeb}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration: none; display: inline-flex; align-items: center; gap: 8px;">
-          <i class="fa-solid fa-arrow-up-right-from-square"></i> Visitar Sitio Oficial del Banco
+      ${sublinesHtml}
+      ${masInfoHtml}
+
+      <div class="hipo-modal-actions">
+        <a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary hipo-modal-link">
+          <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Visitar Sitio Oficial del Banco
         </a>
       </div>
     `;
 
     modal.classList.remove('hidden');
+    if (closeBtn && typeof closeBtn.focus === 'function') {
+      closeBtn.focus();
+    }
   },
 
   getMockHipotecarios() {
@@ -566,16 +1480,16 @@ export const tabComparador = {
         destacado: 'Opción tope CVS (+1.5%) y hasta 30 años',
         antiguedadDependencia: '1 año de antigüedad continua (o 6 meses cobrando haberes en el BNA)',
         antiguedadIndependiente: '2 años en la misma actividad (Monotributo / Responsable Inscripto)',
-        codeudores: 'Permite sumar hasta 2 codeudores familiares directos (cónyuge, conviviente, padres, hijos, hermanos)',
-        edadLimite: 'Hasta 80 años cumplidos al momento del vencimiento de la última cuota',
-        destinos: 'Adquisición de vivienda única y familiar, cambio de vivienda, refacción o ampliación',
-        segurosYGastos: 'Seguro de vida bonificado para menores de 65 años; seguro contra incendio 0.05% s/tasación',
+        codeudores: 'Permite sumar hasta 2 codeudores familiares directos',
+        edadLimite: 'Hasta 80 años al vencimiento de la última cuota',
+        destinos: 'Vivienda única y familiar, cambio, refacción o ampliación',
+        segurosYGastos: 'Seguro de vida bonificado para menores de 65 años',
         sitioWeb: 'https://www.bna.com.ar'
       },
       {
         id: 'hipotecario',
         entidad: 'Banco Hipotecario',
-        linea: 'Crédito Hipotecario UVA Tradicional y Construcción',
+        linea: 'Crédito Hipotecario UVA Tradicional',
         tipo: 'Privado / Mixto',
         tnaClientes: 4.25,
         tnaClientesTexto: 'UVA + 4.25% (1er año, luego 8.50%)',
@@ -584,21 +1498,21 @@ export const tabComparador = {
         plazoMaxAnos: 30,
         plazoMaxMeses: 360,
         ltvMax: 80,
-        montoMaximoTexto: 'Hasta USD 250.000 (equivalente en pesos al desembolso)',
+        montoMaximoTexto: 'Hasta USD 250.000',
         relacionCuotaIngreso: 25,
         destacado: 'Tasa 4.25% primer año y hasta 80% LTV',
-        antiguedadDependencia: '1 año en empleo registrado (6 meses si acredita sueldo en Banco Hipotecario)',
+        antiguedadDependencia: '1 año en empleo registrado (6 meses con haberes)',
         antiguedadIndependiente: '2 años de actividad formal comprobable',
-        codeudores: 'Permite sumar ingresos con cónyuge, concubino acreditado o padres',
+        codeudores: 'Permite sumar ingresos con cónyuge o padres',
         edadLimite: 'Hasta 75 años al momento de cancelación final',
-        destinos: 'Adquisición de primera y segunda vivienda, construcción, terminación o refacción',
-        segurosYGastos: 'Seguro de incendio bonificado con paquete de cuentas',
+        destinos: 'Primera y segunda vivienda, construcción o refacción',
+        segurosYGastos: 'Seguro de incendio bonificado con paquete',
         sitioWeb: 'https://www.hipotecario.com.ar'
       },
       {
         id: 'ciudad',
         entidad: 'Banco Ciudad',
-        linea: 'Hipotecario UVA Casa Propia & Desarrollo Zona Sur',
+        linea: 'Hipotecario UVA Casa Propia',
         tipo: 'Público CABA',
         tnaClientes: 3.5,
         tnaClientesTexto: 'UVA + 3.50% (Zona Sur) / 5.50% (General)',
@@ -607,177 +1521,16 @@ export const tabComparador = {
         plazoMaxAnos: 20,
         plazoMaxMeses: 240,
         ltvMax: 75,
-        montoMaximoTexto: 'Hasta $250.000.000 (Aprox. USD 200.000)',
+        montoMaximoTexto: 'Hasta $250.000.000',
         relacionCuotaIngreso: 25,
-        destacado: 'Tasa más baja del mercado: UVA + 3.50% (Zona Sur CABA)',
+        destacado: 'Tasa más baja del mercado: UVA + 3.50% (Zona Sur)',
         antiguedadDependencia: '1 año en relación de dependencia continua',
-        antiguedadIndependiente: '1 año profesionales independientes / 2 años comerciantes y oficios',
-        codeudores: 'Permite sumar ingresos familiares directos para ampliar la capacidad de pago',
+        antiguedadIndependiente: '1 a 2 años según categoría fiscal (sujeto a puntaje crediticio)',
+        codeudores: 'Permite sumar ingresos familiares directos',
         edadLimite: 'Hasta 75 años a la finalización del crédito',
-        destinos: 'Adquisición de vivienda única familiar en CABA y Gran Buenos Aires',
+        destinos: 'Vivienda única familiar en CABA y GBA',
         segurosYGastos: 'Sin comisiones de otorgamiento para primera vivienda',
         sitioWeb: 'https://www.bancociudad.com.ar'
-      },
-      {
-        id: 'santander',
-        entidad: 'Banco Santander Argentina',
-        linea: 'Super Préstamo Hipotecario UVA Santander',
-        tipo: 'Privado',
-        tnaClientes: 5.5,
-        tnaClientesTexto: 'UVA + 5.50%',
-        tnaNoClientes: 7.5,
-        tnaNoClientesTexto: 'UVA + 7.50%',
-        plazoMaxAnos: 30,
-        plazoMaxMeses: 360,
-        ltvMax: 75,
-        montoMaximoTexto: 'Sin tope de monto máximo (sujeto a score crediticio)',
-        relacionCuotaIngreso: 25,
-        destacado: 'Sin tope de monto y hasta 30 años de plazo',
-        antiguedadDependencia: '6 meses cobrando haberes en Santander o 1 año continuo general',
-        antiguedadIndependiente: '2 años de antigüedad en AFIP (Monotributo / RI)',
-        codeudores: 'Permite sumar hasta 4 ingresos familiares (titular, cónyuge/conviviente y padres)',
-        edadLimite: 'Hasta 75 años cumplidos al vencimiento de la última cuota',
-        destinos: 'Compra de vivienda permanente o segunda residencia, terminación y refacción',
-        segurosYGastos: 'Seguro de vida e incendio incluídos en la cuota mensual',
-        sitioWeb: 'https://www.santander.com.ar'
-      },
-      {
-        id: 'galicia',
-        entidad: 'Banco Galicia',
-        linea: 'Préstamos Hipotecarios UVA Galicia Casa Propia',
-        tipo: 'Privado',
-        tnaClientes: 5.5,
-        tnaClientesTexto: 'UVA + 5.50%',
-        tnaNoClientes: 7.5,
-        tnaNoClientesTexto: 'UVA + 7.50%',
-        plazoMaxAnos: 30,
-        plazoMaxMeses: 360,
-        ltvMax: 80,
-        montoMaximoTexto: 'Sin tope de monto (determinado por ingresos demostrables)',
-        relacionCuotaIngreso: 25,
-        destacado: 'Hasta 80% financiación y preaprobación 100% digital',
-        antiguedadDependencia: '1 año de antigüedad laboral en relación de dependencia',
-        antiguedadIndependiente: '2 años en régimen simplificado o general',
-        codeudores: 'Posibilidad de sumar ingresos con hasta 4 familiares directos',
-        edadLimite: 'Hasta 75 años al momento de liquidar la última obligación',
-        destinos: 'Compra de vivienda permanente o no permanente en todo el país',
-        segurosYGastos: 'Bonificación total de gastos de tasación para clientes Eminent',
-        sitioWeb: 'https://www.galicia.ar'
-      },
-      {
-        id: 'bbva',
-        entidad: 'Banco BBVA Argentina',
-        linea: 'Préstamo Hipotecario BBVA UVA Hogar',
-        tipo: 'Privado',
-        tnaClientes: 6.5,
-        tnaClientesTexto: 'UVA + 6.50%',
-        tnaNoClientes: 9.5,
-        tnaNoClientesTexto: 'UVA + 9.50%',
-        plazoMaxAnos: 20,
-        plazoMaxMeses: 240,
-        ltvMax: 80,
-        montoMaximoTexto: 'Sin tope máximo preestablecido',
-        relacionCuotaIngreso: 25,
-        destacado: 'Financiación hasta el 80% de tasación',
-        antiguedadDependencia: '1 año laboral registrado en la empresa actual',
-        antiguedadIndependiente: '2 años como trabajador independiente o profesional',
-        codeudores: 'Permite sumar ingresos entre cónyuges o convivientes registrados',
-        edadLimite: 'Hasta 75 años al cancelar el préstamo',
-        destinos: 'Adquisición de vivienda permanente y segunda vivienda',
-        segurosYGastos: 'Seguro colectivo de saldos deudores sin recargo por edad hasta 65 años',
-        sitioWeb: 'https://www.bbva.com.ar'
-      },
-      {
-        id: 'macro',
-        entidad: 'Banco Macro',
-        linea: 'Tu Casa Macro - Hipotecario UVA',
-        tipo: 'Privado',
-        tnaClientes: 5.5,
-        tnaClientesTexto: 'UVA + 5.50%',
-        tnaNoClientes: 8.5,
-        tnaNoClientesTexto: 'UVA + 8.50%',
-        plazoMaxAnos: 20,
-        plazoMaxMeses: 240,
-        ltvMax: 75,
-        montoMaximoTexto: 'Sin tope preestablecido',
-        relacionCuotaIngreso: 25,
-        destacado: 'Cuota/ingreso hasta 30% en segmento Selecta',
-        antiguedadDependencia: '12 meses continuos de empleo en blanco',
-        antiguedadIndependiente: '2 años de actividad económica ininterrumpida',
-        codeudores: 'Permite sumar ingresos con cónyuge o concubino formalmente acreditado',
-        edadLimite: 'Hasta 75 años al término del crédito',
-        destinos: 'Adquisición de vivienda familiar, ampliación o refacción integral',
-        segurosYGastos: 'Coberturas de seguro patrimonial a través de Macro Broker',
-        sitioWeb: 'https://www.macro.com.ar'
-      },
-      {
-        id: 'bancor',
-        entidad: 'Banco de la Provincia de Córdoba (Bancor)',
-        linea: 'Hipotecario Casa Bancor UVA 100%',
-        tipo: 'Público Provincial',
-        tnaClientes: 4.9,
-        tnaClientesTexto: 'UVA + 4.90%',
-        tnaNoClientes: 7.9,
-        tnaNoClientesTexto: 'UVA + 7.90%',
-        plazoMaxAnos: 20,
-        plazoMaxMeses: 240,
-        ltvMax: 100,
-        montoMaximoTexto: 'Hasta $120.000.000 (Aprox. USD 100.000)',
-        relacionCuotaIngreso: 25,
-        destacado: 'Único banco con financiación hasta el 100% (con seguro de caución)',
-        antiguedadDependencia: '1 año de antigüedad comprobada',
-        antiguedadIndependiente: '1 año para profesionales, 2 años comerciantes',
-        codeudores: 'Acepta suma de ingresos con grupo familiar conviviente',
-        edadLimite: 'Hasta 75 años a la fecha de finalización',
-        destinos: 'Adquisición, construcción o ampliación de vivienda en Córdoba',
-        segurosYGastos: 'Convenio con seguros de caución para financiar el 20% no tradicional',
-        sitioWeb: 'https://www.bancor.com.ar'
-      },
-      {
-        id: 'credicoop',
-        entidad: 'Banco Credicoop Cooperativo Limitado',
-        linea: 'Hipotecario Cooperativo UVA Soluciones Habitacionales',
-        tipo: 'Cooperativo',
-        tnaClientes: 5.5,
-        tnaClientesTexto: 'UVA + 5.50%',
-        tnaNoClientes: 7.5,
-        tnaNoClientesTexto: 'UVA + 7.50%',
-        plazoMaxAnos: 20,
-        plazoMaxMeses: 240,
-        ltvMax: 70,
-        montoMaximoTexto: 'Hasta $200.000.000',
-        relacionCuotaIngreso: 30,
-        destacado: 'Relación cuota/ingreso más flexible (30%)',
-        antiguedadDependencia: '1 año de antigüedad registrada continua',
-        antiguedadIndependiente: '2 años en el ejercicio de la profesión u oficio',
-        codeudores: 'Permite co-titulares familiares (cónyuge, padres o hijos)',
-        edadLimite: 'Hasta 75 años al finalizar el plazo convenido',
-        destinos: 'Vivienda única, permanente y de ocupación propia',
-        segurosYGastos: 'Tarifas cooperativas en comisiones de tasación y estudio de títulos',
-        sitioWeb: 'https://www.bancocredicoop.coop'
-      },
-      {
-        id: 'comafi',
-        entidad: 'Banco Comafi',
-        linea: 'Préstamos Hipotecarios UVA Comafi Mi Casa',
-        tipo: 'Privado',
-        tnaClientes: 6.0,
-        tnaClientesTexto: 'UVA + 6.00%',
-        tnaNoClientes: 9.0,
-        tnaNoClientesTexto: 'UVA + 9.00%',
-        plazoMaxAnos: 20,
-        plazoMaxMeses: 240,
-        ltvMax: 75,
-        montoMaximoTexto: 'Sin tope de monto predeterminado',
-        relacionCuotaIngreso: 25,
-        destacado: 'Sin tope y aprobación ágil para clientes con sueldo',
-        antiguedadDependencia: '1 año de antigüedad laboral en relación de dependencia',
-        antiguedadIndependiente: '2 años para trabajadores independientes y profesionales',
-        codeudores: 'Se pueden sumar ingresos con cónyuge o conviviente',
-        edadLimite: 'Hasta 75 años al cancelar la deuda',
-        destinos: 'Adquisición de vivienda permanente o segunda vivienda',
-        segurosYGastos: 'Seguro sobre saldo deudor y seguro de incendio',
-        sitioWeb: 'https://www.comafi.com.ar'
       }
     ];
   }

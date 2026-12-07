@@ -19,6 +19,8 @@ describe('Comparador de Préstamos Hipotecarios UVA (/api/transparencia/hipoteca
     assert.ok(Array.isArray(res.data.results), 'results debe ser un arreglo');
     assert.ok(res.data.results.length >= 10, 'Debe incluir al menos 10 entidades bancarias activas');
     assert.ok(res.data.valorUvaReferencia > 1000, 'Debe incluir un valor de UVA de referencia realista');
+    assert.ok(['bcra_transparencia_live', 'cache_fallback', 'curated_fallback'].includes(res.data.dataSource), 'Debe informar dataSource válido');
+    assert.ok(res.data.resumenMercado && res.data.resumenMercado.totalEntidades >= 10, 'Debe incluir resumenMercado con métricas agregadas');
   });
 
   it('Cada entidad bancaria debe poseer todos los campos financieros y requisitos exigidos', async () => {
@@ -29,15 +31,17 @@ describe('Comparador de Préstamos Hipotecarios UVA (/api/transparencia/hipoteca
       assert.ok(typeof banco.id === 'string' && banco.id.length > 0, 'Debe tener id');
       assert.ok(typeof banco.entidad === 'string' && banco.entidad.length > 0, 'Debe tener nombre de entidad');
       assert.ok(typeof banco.linea === 'string' && banco.linea.length > 0, 'Debe tener nombre de línea');
-      assert.ok(typeof banco.tnaClientes === 'number' && banco.tnaClientes > 0 && banco.tnaClientes < 20, 'TNA Clientes debe ser un número coherente');
+      assert.ok(typeof banco.tnaClientes === 'number' && banco.tnaClientes > 0 && banco.tnaClientes < 25, 'TNA Clientes debe ser un número coherente');
       assert.ok(typeof banco.tnaNoClientes === 'number' && banco.tnaNoClientes >= banco.tnaClientes, 'TNA No Clientes debe ser mayor o igual a clientes');
-      assert.ok([20, 25, 30].includes(banco.plazoMaxAnos), 'Plazo máximo debe ser entre 20 y 30 años');
-      assert.ok(banco.ltvMax >= 70 && banco.ltvMax <= 100, 'Financiación LTV debe estar entre 70% y 100%');
-      assert.ok(banco.relacionCuotaIngreso >= 25 && banco.relacionCuotaIngreso <= 30, 'Relación cuota/ingreso debe ser del 25% al 30%');
+      assert.ok(typeof banco.cftMaximo === 'number' && banco.cftMaximo > 0, 'Debe informar CFT máximo positivo');
+      assert.ok(banco.plazoMaxAnos >= 10 && banco.plazoMaxAnos <= 30, 'Plazo máximo debe estar entre 10 y 30 años');
+      assert.ok(banco.ltvMax >= 50 && banco.ltvMax <= 100, 'Financiación LTV debe estar entre 50% y 100%');
+      assert.ok(banco.relacionCuotaIngreso >= 20 && banco.relacionCuotaIngreso <= 40, 'Relación cuota/ingreso debe estar entre 20% y 40%');
       assert.ok(typeof banco.antiguedadDependencia === 'string', 'Debe detallar antigüedad laboral en relación de dependencia');
       assert.ok(typeof banco.codeudores === 'string', 'Debe detallar requisitos de codeudores');
       assert.ok(typeof banco.edadLimite === 'string', 'Debe detallar edad límite');
       assert.ok(typeof banco.destinos === 'string', 'Debe detallar destinos del crédito');
+      assert.ok(Array.isArray(banco.lineasDetalle), 'Debe exponer lineasDetalle como arreglo');
     });
   });
 

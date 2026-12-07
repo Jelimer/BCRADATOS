@@ -47,7 +47,7 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 
 3. **Suite de Pruebas Automatizadas (`npm test`):**
    - Ejecución nativa con el motor `node:test` y `node:assert/strict` de Node.js v22 (sin dependencias frágiles externas).
-   - Cobertura ampliada a 326 tests en 112 suites de pruebas con 100% de éxito (Exit Code 0) y cero regresiones.
+   - Cobertura ampliada a **400 tests en 147 suites de pruebas** (`npm test`, Exit Code 0) más **95 casos E2E en navegador real Chrome Headless vía CDP** (`node scripts/e2e_verify.mjs --tier=all`, 95/95 aprobados) y suite reproducible de benchmarks (`scripts/benchmark.js`).
    - Abarca verificación de salud y rutas base, políticas de caché LRU O(1), contratos del BCRA, proxies externos (INDEC, BYMA, DolarApi, ArgentinaDatos), nuevos endpoints CriptoYa y Finanzas, esquemas en `schemaValidator.js`, contingencia y fallbacks ante caídas, snapshots persistentes 24/7, suite dedicada oficial de INDEC (`tests/indec-official-api.test.js`), análisis estático ESM sin navegador, detección de ciclos circulares DFS en módulos frontend, pruebas de compresión HTTP (gzip, deflate, bypass), pruebas unitarias puras de `CacheService`, combinaciones cross-feature, normalización de CSS tokens WCAG AA, plugins visuales de Chart.js (`verticalCrosshairPlugin`, `maxMinLabelPlugin`, `lineShadowPlugin`), tolerancia a entornos headless DOM, optimización algorítmica de ordenamiento cronológico ISO $O(1)$, paginación en memoria $O(1)$ con `DocumentFragment`, búsqueda hash $O(1)$ en bonos BYMA (`PRIORITY_MAP`), y 4 suites de verificación y estrés adversarial (100% aprobado, 0 mutantes sobrevivientes).
 
 ---
@@ -107,6 +107,11 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | 49 | INDEC JSON Contract Retrocompatibility | Preservación del esquema matricial `{ data: [[fecha, ...]], meta, count, params, isFallback, cached }` para consumo transparente por `tabIndec.js` sin alterar el frontend | M_INDEC_OFFICIAL | **DONE** |
 | 50 | Cascading Fallback & RIPTE Hydration | Fallback automático y resiliente a `data/indec_series_snapshot.json` ante caídas o demoras (>5s) del upstream e hidratación de RIPTE (`158.1_REPTE_0_0_5`) cuando la API retorne null | M_INDEC_OFFICIAL | **DONE** |
 | 51 | INDEC Automated Test Suite | Implementación de `tests/indec-official-api.test.js` cubriendo contratos, invariantes, resiliencia y caché, manteniendo el 100% de la suite `npm test` aprobada (326 tests en 112 suites) | M_INDEC_OFFICIAL | **DONE** |
+| 52 | Backend Hardening & Request Coalescing | Single-flight deduplicación de ráfagas concurrentes (`-90%` llamadas upstream), circuit breaker por proveedor, ETag/304 en estáticos (`-73,8%` bytes en recarga), validación estricta de proxies y protección contra paneles parciales nocturnos de BYMA | M1_V3_HARDENING | **DONE** |
+| 53 | Motor de Cotizaciones en Vivo (`cotizaciones-live`) | Endpoint consolidado `GET /api/mercado/cotizaciones-live` (TTL 15s + `?nocache=true`) cruzando DolarApi `/dolares` y `/cotizaciones`, CriptoYa, Data912 y BCRA Cambiarias; auto-refresh inteligente de 30s en cliente (pausa en segundo plano), botón manual "Actualizar ahora" y animación flash por cambio | M2_V3_LIVE_APIS | **DONE** |
+| 54 | Plazos Fijos 360° e Histórico de Tasas vs. Inflación | Endpoints `GET /api/finanzas/plazos-fijos/panel` (33 bancos + 7 líneas UVA Precancelable + referencias BCRA Depósitos 30d / BADLAR / TAMAR) y `GET /api/finanzas/plazos-fijos/historico` (6.593 días + 322 meses TEM vs. IPC); gráfico interactivo de tasas y tasa real, simulador de capital/plazo y exportación CSV/PNG | M2_V3_LIVE_APIS | **DONE** |
+| 55 | Créditos Hipotecarios UVA Oficiales BCRA en Vivo | Migración de catálogo estático a datos vivos oficiales de `BCRA Transparencia /v1.0/Prestamos/Hipotecarios` (26 entidades, 199 líneas UVA) con conversión exacta TEA→TNA, columna `CFT Máx (%)`, KPIs dinámicos, filtro por destino y sub-líneas en modal | M2_V3_LIVE_APIS | **DONE** |
+| 56 | Suite E2E Chrome Headless CDP y Benchmarks Reproducibles | Runner real-browser `scripts/e2e_verify.mjs` (95 casos en Tiers 1–4), suite de micro/macro-benchmarks `scripts/benchmark.js` y nuevas suites unitarias (`m1-backend-hardening`, `m2-frontend-fixes`, `live-rates-pf-hipo`) alcanzando 400 tests + 95 E2E | M3_V3_VERIFICATION | **DONE** |
 
 ---
 
@@ -130,6 +135,9 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | **M2_PERF_CODE** | Performance & Code Optimizations | Bug fix `clientCache.has`, ordenamiento ISO $O(1)$, paginación en memoria $O(1)$, DocumentFragment en catálogo BCRA, limpieza server.js | M1_VISUAL_CHARTS | **DONE** |
 | **M3_E2E_AUDIT** | E2E Verification & Forensic Audit | Verificación completa de `npm test` (303 tests en 102 suites), 4 suites adversariales y auditoría forense de integridad | M1_VISUAL_CHARTS, M2_PERF_CODE | **DONE** |
 | **M_INDEC_OFFICIAL** | INDEC Official API Integration, Resiliency & Tests | Integrar API oficial de series de tiempo del INDEC con trailing slash en server.js, soporte de token opcional, hidratación de RIPTE, fallback en cascada, suite de pruebas tests/indec-official-api.test.js y actualización de PROJECT.md | none | **DONE** |
+| **M1_V3_HARDENING** | Backend Hardening, Coalescing & BYMA 24/7 (v3.0) | Single-flight request coalescing, circuit breaker, adelgazamiento de payload BYMA (-92% gzip), guarda contra paneles nocturnos parciales BYMA, ETag/304 en activos estáticos y validación de rutas proxy | none | **DONE** |
+| **M2_V3_LIVE_APIS** | Live Quotes Engine, Plazos Fijos 360° & BCRA Hipotecarios Live (v3.0) | Motor `/api/mercado/cotizaciones-live` con auto-refresh 30s y bypass manual, panel e histórico de Plazos Fijos + UVA Precancelable + TEM vs IPC, y líneas Hipotecarias UVA oficiales del BCRA (26 bancos / 199 líneas) | M1_V3_HARDENING | **DONE** |
+| **M3_V3_VERIFICATION** | Full Test Suite (400), Chrome CDP E2E (95) & Benchmarks (v3.0) | Certificación de 400 tests `node:test`, 95 casos E2E en navegador real Chrome Headless, benchmarks comparativos reproducibles y actualización de documentación | M1_V3_HARDENING, M2_V3_LIVE_APIS | **DONE** |
 
 ---
 
@@ -437,6 +445,17 @@ bcra-monetarias/
   "cached": false
 }
 ```
+
+### 10. Backend ↔ Frontend Contracts v3.0 (Cotizaciones en Vivo, Plazos Fijos 360° e Hipotecarios BCRA)
+
+- **`GET /api/mercado/cotizaciones-live[?nocache=true]`** (TTL `15s`):
+  Consolida en paralelo DolarApi (`/dolares`, `/cotizaciones`), CriptoYa (`/dolar`), Data912 (`/mep`, `/ccl`) y BCRA Cambiarias, devolviendo `{ status: 200, live: { oficial, mep, ccl, blueCompra, blueVenta, mayorista, euro, real, cripto }, sources, updatedAt, fetchedAt, isFallback }`.
+- **`GET /api/finanzas/plazos-fijos/panel[?nocache=true]`** (TTL `1800s`):
+  Normaliza 33 bancos tradicionales (Clientes y No Clientes), 7 bancos UVA Precancelable y referencias oficiales BCRA (`idVariable=12` Depósitos 30d, `7` BADLAR privados, `44` TAMAR privados) en `{ status: 200, results: { tradicionales, uvaPrecancelable, resumen, referenciasBcra }, updatedAt }`.
+- **`GET /api/finanzas/plazos-fijos/historico`** (TTL `3600s`):
+  Combina serie diaria histórica de Depósitos 30 días (6.593 puntos desde 2000), BADLAR y TAMAR del BCRA, más cruce mensual TEM vs. IPC (322 meses) con cálculo de tasa real mensual en `{ status: 200, results: { diario, mensualReal, ultimosValores } }`.
+- **`GET /api/transparencia/hipotecarios[?nocache=true]`** (TTL `1800s`):
+  Consulta en vivo `BCRA Transparencia /v1.0/Prestamos/Hipotecarios` (26 entidades, 199 líneas UVA) con conversión exacta TEA→TNA, cálculo de `cftMax`, destinos normalizados, sub-líneas por banco y cascada de valor UVA oficial en vivo (`valorUvaReferencia`), respaldado por caché persistente de 7 días y catálogo curado.
 
 ---
 *Fin de PROJECT.md*

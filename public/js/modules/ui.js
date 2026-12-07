@@ -6,10 +6,13 @@
 
 import { updateChartThemeAll, setupChartGlobalDefaults } from './charts.js';
 
+let toastFadeTimer = null;
+let toastHideTimer = null;
+
 /**
  * Muestra una notificación emergente tipo toast accesible.
  * @param {string} message 
- * @param {'success'|'warning'|'danger'} [type='success'] 
+ * @param {'success'|'warning'|'info'|'danger'} [type='success'] 
  */
 export function showToast(message, type = 'success') {
   const toast = document.getElementById('toast');
@@ -17,6 +20,9 @@ export function showToast(message, type = 'success') {
   const toastIcon = document.getElementById('toastIcon');
 
   if (!toast || !toastMessage || !toastIcon) return;
+
+  clearTimeout(toastFadeTimer);
+  clearTimeout(toastHideTimer);
 
   toastMessage.textContent = message;
   toastIcon.className = 'fa-solid toast-icon';
@@ -29,6 +35,10 @@ export function showToast(message, type = 'success') {
     toastIcon.classList.add('fa-triangle-exclamation');
     toast.style.borderLeftColor = 'var(--warning)';
     toastIcon.style.color = 'var(--warning)';
+  } else if (type === 'info') {
+    toastIcon.classList.add('fa-circle-info');
+    toast.style.borderLeftColor = 'var(--theme-bcra)';
+    toastIcon.style.color = 'var(--theme-bcra)';
   } else {
     toastIcon.classList.add('fa-circle-exclamation');
     toast.style.borderLeftColor = 'var(--danger)';
@@ -38,12 +48,38 @@ export function showToast(message, type = 'success') {
   toast.classList.remove('hidden');
   toast.style.opacity = '1';
 
-  setTimeout(() => {
+  toastFadeTimer = setTimeout(() => {
     toast.style.opacity = '0';
-    setTimeout(() => {
+    toastHideTimer = setTimeout(() => {
       toast.classList.add('hidden');
     }, 200);
   }, 4000);
+}
+
+/**
+ * Actualiza el indicador global de frescura / origen de datos en la barra superior.
+ * @param {string} text
+ * @param {boolean} [isFallback=false]
+ */
+export function updateFreshnessBadge(text, isFallback = false) {
+  const badge = document.getElementById('dataFreshnessBadge');
+  const label = document.getElementById('dataFreshnessText');
+  if (!badge || !label) return;
+  label.textContent = text;
+  badge.classList.toggle('fallback', Boolean(isFallback));
+  badge.classList.remove('hidden');
+}
+
+/**
+ * Sincroniza atributos de accesibilidad del botón de alternancia de tema.
+ * @param {boolean} isDark
+ */
+function syncThemeButtonA11y(isDark) {
+  const btn = document.getElementById('themeToggleBtn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(Boolean(isDark)));
+    btn.setAttribute('title', isDark ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro');
+  }
 }
 
 /**
@@ -70,11 +106,13 @@ export function showDataLoader(show, text = 'Cargando datos...') {
  */
 export function initTheme() {
   const savedTheme = localStorage.getItem('theme');
-  if (savedTheme === 'light') {
-    document.body.classList.remove('dark-theme');
-  } else {
+  const isDark = savedTheme !== 'light';
+  if (isDark) {
     document.body.classList.add('dark-theme');
+  } else {
+    document.body.classList.remove('dark-theme');
   }
+  syncThemeButtonA11y(isDark);
   setupChartGlobalDefaults();
 }
 
@@ -85,6 +123,7 @@ export function initTheme() {
 export function toggleTheme() {
   const isDark = document.body.classList.toggle('dark-theme');
   localStorage.setItem('theme', isDark ? 'dark' : 'light');
+  syncThemeButtonA11y(isDark);
   setupChartGlobalDefaults();
   updateChartThemeAll(isDark);
   return isDark;

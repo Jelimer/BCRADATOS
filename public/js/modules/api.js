@@ -11,9 +11,20 @@
  * @returns {Promise<Response>}
  */
 export async function fetchWithTimeout(resource, options = {}) {
-  const { timeout = 10000, ...fetchOptions } = options;
+  const { timeout = 10000, signal: externalSignal, ...fetchOptions } = options;
   const controller = new AbortController();
   const timerId = setTimeout(() => controller.abort(), timeout);
+
+  let onExternalAbort = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timerId);
+      controller.abort();
+    } else {
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   try {
     const response = await fetch(resource, {
@@ -25,6 +36,10 @@ export async function fetchWithTimeout(resource, options = {}) {
   } catch (error) {
     clearTimeout(timerId);
     throw error;
+  } finally {
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -46,24 +61,35 @@ async function parseJsonResponse(res, errorMessage = 'Error en respuesta de API'
   return await res.json();
 }
 
+/**
+ * Anexa ?nocache=true (o &nocache=true) cuando se solicita refresco forzado.
+ * @param {string} url
+ * @param {boolean} [forceRefresh=false]
+ * @returns {string}
+ */
+function withNoCache(url, forceRefresh = false) {
+  if (!forceRefresh) return url;
+  return url.includes('?') ? `${url}&nocache=true` : `${url}?nocache=true`;
+}
+
 // ==========================================
 // 1. ENDPOINTS BCRA MONETARIAS Y METODOLOGÍA
 // ==========================================
 
 export async function fetchBcraCatalog() {
-  const res = await fetchWithTimeout('/api/monetarias', { timeout: 12000 });
+  const res = await fetchWithTimeout('/api/monetarias', { timeout: 25000 });
   const data = await parseJsonResponse(res, 'Error al obtener catálogo del BCRA');
   return Array.isArray(data) ? data : (data.results || data.data || []);
 }
 
 export async function fetchBcraMethodology() {
-  const res = await fetchWithTimeout('/api/metodologia', { timeout: 8000 });
+  const res = await fetchWithTimeout('/api/metodologia', { timeout: 22000 });
   const data = await parseJsonResponse(res, 'Error al obtener metodología técnica del BCRA');
   return Array.isArray(data) ? data : (data.results || data.data || []);
 }
 
-export async function fetchBcraHistorical(idVariable) {
-  const res = await fetchWithTimeout(`/api/monetarias/${idVariable}`, { timeout: 15000 });
+export async function fetchBcraHistorical(idVariable, { signal } = {}) {
+  const res = await fetchWithTimeout(`/api/monetarias/${idVariable}`, { timeout: 32000, signal });
   const result = await parseJsonResponse(res, 'Error al obtener datos históricos del BCRA');
   
   let rawData = [];
@@ -90,7 +116,7 @@ export async function fetchBcraHistorical(idVariable) {
 
 export async function fetchIndecSeries(ids, limit = 1000) {
   const url = `/api/indec/series?ids=${encodeURIComponent(ids)}&limit=${limit}`;
-  const res = await fetchWithTimeout(url, { timeout: 15000 });
+  const res = await fetchWithTimeout(url, { timeout: 18000 });
   return await parseJsonResponse(res, 'Error al consultar series del INDEC');
 }
 
@@ -98,33 +124,38 @@ export async function fetchIndecSeries(ids, limit = 1000) {
 // 3. ENDPOINTS MERCADO CAMBIARIO Y COTIZACIONES
 // ==========================================
 
-export async function fetchMercadoLive(tipo) {
-  const res = await fetchWithTimeout(`/api/mercado/live/${tipo}`, { timeout: 6000 });
+export async function fetchCotizacionesLive({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/mercado/cotizaciones-live', forceRefresh), { timeout: 12000 });
+  return await parseJsonResponse(res, 'Error al obtener cotizaciones consolidadas en vivo');
+}
+
+export async function fetchMercadoLive(tipo, { forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache(`/api/mercado/live/${tipo}`, forceRefresh), { timeout: 12000 });
   return await parseJsonResponse(res, `Error al obtener cotización en vivo de ${tipo}`);
 }
 
-export async function fetchDolarBlueLive() {
-  const res = await fetchWithTimeout('/api/mercado-dolarapi/dolares/blue', { timeout: 6000 });
+export async function fetchDolarBlueLive({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/mercado-dolarapi/dolares/blue', forceRefresh), { timeout: 12000 });
   return await parseJsonResponse(res, 'Error al consultar cotización de Dólar Blue');
 }
 
-export async function fetchDivisasCambiarias() {
-  const res = await fetchWithTimeout('/api/bcra-cambiarias/Cotizaciones', { timeout: 8000 });
+export async function fetchDivisasCambiarias({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/bcra-cambiarias/Cotizaciones', forceRefresh), { timeout: 15000 });
   return await parseJsonResponse(res, 'Error al consultar cotizaciones cambiarias del BCRA');
 }
 
 export async function fetchDolarBlueHistorical() {
-  const res = await fetchWithTimeout('/api/argentinadatos/cotizaciones/dolares/blue', { timeout: 10000 });
+  const res = await fetchWithTimeout('/api/argentinadatos/cotizaciones/dolares/blue', { timeout: 18000 });
   return await parseJsonResponse(res, 'Error al consultar histórico de Dólar Blue');
 }
 
 export async function fetchDolarMepHistorical() {
-  const res = await fetchWithTimeout('/api/argentinadatos/cotizaciones/dolares/bolsa', { timeout: 10000 });
+  const res = await fetchWithTimeout('/api/argentinadatos/cotizaciones/dolares/bolsa', { timeout: 18000 });
   return await parseJsonResponse(res, 'Error al consultar histórico de Dólar MEP');
 }
 
 export async function fetchDolarOficialHistorical() {
-  const res = await fetchWithTimeout('/api/argentinadatos/cotizaciones/dolares/oficial', { timeout: 10000 });
+  const res = await fetchWithTimeout('/api/argentinadatos/cotizaciones/dolares/oficial', { timeout: 18000 });
   return await parseJsonResponse(res, 'Error al consultar histórico de Dólar Oficial');
 }
 
@@ -132,13 +163,13 @@ export async function fetchDolarOficialHistorical() {
 // 4. ENDPOINTS BYMA
 // ==========================================
 
-export async function fetchBymaPanel() {
-  const res = await fetchWithTimeout('/api/byma/panel/public-bonds', { timeout: 10000 });
+export async function fetchBymaPanel({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/byma/panel/public-bonds', forceRefresh), { timeout: 13000 });
   return await parseJsonResponse(res, 'Error al consultar panel de bonos en BYMA');
 }
 
 export async function fetchBymaBondInfo(symbol) {
-  const res = await fetchWithTimeout(`/api/byma/bond-info/${encodeURIComponent(symbol)}`, { timeout: 10000 });
+  const res = await fetchWithTimeout(`/api/byma/bond-info/${encodeURIComponent(symbol)}`, { timeout: 13000 });
   return await parseJsonResponse(res, `Error al consultar ficha del bono ${symbol}`);
 }
 
@@ -146,12 +177,12 @@ export async function fetchBymaHistorical(symbol, from, to) {
   let url = `/api/byma/historico/${encodeURIComponent(symbol)}?resolution=D`;
   if (from) url += `&from=${from}`;
   if (to) url += `&to=${to}`;
-  const res = await fetchWithTimeout(url, { timeout: 12000 });
+  const res = await fetchWithTimeout(url, { timeout: 15000 });
   return await parseJsonResponse(res, `Error al consultar histórico de ${symbol}`);
 }
 
-export async function fetchBymaIndicadores() {
-  const res = await fetchWithTimeout('/api/byma/indicadores', { timeout: 8000 });
+export async function fetchBymaIndicadores({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/byma/indicadores', forceRefresh), { timeout: 12000 });
   return await parseJsonResponse(res, 'Error al consultar indicadores de bonos');
 }
 
@@ -159,23 +190,33 @@ export async function fetchBymaIndicadores() {
 // 5. ENDPOINTS COMPARADOR (RÉGIMEN DE TRANSPARENCIA BCRA)
 // ==========================================
 
-export async function fetchPlazosFijos() {
-  const res = await fetchWithTimeout('/api/bcra-transparencia/PlazosFijos', { timeout: 15000 });
+export async function fetchPlazosFijos({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/bcra-transparencia/PlazosFijos', forceRefresh), { timeout: 22000 });
   return await parseJsonResponse(res, 'Error al consultar plazos fijos en BCRA');
 }
 
-export async function fetchComisiones() {
-  const res = await fetchWithTimeout('/api/bcra-transparencia/PaquetesProductos', { timeout: 15000 });
+export async function fetchPlazosFijosPanel({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/finanzas/plazos-fijos/panel', forceRefresh), { timeout: 15000 });
+  return await parseJsonResponse(res, 'Error al consultar panel consolidado de plazos fijos');
+}
+
+export async function fetchPlazosFijosHistorico({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/finanzas/plazos-fijos/historico', forceRefresh), { timeout: 18000 });
+  return await parseJsonResponse(res, 'Error al consultar histórico de tasas de plazos fijos');
+}
+
+export async function fetchComisiones({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/bcra-transparencia/PaquetesProductos', forceRefresh), { timeout: 22000 });
   return await parseJsonResponse(res, 'Error al consultar comisiones en BCRA');
 }
 
-export async function fetchPrestamos() {
-  const res = await fetchWithTimeout('/api/bcra-transparencia/Prestamos/Personales', { timeout: 15000 });
+export async function fetchPrestamos({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/bcra-transparencia/Prestamos/Personales', forceRefresh), { timeout: 22000 });
   return await parseJsonResponse(res, 'Error al consultar préstamos en BCRA');
 }
 
-export async function fetchHipotecarios() {
-  const res = await fetchWithTimeout('/api/transparencia/hipotecarios', { timeout: 10000 });
+export async function fetchHipotecarios({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/transparencia/hipotecarios', forceRefresh), { timeout: 13000 });
   return await parseJsonResponse(res, 'Error al consultar préstamos hipotecarios UVA');
 }
 
@@ -185,18 +226,18 @@ export async function fetchHipotecarios() {
 
 export async function fetchDeudas(cuit) {
   const cleanCuit = String(cuit || '').replace(/\D/g, '');
-  const res = await fetchWithTimeout(`/api/bcra-deudores/Deudas/${cleanCuit}`, { timeout: 20000 });
+  const res = await fetchWithTimeout(`/api/bcra-deudores/Deudas/${cleanCuit}`, { timeout: 25000 });
   return await parseJsonResponse(res, `Error al consultar central de deudores para CUIT ${cleanCuit}`);
 }
 
 export async function fetchDeudasHistoricas(cuit) {
   const cleanCuit = String(cuit || '').replace(/\D/g, '');
-  const res = await fetchWithTimeout(`/api/bcra-deudores/Deudas/Historicas/${cleanCuit}`, { timeout: 20000 });
+  const res = await fetchWithTimeout(`/api/bcra-deudores/Deudas/Historicas/${cleanCuit}`, { timeout: 25000 });
   return await parseJsonResponse(res, `Error al consultar historial crediticio de 24 meses para CUIT ${cleanCuit}`);
 }
 
 export async function fetchChequeDenunciado(banco, numero) {
-  const res = await fetchWithTimeout(`/api/bcra-cheques/denunciados/${encodeURIComponent(banco)}/${encodeURIComponent(numero)}`, { timeout: 15000 });
+  const res = await fetchWithTimeout(`/api/bcra-cheques/denunciados/${encodeURIComponent(banco)}/${encodeURIComponent(numero)}`, { timeout: 22000 });
   return await parseJsonResponse(res, `Error al consultar cheque ${numero}`);
 }
 
@@ -204,23 +245,18 @@ export async function fetchChequeDenunciado(banco, numero) {
 // 7. ENDPOINTS CRIPTOYA Y RENDIMIENTOS FINTECH
 // ==========================================
 
-export async function fetchCriptoYaDolar() {
-  const res = await fetchWithTimeout('/api/criptoya/dolar', { timeout: 8000 });
+export async function fetchCriptoYaDolar({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/criptoya/dolar', forceRefresh), { timeout: 12000 });
   return await parseJsonResponse(res, 'Error al obtener cotizaciones de dólar en CriptoYa');
 }
 
-export async function fetchCriptoYaCripto(coin = 'usdt', fiat = 'ars') {
-  const res = await fetchWithTimeout(`/api/criptoya/cripto/${coin}/${fiat}`, { timeout: 8000 });
-  return await parseJsonResponse(res, `Error al obtener cotizaciones cripto de ${coin}/${fiat}`);
-}
-
-export async function fetchCriptoYaBancos() {
-  const res = await fetchWithTimeout('/api/criptoya/bancos', { timeout: 8000 });
-  return await parseJsonResponse(res, 'Error al consultar cotizaciones bancarias de CriptoYa');
+export async function fetchUsdtArsFallback() {
+  const res = await fetchWithTimeout('/api/criptoya/cripto/usdt/ars', { timeout: 12000 });
+  return await parseJsonResponse(res, 'Error al obtener cotización de respaldo USDT/ARS');
 }
 
 export async function fetchFinanzasRendimientos(moneda = 'ARS') {
   const url = moneda ? `/api/finanzas/rendimientos?moneda=${encodeURIComponent(moneda)}` : '/api/finanzas/rendimientos';
-  const res = await fetchWithTimeout(url, { timeout: 12000 });
+  const res = await fetchWithTimeout(url, { timeout: 15000 });
   return await parseJsonResponse(res, 'Error al obtener rendimientos fintech');
 }

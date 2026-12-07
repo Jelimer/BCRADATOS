@@ -5,6 +5,17 @@
 
 const { cacheService } = require('../services/cacheService');
 
+// Registro de peticiones en vuelo para deduplicación singleflight por clave de caché
+const inFlight = new Map();
+
+function clearInFlight() {
+  inFlight.clear();
+}
+
+function getInFlightCount() {
+  return inFlight.size;
+}
+
 /**
  * Genera la clave de caché a partir de la petición HTTP.
  * @param {import('express').Request} req 
@@ -42,7 +53,7 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
   const condition = options.condition || (() => true);
   const injectCachedProperty = options.injectCachedProperty !== false;
 
-  return function (req, res, next) {
+  return async function (req, res, next) {
     // Solo cachear peticiones GET (o métodos explícitamente permitidos)
     if (req.method !== 'GET' && !options.allowNonGet) {
       res.setHeader('X-Cache', 'BYPASS');
@@ -62,43 +73,117 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
 
     const cacheKey = keyGen(req);
 
-    if (!bypassRequested) {
+    const serveFromCache = () => {
       const entry = cacheService.getEntry(cacheKey);
-      if (entry) {
-        // CACHE HIT
-        res.setHeader('X-Cache', 'HIT');
-        res.setHeader('X-Cache-TTL', entry.ttlRemaining);
-        res.setHeader('X-Cache-Key', cacheKey);
+      if (!entry) return false;
 
-        let data = entry.value;
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('X-Cache-TTL', entry.ttlRemaining);
+      res.setHeader('X-Cache-Key', cacheKey);
 
-        // Si es un objeto JSON plano, marcar "cached": true
-        if (injectCachedProperty && data && typeof data === 'object' && !Array.isArray(data)) {
-          data = {
-            ...data,
-            cached: true,
-            cachedAt: new Date(entry.createdAt).toISOString()
-          };
+      let data = entry.value;
+      if (injectCachedProperty && data && typeof data === 'object' && !Array.isArray(data)) {
+        data = {
+          ...data,
+          cached: true,
+          cachedAt: new Date(entry.createdAt).toISOString()
+        };
+      }
+
+      res.json(data);
+      return true;
+    };
+
+    if (!bypassRequested) {
+      if (serveFromCache()) return;
+
+      // Singleflight: esperar si ya hay una petición líder en vuelo para esta misma clave
+      let attempts = 0;
+      while (inFlight.has(cacheKey) && attempts < 2) {
+        attempts++;
+        const pendingFlight = inFlight.get(cacheKey);
+        try {
+          const result = await pendingFlight;
+          if (res.writableEnded || res.destroyed) return;
+
+          if (!result || result.kind === 'none') {
+            if (serveFromCache()) return;
+            continue;
+          }
+
+          res.setHeader('X-Cache', 'COALESCED');
+          res.setHeader('X-Cache-Key', cacheKey);
+
+          if (result.kind === 'send') {
+            if (result.contentType) {
+              res.setHeader('Content-Type', result.contentType);
+            }
+            return res.status(result.statusCode).send(result.body);
+          }
+
+          if (result.isCacheable) {
+            res.setHeader('X-Cache-TTL', ttlSeconds);
+          }
+
+          let outputBody = result.body;
+          if (injectCachedProperty && outputBody && typeof outputBody === 'object' && !Array.isArray(outputBody)) {
+            outputBody = {
+              ...outputBody,
+              cached: result.isCacheable ? true : (outputBody.cached !== undefined ? outputBody.cached : false),
+              ...(result.isCacheable && result.createdAt ? { cachedAt: new Date(result.createdAt).toISOString() } : {})
+            };
+          }
+
+          return res.status(result.statusCode).json(outputBody);
+        } catch (err) {
+          return next(err);
         }
-
-        return res.json(data);
       }
     }
 
-    // CACHE MISS
+    // CACHE MISS (líder en vuelo o BYPASS explícito)
+    let settled = false;
+    let settleFlight;
+    const flightPromise = new Promise((resolve) => {
+      settleFlight = resolve;
+    });
+
+    if (!bypassRequested) {
+      inFlight.set(cacheKey, flightPromise);
+    }
+
+    const finishFlight = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (!bypassRequested && inFlight.get(cacheKey) === flightPromise) {
+        inFlight.delete(cacheKey);
+      }
+      settleFlight(payload);
+    };
+
     res.setHeader('X-Cache', bypassRequested ? 'BYPASS' : 'MISS');
     res.setHeader('X-Cache-Key', cacheKey);
 
-    // Interceptar res.json para almacenar la respuesta antes de emitirla
     const originalJson = res.json.bind(res);
+    const originalSend = res.send.bind(res);
 
     res.json = function (body) {
-      // Solo guardar en caché respuestas exitosas (200 / 2xx) que no contengan error explícito
-      if (res.statusCode >= 200 && res.statusCode < 300 && (!body || body.error !== true)) {
+      const statusCode = res.statusCode || 200;
+      const isCacheable = statusCode >= 200 && statusCode < 300 && (!body || body.error !== true);
+      const createdAt = Date.now();
+
+      if (isCacheable) {
         cacheService.set(cacheKey, body, ttlSeconds);
       }
 
-      // Si el cuerpo es un objeto, asegurar indicador cached: false si corresponde
+      finishFlight({
+        kind: 'json',
+        statusCode,
+        body,
+        isCacheable,
+        createdAt
+      });
+
       let outputBody = body;
       if (injectCachedProperty && outputBody && typeof outputBody === 'object' && !Array.isArray(outputBody)) {
         if (outputBody.cached === undefined) {
@@ -112,11 +197,38 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
       return originalJson(outputBody);
     };
 
-    next();
+    res.send = function (body) {
+      if (!settled) {
+        const statusCode = res.statusCode || 200;
+        finishFlight({
+          kind: 'send',
+          statusCode,
+          body,
+          contentType: res.getHeader('Content-Type')
+        });
+      }
+      return originalSend(body);
+    };
+
+    res.once('finish', () => finishFlight({ kind: 'none' }));
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        finishFlight({ kind: 'none' });
+      }
+    });
+
+    try {
+      return next();
+    } catch (err) {
+      finishFlight({ kind: 'none' });
+      throw err;
+    }
   };
 }
 
 module.exports = {
   cacheMiddleware,
-  defaultKeyGenerator
+  defaultKeyGenerator,
+  clearInFlight,
+  getInFlightCount
 };

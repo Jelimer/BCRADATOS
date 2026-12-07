@@ -198,13 +198,18 @@ export const maxMinLabelPlugin = {
   }
 };
 
+export const LARGE_DATASET_THRESHOLD = 400;
+
 /**
  * Plugin de Chart.js para dar efecto de resplandor (glow) neón armónico a las series de líneas.
+ * Omite shadowBlur en series grandes (> 400 puntos) para preservar fluidez en canvas.
  */
 export const lineShadowPlugin = {
   id: 'lineShadow',
   beforeDatasetsDraw: (chart) => {
     if (chart.config?.type !== 'line') return;
+    const maxPts = (chart.data?.datasets || []).reduce((m, ds) => Math.max(m, ds?.data?.length || 0), 0);
+    if (maxPts > LARGE_DATASET_THRESHOLD) return;
     const ctx = chart.ctx;
     ctx.save();
     const firstDs = chart.data?.datasets?.[0];
@@ -217,7 +222,10 @@ export const lineShadowPlugin = {
   },
   afterDatasetsDraw: (chart) => {
     if (chart.config?.type === 'line') {
-      chart.ctx.restore();
+      const maxPts = (chart.data?.datasets || []).reduce((m, ds) => Math.max(m, ds?.data?.length || 0), 0);
+      if (maxPts <= LARGE_DATASET_THRESHOLD) {
+        chart.ctx.restore();
+      }
     }
   }
 };

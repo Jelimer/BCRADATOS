@@ -6,6 +6,7 @@
 
 const axios = require('axios');
 const https = require('https');
+const { cacheService } = require('./cacheService');
 
 // Agente HTTPS dedicado con rechazo SSL desactivado ÚNICAMENTE para el host de BYMA
 const bymaHttpsAgent = new https.Agent({
@@ -101,6 +102,63 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// ============================================================================
+// Circuit Breaker de 3 estados (CLOSED / OPEN / HALF_OPEN) por dominio (BYMA default + opt-in)
+// ============================================================================
+const DEFAULT_CIRCUIT_COOLDOWN_MS = Number(process.env.BYMA_CIRCUIT_COOLDOWN_MS) || 60000;
+const circuitBreakers = new Map();
+
+function getCircuitKey(fullUrl, options = {}) {
+  if (options.circuitBreaker === false) return null;
+  if (options.circuitBreakerKey) return options.circuitBreakerKey;
+  if (isBymaUrl(fullUrl)) return 'byma';
+  if (options.circuitBreaker === true) {
+    try {
+      return new URL(fullUrl).hostname;
+    } catch {
+      return fullUrl;
+    }
+  }
+  return null;
+}
+
+function isCircuitTripError(error) {
+  if (!error || error.isCircuitOpen) return false;
+  const status = error.response?.status;
+  if (typeof status === 'number') {
+    return status >= 500 || status === 429;
+  }
+  return true;
+}
+
+function createCircuitOpenError(circuitKey, openUntil) {
+  const remainingMs = Math.max(0, openUntil - Date.now());
+  const err = new Error(`Circuit breaker OPEN for ${circuitKey} (retry in ${remainingMs}ms)`);
+  err.code = 'ECIRCUITOPEN';
+  err.isCircuitOpen = true;
+  err.circuitKey = circuitKey;
+  return err;
+}
+
+function resetCircuitBreakers(circuitKey) {
+  if (circuitKey) {
+    circuitBreakers.delete(circuitKey);
+  } else {
+    circuitBreakers.clear();
+  }
+}
+
+function getCircuitState(circuitKey = 'byma') {
+  const entry = circuitBreakers.get(circuitKey);
+  if (!entry) {
+    return { state: 'CLOSED', openUntil: 0, probeInFlight: false, lastError: null };
+  }
+  return { ...entry };
+}
+
+// Limpiar estado del circuit breaker al ejecutar cacheService.clear() (no en delete())
+cacheService.onClear(() => resetCircuitBreakers());
+
 /**
  * Ejecuta una petición HTTP con reintentos y backoff exponencial.
  * @param {import('axios').AxiosRequestConfig} config 
@@ -120,6 +178,28 @@ async function executeRequest(config, options = {}) {
   const isByma = isBymaUrl(fullUrl);
   const isLoopback = isLoopbackUrl(fullUrl);
 
+  const circuitKey = getCircuitKey(fullUrl, options);
+  const cooldownMs = typeof options.circuitBreakerCooldownMs === 'number'
+    ? options.circuitBreakerCooldownMs
+    : DEFAULT_CIRCUIT_COOLDOWN_MS;
+  let isHalfOpenProbe = false;
+
+  if (circuitKey) {
+    const breaker = circuitBreakers.get(circuitKey);
+    if (breaker && breaker.state !== 'CLOSED') {
+      const now = Date.now();
+      if (now < breaker.openUntil) {
+        throw createCircuitOpenError(circuitKey, breaker.openUntil);
+      }
+      if (breaker.probeInFlight) {
+        throw createCircuitOpenError(circuitKey, now + 1000);
+      }
+      breaker.state = 'HALF_OPEN';
+      breaker.probeInFlight = true;
+      isHalfOpenProbe = true;
+    }
+  }
+
   const requestConfig = {
     ...config,
     headers: {
@@ -137,6 +217,9 @@ async function executeRequest(config, options = {}) {
   while (attempt <= maxRetries) {
     try {
       const response = await axios(requestConfig);
+      if (circuitKey) {
+        circuitBreakers.set(circuitKey, { state: 'CLOSED', openUntil: 0, probeInFlight: false, lastError: null });
+      }
       return response;
     } catch (err) {
       lastError = err;
@@ -153,11 +236,32 @@ async function executeRequest(config, options = {}) {
     }
   }
 
+  if (circuitKey) {
+    if (isCircuitTripError(lastError)) {
+      const openUntil = Date.now() + cooldownMs;
+      const prev = circuitBreakers.get(circuitKey);
+      if (!prev || prev.state !== 'OPEN') {
+        console.warn(`[httpClient] Circuit breaker OPEN para "${circuitKey}" durante ${cooldownMs}ms (${lastError?.message || 'error'})`);
+      }
+      circuitBreakers.set(circuitKey, {
+        state: 'OPEN',
+        openUntil,
+        probeInFlight: false,
+        lastError: lastError?.message || null
+      });
+    } else if (isHalfOpenProbe) {
+      circuitBreakers.set(circuitKey, { state: 'CLOSED', openUntil: 0, probeInFlight: false, lastError: null });
+    }
+  }
+
   throw lastError;
 }
 
 const httpClient = {
   TIMEOUTS,
+  isBymaUrl,
+  resetCircuitBreakers,
+  getCircuitState,
 
   /**
    * Realiza una petición GET.

@@ -9,9 +9,9 @@
 
 import { fetchBymaPanel, fetchBymaBondInfo, fetchBymaHistorical, fetchBymaIndicadores } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatValueCompact, formatDate, debounce } from './utils.js';
-import { showToast } from './ui.js';
-import { registerChart, unregisterChart } from './charts.js';
+import { formatValue, formatValueCompact, formatDate, debounce, escapeHtml, getTodayIsoLocal } from './utils.js';
+import { showToast, updateFreshnessBadge } from './ui.js';
+import { registerChart, unregisterChart, LARGE_DATASET_THRESHOLD } from './charts.js';
 
 // Precomputar mapa de prioridad para búsquedas O(1) en ordenamiento de bonos
 const PRIORITY_MAP = new Map([
@@ -23,74 +23,138 @@ const PRIORITY_MAP = new Map([
 
 export const tabByma = {
   initialized: false,
+  _initPromise: null,
+  _listenersBound: false,
+  _autoRefreshTimer: null,
+  selectRequestSeq: 0,
 
   async init() {
-    if (this.initialized) return;
-
-    // Buscador por ticker o descripción
-    const searchInput = document.getElementById('bymaSearchInput');
-    if (searchInput) {
-      searchInput.addEventListener('input', debounce((e) => {
-        appState.byma.searchQuery = e.target.value.toUpperCase().trim();
-        this.renderTable();
-      }, 150));
+    if (this.initialized) {
+      this.startAutoRefresh();
+      if (!clientCache.has('byma_panel_bonds')) {
+        this.refreshLive({ silent: true });
+      }
+      return;
     }
+    if (this._initPromise) return this._initPromise;
 
-    // Filtros de categoría (Todos, Soberanos USD, CER/Pesos, LECAP)
-    const catContainer = document.getElementById('bymaCategoryFilters');
-    if (catContainer) {
-      catContainer.addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-cat]');
-        if (btn) {
-          catContainer.querySelectorAll('button').forEach(b => b.classList.remove('active'));
-          btn.classList.add('active');
-          appState.byma.category = btn.getAttribute('data-cat') || 'all';
-          this.renderTable();
+    this._initPromise = (async () => {
+      if (!this._listenersBound) {
+        // Buscador por ticker o descripción
+        const searchInput = document.getElementById('bymaSearchInput');
+        const clearBtn = document.getElementById('clearBymaSearchBtn');
+        if (searchInput) {
+          searchInput.addEventListener('input', debounce((e) => {
+            const rawVal = e.target.value || '';
+            if (clearBtn) clearBtn.classList.toggle('hidden', rawVal.length === 0);
+            appState.byma.searchQuery = rawVal.toUpperCase().trim();
+            this.renderTable();
+          }, 150));
         }
-      });
-    }
 
-    // Selector de rango temporal para el gráfico histórico del bono
-    const chartRanges = document.getElementById('bymaChartRanges');
-    if (chartRanges) {
-      chartRanges.addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-days]');
-        if (btn) {
-          chartRanges.querySelectorAll('button').forEach(b => b.classList.remove('active'));
-          btn.classList.add('active');
-          appState.byma.chartRange = btn.getAttribute('data-days') || '180';
-          if (appState.byma.selectedBond) {
-            this.loadAndRenderChart(appState.byma.selectedBond);
-          }
+        if (clearBtn) {
+          clearBtn.addEventListener('click', () => {
+            if (searchInput) {
+              searchInput.value = '';
+              searchInput.focus();
+            }
+            clearBtn.classList.add('hidden');
+            appState.byma.searchQuery = '';
+            this.renderTable();
+          });
         }
-      });
-    }
 
-    // Delegación de eventos en tabla de bonos
-    const tableBody = document.getElementById('bymaTableBody');
-    if (tableBody) {
-      tableBody.addEventListener('click', (e) => {
-        const tr = e.target.closest('tr[data-symbol]');
-        if (tr) {
-          const sym = tr.getAttribute('data-symbol');
-          const bond = appState.byma.bonds.find(b => b.symbol === sym);
-          if (bond) this.handleSelectBond(bond, tr);
+        // Filtros de categoría (Todos, Soberanos USD, CER/Pesos, LECAP)
+        const catContainer = document.getElementById('bymaCategoryFilters');
+        if (catContainer) {
+          catContainer.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-cat]');
+            if (btn) {
+              catContainer.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+              btn.classList.add('active');
+              appState.byma.category = btn.getAttribute('data-cat') || 'all';
+              this.renderTable();
+            }
+          });
         }
-      });
-    }
 
-    // Cargar panel e indicadores macroeconómicos concurrentemente
-    await Promise.all([
-      this.fetchPanel(),
-      this.fetchIndicadores()
-    ]);
+        // Selector de rango temporal para el gráfico histórico del bono
+        const chartRanges = document.getElementById('bymaChartRanges');
+        if (chartRanges) {
+          chartRanges.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-days]');
+            if (btn) {
+              chartRanges.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+              btn.classList.add('active');
+              appState.byma.chartRange = btn.getAttribute('data-days') || '180';
+              if (appState.byma.selectedBond) {
+                this.loadAndRenderChart(appState.byma.selectedBond, this.selectRequestSeq);
+              }
+            }
+          });
+        }
 
-    this.initialized = true;
+        // Delegación de eventos en tabla de bonos
+        const tableBody = document.getElementById('bymaTableBody');
+        if (tableBody) {
+          tableBody.addEventListener('click', (e) => {
+            const tr = e.target.closest('tr[data-symbol]');
+            if (tr) {
+              const sym = tr.getAttribute('data-symbol');
+              const bond = appState.byma.bonds.find(b => b.symbol === sym);
+              if (bond) this.handleSelectBond(bond, tr);
+            }
+          });
+        }
+
+        this._listenersBound = true;
+      }
+
+      // Cargar panel e indicadores macroeconómicos concurrentemente
+      await Promise.all([
+        this.fetchPanel(),
+        this.fetchIndicadores()
+      ]);
+
+      this.initialized = true;
+      this.startAutoRefresh();
+    })().finally(() => {
+      this._initPromise = null;
+    });
+
+    return this._initPromise;
   },
 
-  async fetchIndicadores() {
+  startAutoRefresh() {
+    this.stopAutoRefresh();
+    if (typeof setInterval !== 'function') return;
+    this._autoRefreshTimer = setInterval(() => {
+      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (isHidden || appState.activeTab !== 'byma') return;
+      this.refreshLive({ forceRefresh: false, silent: true });
+    }, 30 * 1000);
+    if (this._autoRefreshTimer && typeof this._autoRefreshTimer.unref === 'function') {
+      this._autoRefreshTimer.unref();
+    }
+  },
+
+  stopAutoRefresh() {
+    if (this._autoRefreshTimer) {
+      clearInterval(this._autoRefreshTimer);
+      this._autoRefreshTimer = null;
+    }
+  },
+
+  async refreshLive({ forceRefresh = false, silent = false } = {}) {
+    await Promise.all([
+      this.fetchPanel({ forceRefresh, silent }),
+      this.fetchIndicadores({ forceRefresh })
+    ]);
+  },
+
+  async fetchIndicadores({ forceRefresh = false } = {}) {
     try {
-      const data = await fetchBymaIndicadores();
+      const data = await fetchBymaIndicadores({ forceRefresh });
       if (data) {
         appState.byma.indicadores = data;
         const rpEl = document.getElementById('bymaRiesgoPaisValue');
@@ -120,8 +184,8 @@ export const tabByma = {
     }
   },
 
-  async fetchPanel() {
-    const cached = clientCache.get('byma_panel_bonds');
+  async fetchPanel({ forceRefresh = false, silent = false } = {}) {
+    const cached = !forceRefresh ? clientCache.get('byma_panel_bonds') : null;
     if (cached) {
       appState.byma.bonds = cached.bonds;
       appState.byma.marketOpen = cached.marketOpen;
@@ -132,11 +196,11 @@ export const tabByma = {
       return;
     }
 
-    const loader = document.getElementById('loadingBymaOverlay');
+    const loader = !silent ? document.getElementById('loadingBymaOverlay') : null;
     if (loader) loader.classList.remove('hidden');
 
     try {
-      const result = await fetchBymaPanel();
+      const result = await fetchBymaPanel({ forceRefresh });
       const bondList = Array.isArray(result) ? result : (result.data || []);
       appState.byma.bonds = bondList;
       appState.byma.marketOpen = result.marketOpen !== undefined ? result.marketOpen : false;
@@ -146,20 +210,29 @@ export const tabByma = {
         bonds: appState.byma.bonds,
         marketOpen: appState.byma.marketOpen,
         isFallback: appState.byma.isFallback
-      }, 60 * 1000);
+      }, 30 * 1000);
 
       this.updateMarketStatusUI();
       this.renderTable();
-      this.autoSelectFirstBond();
+      if (!appState.byma.selectedBond) {
+        this.autoSelectFirstBond();
+      }
+      const timeStr = new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      updateFreshnessBadge(
+        appState.byma.isFallback ? `BYMA • Último cierre (${timeStr})` : `BYMA • En vivo (${timeStr})`,
+        Boolean(appState.byma.isFallback)
+      );
 
-      if (appState.byma.marketOpen === false || appState.byma.isFallback === true) {
-        showToast('Panel de bonos BYMA cargado (Mercado cerrado — Precios de último cierre oficial).', 'warning');
-      } else {
-        showToast('Panel de bonos de BYMA conectado en vivo.', 'success');
+      if (!silent) {
+        if (appState.byma.marketOpen === false || appState.byma.isFallback === true) {
+          showToast('Panel de bonos BYMA cargado (Mercado cerrado — Precios de último cierre oficial).', 'warning');
+        } else {
+          showToast('Panel de bonos de BYMA conectado en vivo.', 'success');
+        }
       }
     } catch (error) {
       console.error('[BYMA] Error al conectar con panel:', error);
-      showToast('Error al conectar con BYMA.', 'danger');
+      if (!silent) showToast('Error al conectar con BYMA.', 'danger');
     } finally {
       if (loader) loader.classList.add('hidden');
     }
@@ -173,19 +246,17 @@ export const tabByma = {
     if (statusText) {
       if (appState.byma.marketOpen === true) {
         statusText.textContent = 'Mercado Abierto';
-        statusText.style.color = 'var(--success)';
+        statusText.className = 'kpi-value kpi-value-sm text-success';
         if (statusSubtext) statusSubtext.textContent = 'Rueda bursátil BYMA en vivo';
         if (statusIconWrapper) {
-          statusIconWrapper.style.background = 'rgba(48, 209, 88, 0.15)';
-          statusIconWrapper.style.color = '#30d158';
+          statusIconWrapper.className = 'kpi-icon-wrapper kpi-icon-green';
         }
       } else {
         statusText.textContent = 'Mercado Cerrado';
-        statusText.style.color = 'var(--warning)';
+        statusText.className = 'kpi-value kpi-value-sm text-warning';
         if (statusSubtext) statusSubtext.textContent = 'Mostrando último cierre oficial';
         if (statusIconWrapper) {
-          statusIconWrapper.style.background = 'rgba(255, 214, 10, 0.15)';
-          statusIconWrapper.style.color = '#ffd60a';
+          statusIconWrapper.className = 'kpi-icon-wrapper kpi-icon-amber';
         }
       }
     }
@@ -239,40 +310,41 @@ export const tabByma = {
     }
 
     if (filtered.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4" style="color: var(--text-secondary);">No se encontraron especies con los filtros aplicados.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron especies con los filtros aplicados.</td></tr>';
       return;
     }
+
+    const fragment = document.createDocumentFragment();
+    const selectedSymbol = appState.byma.selectedBond?.symbol;
 
     filtered.forEach(b => {
       const tr = document.createElement('tr');
       const varPct = (b.imbalance || 0) * 100;
-      const varClass = varPct > 0 ? 'text-success' : (varPct < 0 ? 'text-danger' : '');
+      const varClass = varPct > 0 ? 'text-success' : (varPct < 0 ? 'text-danger' : 'text-muted');
       const varText = varPct !== 0 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
 
       const isUsd = b.denominationCcy === 'USD' || b.symbol.endsWith('D');
       const ccySymbol = isUsd ? 'US$' : '$';
       const formattedPrice = `${ccySymbol} ${formatValue(b.trade)}`;
+      const safeSymbol = escapeHtml(b.symbol);
 
       tr.setAttribute('data-symbol', b.symbol);
-      tr.style.cursor = 'pointer';
+      tr.className = selectedSymbol === b.symbol ? 'byma-row active' : 'byma-row';
       tr.innerHTML = `
         <td>
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <span class="font-bold" style="color: var(--text-primary); font-size: 13.5px;">${b.symbol}</span>
-            <span style="font-size: 9.5px; padding: 1px 5px; border-radius: 3px; font-weight: 600; background: ${isUsd ? 'rgba(10, 132, 255, 0.2); color: #0a84ff;' : 'rgba(48, 209, 88, 0.2); color: #30d158;'}">${isUsd ? 'USD' : 'ARS'}</span>
+          <div class="byma-symbol-cell">
+            <span class="font-bold byma-symbol-text">${safeSymbol}</span>
+            <span class="byma-ccy-pill ${isUsd ? 'ccy-usd' : 'ccy-ars'}">${isUsd ? 'USD' : 'ARS'}</span>
           </div>
         </td>
-        <td class="text-right font-medium" style="font-size: 13px;">${formattedPrice}</td>
-        <td class="text-right ${varClass}" style="font-weight: 600;">${varText}</td>
-        <td class="text-right text-muted" style="font-size: 12px;">${formatValueCompact(b.volumeAmount || b.tradeVolume)}</td>
+        <td class="text-right font-medium cell-sm">${formattedPrice}</td>
+        <td class="text-right font-semibold ${varClass}">${varText}</td>
+        <td class="text-right text-muted cell-xs">${formatValueCompact(b.volumeAmount || b.tradeVolume)}</td>
       `;
 
-      if (appState.byma.selectedBond && appState.byma.selectedBond.symbol === b.symbol) {
-        tr.classList.add('active');
-      }
-
-      tbody.appendChild(tr);
+      fragment.appendChild(tr);
     });
+    tbody.appendChild(fragment);
   },
 
   autoSelectFirstBond() {
@@ -285,9 +357,14 @@ export const tabByma = {
   },
 
   async handleSelectBond(bond, rowElement) {
+    const seq = ++this.selectRequestSeq;
     appState.byma.selectedBond = bond;
 
-    document.querySelectorAll('#bymaTableBody tr').forEach(r => r.classList.remove('active'));
+    const tableBody = document.getElementById('bymaTableBody');
+    if (tableBody && typeof tableBody.querySelector === 'function') {
+      const prevActive = tableBody.querySelector('tr.active');
+      if (prevActive) prevActive.classList.remove('active');
+    }
     if (rowElement) {
       rowElement.classList.add('active');
     }
@@ -309,35 +386,39 @@ export const tabByma = {
     if (nameEl) nameEl.textContent = bond.symbol;
     if (ccyBadgeEl) {
       ccyBadgeEl.textContent = isUsd ? 'USD Cable / MEP' : 'Pesos (ARS)';
-      ccyBadgeEl.style.background = isUsd ? 'rgba(10, 132, 255, 0.2)' : 'rgba(48, 209, 88, 0.2)';
-      ccyBadgeEl.style.color = isUsd ? '#0a84ff' : '#30d158';
+      ccyBadgeEl.className = `badge byma-ccy-pill ${isUsd ? 'ccy-usd' : 'ccy-ars'}`;
     }
     if (priceDisplayEl) {
       priceDisplayEl.textContent = `${ccyPrefix} ${formatValue(bond.trade)}`;
     }
     if (varDisplayEl) {
       const varPct = (bond.imbalance || 0) * 100;
-      varDisplayEl.className = varPct > 0 ? 'text-success' : (varPct < 0 ? 'text-danger' : 'text-muted');
+      varDisplayEl.className = varPct > 0 ? 'text-success font-semibold' : (varPct < 0 ? 'text-danger font-semibold' : 'text-muted font-semibold');
       varDisplayEl.textContent = varPct !== 0 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
     }
     if (descEl) {
       descEl.textContent = bond.description || 'Título Público Soberano';
     }
 
-    // 1. Cargar ficha técnica
-    await this.loadTechnicalSheet(bond);
-
-    // 2. Cargar gráfico histórico de precios
-    await this.loadAndRenderChart(bond);
-
-    // 3. Renderizar flujo de fondos futuro
+    // Flujo de fondos inmediato (sincrónico)
     this.renderCashFlow(bond.symbol);
+
+    // Ficha técnica y gráfico histórico en paralelo con guarda de secuencia
+    await Promise.all([
+      this.loadTechnicalSheet(bond, seq),
+      this.loadAndRenderChart(bond, seq)
+    ]);
   },
 
-  async loadTechnicalSheet(bond) {
-    const cleanSymbol = bond.symbol.replace(/\s+(24HS|CI|48HS|72HS)$/i, '').replace(/[D|C|X|Y|Z]$/, '').trim();
+  async loadTechnicalSheet(bond, seq = this.selectRequestSeq) {
+    const cleanSymbol = bond.symbol.toUpperCase().replace(/\s+(24HS|CI|48HS|72HS)$/i, '').replace(/[DCXYZ]$/i, '').trim();
     const cacheKey = `byma_bond_info_${cleanSymbol}`;
     let info = clientCache.get(cacheKey);
+
+    if (!info && bond.technicalSheet && typeof bond.technicalSheet === 'object') {
+      info = bond.technicalSheet;
+      clientCache.set(cacheKey, info, 10 * 60 * 1000);
+    }
 
     if (!info) {
       try {
@@ -354,6 +435,8 @@ export const tabByma = {
         info = bond.technicalSheet || null;
       }
     }
+
+    if (seq !== this.selectRequestSeq) return;
 
     const descEl = document.getElementById('bymaBonoDesc');
     const isinEl = document.getElementById('bonoIsin');
@@ -393,8 +476,9 @@ export const tabByma = {
     }
   },
 
-  async loadAndRenderChart(bond) {
+  async loadAndRenderChart(bond, seq = this.selectRequestSeq) {
     const canvas = document.getElementById('bymaBonoChart');
+    const emptyEl = document.getElementById('bymaChartEmptyState');
     if (!canvas) return;
 
     const ctx = canvas.getContext('2d');
@@ -406,6 +490,9 @@ export const tabByma = {
 
     if (cachedHist) {
       historyData = cachedHist;
+    } else if (bond.historicalSeries && bond.historicalSeries.s === 'ok' && Array.isArray(bond.historicalSeries.c) && bond.historicalSeries.c.length > 0) {
+      historyData = bond.historicalSeries;
+      clientCache.set(cacheKey, historyData, 5 * 60 * 1000);
     } else {
       try {
         const nowUnix = Math.floor(Date.now() / 1000);
@@ -425,20 +512,27 @@ export const tabByma = {
       }
     }
 
+    if (seq !== this.selectRequestSeq) return;
+
     if (!historyData || !Array.isArray(historyData.c) || historyData.c.length === 0) {
       if (appState.byma.chart) {
         unregisterChart(appState.byma.chart);
         appState.byma.chart = null;
       }
+      canvas.classList.add('hidden');
+      if (emptyEl) emptyEl.classList.remove('hidden');
       return;
     }
+
+    canvas.classList.remove('hidden');
+    if (emptyEl) emptyEl.classList.add('hidden');
 
     // Filtrar por rango temporal
     const daysRange = appState.byma.chartRange || '180';
     let count = historyData.c.length;
     if (daysRange !== 'all') {
       const targetDays = parseInt(daysRange, 10);
-      // Asumir ~20 días bursátiles por mes
+      // Asumir ~21 días bursátiles por mes
       const points = Math.min(count, Math.round(targetDays * (21 / 30)));
       count = points > 5 ? points : count;
     }
@@ -446,9 +540,17 @@ export const tabByma = {
     const tSlice = historyData.t.slice(-count);
     const cSlice = historyData.c.slice(-count);
 
+    const includeYear = daysRange === 'all' || parseInt(daysRange, 10) > 180 || (
+      tSlice.length > 1 &&
+      new Date(tSlice[0] * 1000).getFullYear() !== new Date(tSlice[tSlice.length - 1] * 1000).getFullYear()
+    );
+    const labelFormatOpts = includeYear
+      ? { day: '2-digit', month: '2-digit', year: '2-digit' }
+      : { day: '2-digit', month: '2-digit' };
+
     const labels = tSlice.map(ts => {
       const d = new Date(ts * 1000);
-      return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' });
+      return d.toLocaleDateString('es-AR', labelFormatOpts);
     });
 
     const isUsd = bond.denominationCcy === 'USD' || bond.symbol.endsWith('D');
@@ -459,6 +561,11 @@ export const tabByma = {
     gradient.addColorStop(0, isUsd ? 'rgba(10, 132, 255, 0.28)' : 'rgba(48, 209, 88, 0.28)');
     gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
 
+    const isDark = document.body.classList.contains('dark-theme');
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+    const isLarge = cSlice.length > LARGE_DATASET_THRESHOLD;
+
     // Actualización in-place si la instancia de Chart.js ya existe (cero parpadeo de canvas)
     if (appState.byma.chart) {
       appState.byma.chart.data.labels = labels;
@@ -468,6 +575,7 @@ export const tabByma = {
       appState.byma.chart.data.datasets[0].backgroundColor = gradient;
       appState.byma.chart.data.datasets[0].pointBackgroundColor = lineColor;
       appState.byma.chart.data.datasets[0].pointRadius = cSlice.length > 60 ? 0 : 2.5;
+      appState.byma.chart.options.animation = isLarge ? false : undefined;
       if (appState.byma.chart.options?.scales?.y?.ticks) {
         appState.byma.chart.options.scales.y.ticks.callback = (v) => isUsd ? `US$ ${v}` : `$ ${formatValueCompact(v)}`;
       }
@@ -481,10 +589,6 @@ export const tabByma = {
       appState.byma.chart.update('active');
       return;
     }
-
-    const isDark = document.body.classList.contains('dark-theme');
-    const textColor = isDark ? '#94a3b8' : '#64748b';
-    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
 
     appState.byma.chart = new Chart(ctx, {
       type: 'line',
@@ -506,6 +610,7 @@ export const tabByma = {
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        animation: isLarge ? false : undefined,
         interaction: {
           mode: 'index',
           intersect: false
@@ -564,24 +669,28 @@ export const tabByma = {
 
     const flows = this.calculateBonoCashFlow(symbol);
     if (flows.length > 0) {
+      const fragment = document.createDocumentFragment();
       flows.forEach(f => {
         const tr = document.createElement('tr');
-        const colorStyle = f.concepto === 'Amortización' ? 'color: var(--theme-byma); font-weight: 600;' : '';
+        const amountClass = f.concepto === 'Amortización' ? 'text-right font-bold byma-amort-cell' : 'text-right font-medium';
         tr.innerHTML = `
-          <td>${f.fecha}</td>
-          <td>${f.concepto}</td>
-          <td class="text-right font-medium" style="${colorStyle}">${f.monto}</td>
+          <td>${escapeHtml(f.fecha)}</td>
+          <td>${escapeHtml(f.concepto)}</td>
+          <td class="${amountClass}">${escapeHtml(f.monto)}</td>
         `;
-        cashFlowBody.appendChild(tr);
+        fragment.appendChild(tr);
       });
+      cashFlowBody.appendChild(fragment);
     } else {
       cashFlowBody.innerHTML = '<tr><td colspan="3" class="text-center text-muted py-3">No hay cupones de cobro futuros proyectados.</td></tr>';
     }
   },
 
-  calculateBonoCashFlow(symbol) {
-    const clean = symbol.replace(/\s+(24HS|CI|48HS|72HS)$/i, '').replace(/[D|C|X|Y|Z]$/, '').toUpperCase();
-    const hoy = new Date('2026-09-06');
+  calculateBonoCashFlow(symbol, hoyIso = getTodayIsoLocal()) {
+    const clean = String(symbol || '')
+      .toUpperCase()
+      .replace(/\s+(24HS|CI|48HS|72HS)$/i, '')
+      .replace(/[DCXYZ]$/i, '');
     const flows = [];
 
     if (clean === 'AL30' || clean === 'GD30') {
@@ -596,7 +705,7 @@ export const tabByma = {
         { fecha: '2030-07-09', amort: 9.0, int: 0.875 }
       ];
       cronograma.forEach(c => {
-        if (new Date(c.fecha) >= hoy) {
+        if (c.fecha >= hoyIso) {
           const f = formatDate(c.fecha);
           flows.push({ fecha: f, concepto: 'Interés', monto: `${c.int.toFixed(3)}%` });
           flows.push({ fecha: f, concepto: 'Amortización', monto: `${c.amort.toFixed(1)}%` });
@@ -613,7 +722,7 @@ export const tabByma = {
         cronograma.push({ fecha: `${anio + 1}-01-09`, amort: 4.54, int: 2.50 });
       }
       cronograma.forEach(c => {
-        if (new Date(c.fecha) >= hoy) {
+        if (c.fecha >= hoyIso) {
           const f = formatDate(c.fecha);
           flows.push({ fecha: f, concepto: 'Interés', monto: `${c.int.toFixed(3)}%` });
           if (c.amort > 0) {
@@ -633,7 +742,7 @@ export const tabByma = {
         cronograma.push({ fecha: `${anio + 1}-01-09`, amort: 6.66, int: 2.00 });
       }
       cronograma.forEach(c => {
-        if (new Date(c.fecha) >= hoy) {
+        if (c.fecha >= hoyIso) {
           const f = formatDate(c.fecha);
           flows.push({ fecha: f, concepto: 'Interés', monto: `${c.int.toFixed(3)}%` });
           if (c.amort > 0) {
@@ -651,24 +760,31 @@ export const tabByma = {
         { fecha: '2029-07-09', amort: 10.0, int: 0.875 }
       ];
       cronograma.forEach(c => {
-        if (new Date(c.fecha) >= hoy) {
+        if (c.fecha >= hoyIso) {
           const f = formatDate(c.fecha);
           flows.push({ fecha: f, concepto: 'Interés', monto: `${c.int.toFixed(3)}%` });
           flows.push({ fecha: f, concepto: 'Amortización', monto: `${c.amort.toFixed(1)}%` });
         }
       });
     } else if (clean === 'TX26') {
-      flows.push({ fecha: '09/11/2026', concepto: 'Amortización Final + CER', monto: '100% + CER' });
+      if ('2026-11-09' >= hoyIso) {
+        flows.push({ fecha: '09/11/2026', concepto: 'Amortización Final + CER', monto: '100% + CER' });
+      }
     } else if (clean === 'TX28') {
-      flows.push({ fecha: '09/11/2027', concepto: 'Amortización Cuota 1 + CER', monto: '50% + CER' });
-      flows.push({ fecha: '09/11/2028', concepto: 'Amortización Final + CER', monto: '50% + CER' });
+      if ('2027-11-09' >= hoyIso) {
+        flows.push({ fecha: '09/11/2027', concepto: 'Amortización Cuota 1 + CER', monto: '50% + CER' });
+      }
+      if ('2028-11-09' >= hoyIso) {
+        flows.push({ fecha: '09/11/2028', concepto: 'Amortización Final + CER', monto: '50% + CER' });
+      }
     }
 
-    if (symbol.startsWith('S') || symbol.startsWith('B')) {
+    if (clean.startsWith('S') || clean.startsWith('B')) {
       const bondInfo = appState.byma.bonds.find(b => b.symbol === symbol);
-      if (bondInfo && bondInfo.maturityDate) {
+      const maturity = bondInfo?.maturityDate ? String(bondInfo.maturityDate).split('T')[0] : '';
+      if (maturity && maturity >= hoyIso) {
         flows.push({
-          fecha: formatDate(bondInfo.maturityDate),
+          fecha: formatDate(maturity),
           concepto: 'Amortización + Rendimiento Capitalizable',
           monto: '100% (Liquidación al Vencimiento)'
         });

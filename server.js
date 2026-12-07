@@ -37,16 +37,59 @@ app.use(compression({
 app.use(cors());
 app.use(express.json());
 
-// Servir archivos estáticos del frontend sin caché rancia
+// Servir archivos estáticos del frontend con revalidación condicional (ETag/304)
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders: (res, filePath) => {
     if (filePath.endsWith('.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
     }
   }
 }));
+
+// Helpers de validación contra path traversal y abuso de subrutas en proxies
+function hasDangerousPathTokens(rawStr = '') {
+  return /(\.\.|%2e|%2f|%5c|%00|%0d|%0a|%09|\/\/|\\|@|[\x00-\x1f\x7f])/i.test(String(rawStr || ''));
+}
+
+function requireGetOrHead(req, res, next) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return res.status(405).json({
+      error: true,
+      status: 405,
+      message: 'Método HTTP no permitido en proxy de lectura.',
+      path: req.originalUrl
+    });
+  }
+  next();
+}
+
+function validateProxySubpath(allowRegex, message = 'Ruta de proxy no permitida.') {
+  return (req, res, next) => {
+    const rawSubpath = (req.originalUrl || req.url || '').split('?')[0];
+    if (hasDangerousPathTokens(rawSubpath) || hasDangerousPathTokens(req.path) || !allowRegex.test(req.path)) {
+      return res.status(400).json({
+        error: true,
+        status: 400,
+        message,
+        path: req.originalUrl
+      });
+    }
+    next();
+  };
+}
+
+const ALLOWED_DATA912_TIPOS = new Set([
+  'mep', 'ccl', 'arg_stocks', 'arg_cedears', 'arg_bonds',
+  'arg_notes', 'arg_corp', 'arg_adrs', 'arg_options'
+]);
+
+const ALLOWED_CRIPTO_COINS = new Set([
+  'usdt', 'usdc', 'dai', 'btc', 'eth', 'sol', 'bnb', 'ada', 'xrp', 'ltc', 'doge', 'matic'
+]);
+
+const ALLOWED_CRIPTO_FIATS = new Set([
+  'ars', 'usd', 'brl', 'eur', 'clp', 'uyu'
+]);
 
 // Bases de APIs del BCRA e INDEC
 const BCRA_MONETARIAS_BASE = 'https://api.bcra.gob.ar/estadisticas/v4.0';
@@ -70,17 +113,23 @@ const CRIPTOYA_FALLBACK_BANCOS_KEY = 'criptoya:last_valid_bancos';
 const CRIPTOYA_FALLBACK_INDICADORES_KEY = 'criptoya:last_valid_indicadores';
 const FINANZAS_FALLBACK_RENDIMIENTOS_KEY = 'finanzas:last_valid_rendimientos';
 
-// Carga del snapshot persistente oficial de bonos de BYMA para contingencia 24/7
+// Carga perezosa del snapshot persistente oficial de bonos de BYMA para contingencia 24/7
 let persistentBondsSnapshot = null;
-try {
-  const snapshotFile = path.join(__dirname, 'data', 'byma_bonds_snapshot.json');
-  if (fs.existsSync(snapshotFile)) {
-    persistentBondsSnapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'));
-    cacheService.set(BYMA_FALLBACK_CACHE_KEY, persistentBondsSnapshot, cacheService.TTL.FALLBACK_PERSISTENT);
-    console.log(`[BYMA] Snapshot persistente de bonos cargado (${persistentBondsSnapshot.data?.length || 0} especies).`);
+let bondsSnapshotLoaded = false;
+
+function getPersistentBondsSnapshot() {
+  if (bondsSnapshotLoaded) return persistentBondsSnapshot;
+  bondsSnapshotLoaded = true;
+  try {
+    const snapshotFile = path.join(__dirname, 'data', 'byma_bonds_snapshot.json');
+    if (fs.existsSync(snapshotFile)) {
+      persistentBondsSnapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'));
+      console.log(`[BYMA] Snapshot persistente de bonos cargado (${persistentBondsSnapshot.data?.length || 0} especies).`);
+    }
+  } catch (e) {
+    console.warn('[BYMA] No se pudo cargar snapshot persistente de bonos:', e.message);
   }
-} catch (e) {
-  console.warn('[BYMA] No se pudo cargar snapshot persistente de bonos:', e.message);
+  return persistentBondsSnapshot;
 }
 
 function getFallbackBondsPanel() {
@@ -88,10 +137,23 @@ function getFallbackBondsPanel() {
   if (cachedPanel && Array.isArray(cachedPanel.data) && cachedPanel.data.length > 0) {
     return cachedPanel;
   }
-  if (persistentBondsSnapshot && Array.isArray(persistentBondsSnapshot.data) && persistentBondsSnapshot.data.length > 0) {
-    return persistentBondsSnapshot;
+  const diskSnapshot = getPersistentBondsSnapshot();
+  if (diskSnapshot && Array.isArray(diskSnapshot.data) && diskSnapshot.data.length > 0) {
+    return diskSnapshot;
   }
   return null;
+}
+
+function projectSlimBondsPanel(panel) {
+  if (!panel || !Array.isArray(panel.data)) return panel;
+  return {
+    ...panel,
+    data: panel.data.map((bond) => {
+      if (!bond || typeof bond !== 'object') return bond;
+      const { technicalSheet, historicalSeries, ...slimBond } = bond;
+      return slimBond;
+    })
+  };
 }
 
 /**
@@ -106,17 +168,23 @@ function findFallbackBond(...symbols) {
   return panel.data.find(b => candidates.includes(b.symbol)) || null;
 }
 
-// Carga del snapshot persistente oficial de series de INDEC para contingencia
+// Carga perezosa del snapshot persistente oficial de series de INDEC para contingencia
 let persistentIndecSnapshot = null;
-try {
-  const indecSnapshotFile = path.join(__dirname, 'data', 'indec_series_snapshot.json');
-  if (fs.existsSync(indecSnapshotFile)) {
-    persistentIndecSnapshot = JSON.parse(fs.readFileSync(indecSnapshotFile, 'utf-8'));
-    cacheService.set(INDEC_FALLBACK_CACHE_KEY, persistentIndecSnapshot, cacheService.TTL.FALLBACK_PERSISTENT);
-    console.log(`[INDEC] Snapshot persistente de series cargado (${Object.keys(persistentIndecSnapshot.series || {}).length} series).`);
+let indecSnapshotLoaded = false;
+
+function getPersistentIndecSnapshot() {
+  if (indecSnapshotLoaded) return persistentIndecSnapshot;
+  indecSnapshotLoaded = true;
+  try {
+    const indecSnapshotFile = path.join(__dirname, 'data', 'indec_series_snapshot.json');
+    if (fs.existsSync(indecSnapshotFile)) {
+      persistentIndecSnapshot = JSON.parse(fs.readFileSync(indecSnapshotFile, 'utf-8'));
+      console.log(`[INDEC] Snapshot persistente de series cargado (${Object.keys(persistentIndecSnapshot.series || {}).length} series).`);
+    }
+  } catch (e) {
+    console.warn('[INDEC] No se pudo cargar snapshot persistente de series:', e.message);
   }
-} catch (e) {
-  console.warn('[INDEC] No se pudo cargar snapshot persistente de series:', e.message);
+  return persistentIndecSnapshot;
 }
 
 /**
@@ -156,7 +224,7 @@ function hydrateIndecSeries(responseData) {
   if (!responseData || !Array.isArray(responseData.data) || !Array.isArray(responseData.meta)) {
     return responseData;
   }
-  const snapshot = persistentIndecSnapshot || cacheService.get(INDEC_FALLBACK_CACHE_KEY);
+  const snapshot = cacheService.get(INDEC_FALLBACK_CACHE_KEY) || getPersistentIndecSnapshot();
   if (!snapshot || !snapshot.dates || !snapshot.series) {
     return responseData;
   }
@@ -167,14 +235,12 @@ function hydrateIndecSeries(responseData) {
     if (fid && snapshot.series[fid]) {
       const seriesObj = snapshot.series[fid];
       const valMap = new Map();
-      let lastVal = null;
       snapshot.dates.forEach((d, dIdx) => {
         const v = seriesObj.values[dIdx];
-        if (v !== undefined && v !== null) lastVal = v;
         valMap.set(d, v);
         valMap.set(d.slice(0, 7), v);
       });
-      colMappings.push({ colIdx: idx, valMap, lastVal });
+      colMappings.push({ colIdx: idx, valMap });
     }
   });
 
@@ -183,11 +249,14 @@ function hydrateIndecSeries(responseData) {
   for (const row of responseData.data) {
     if (!Array.isArray(row)) continue;
     const dateKey = row[0];
-    for (const { colIdx, valMap, lastVal } of colMappings) {
+    for (const { colIdx, valMap } of colMappings) {
       if (row[colIdx] === null || row[colIdx] === undefined || (typeof row[colIdx] === 'number' && isNaN(row[colIdx]))) {
-        const fallbackVal = valMap.get(dateKey) ?? valMap.get(String(dateKey).slice(0, 7)) ?? lastVal;
+        const fallbackVal = valMap.get(dateKey) ?? valMap.get(String(dateKey).slice(0, 7));
         if (fallbackVal !== undefined && fallbackVal !== null) {
           row[colIdx] = fallbackVal;
+        } else {
+          // Normalizar faltantes recientes sin fabricar ni arrastrar valores antiguos
+          row[colIdx] = null;
         }
       }
     }
@@ -197,7 +266,7 @@ function hydrateIndecSeries(responseData) {
 }
 
 function getFallbackIndecData(query = {}) {
-  const snapshot = persistentIndecSnapshot || cacheService.get(INDEC_FALLBACK_CACHE_KEY);
+  const snapshot = cacheService.get(INDEC_FALLBACK_CACHE_KEY) || getPersistentIndecSnapshot();
   if (!snapshot || !snapshot.dates || !snapshot.series) {
     return {
       data: [],
@@ -303,7 +372,19 @@ app.get('/api/monetarias', cacheMiddleware('CATALOG'), async (req, res, next) =>
 });
 
 // Detalle histórico de una variable específica en orden cronológico ascendente (TTL: 1h)
-app.get('/api/monetarias/:id', cacheMiddleware('HISTORICAL_SERIES'), async (req, res, next) => {
+app.get('/api/monetarias/:id', (req, res, next) => {
+  const rawSubpath = (req.originalUrl || req.url || '').split('?')[0];
+  const rawId = String(req.params.id || '');
+  if (hasDangerousPathTokens(rawSubpath) || hasDangerousPathTokens(rawId) || !/^\d{1,10}$/.test(rawId)) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Identificador de variable monetaria inválido.',
+      path: req.originalUrl
+    });
+  }
+  next();
+}, cacheMiddleware('HISTORICAL_SERIES'), async (req, res, next) => {
   const { id } = req.params;
   try {
     const response = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/${id}`, {
@@ -420,7 +501,29 @@ app.get('/api/indec/series', cacheMiddleware('HISTORICAL_SERIES'), async (req, r
 // ==========================================
 
 // Cotizaciones de mercado en tiempo real (TTL: 30s)
-app.get('/api/mercado/live/:tipo', cacheMiddleware('LIVE_MARKET'), async (req, res, next) => {
+app.get('/api/mercado/live/:tipo', (req, res, next) => {
+  const rawSubpath = (req.originalUrl || req.url || '').split('?')[0];
+  const rawTipo = String(req.params.tipo || '');
+  if (hasDangerousPathTokens(rawSubpath) || hasDangerousPathTokens(rawTipo) || /[\x00-\x1f\x7f]/.test(rawTipo)) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Tipo de mercado live no permitido.',
+      path: req.originalUrl
+    });
+  }
+  const cleanTipo = rawTipo.trim().toLowerCase();
+  if (!ALLOWED_DATA912_TIPOS.has(cleanTipo)) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Tipo de mercado live no permitido.',
+      path: req.originalUrl
+    });
+  }
+  req.params.tipo = cleanTipo;
+  next();
+}, cacheMiddleware('LIVE_MARKET'), async (req, res, next) => {
   const { tipo } = req.params;
   try {
     const response = await httpClient.get(`${DATA912_BASE}/${tipo}`, {
@@ -438,6 +541,20 @@ app.get('/api/mercado/live/:tipo', cacheMiddleware('LIVE_MARKET'), async (req, r
 // 4. ENDPOINTS PROXY - BYMA (Bolsas y Mercados Argentinos)
 // ==========================================
 
+const BYMA_CORE_BENCHMARKS = new Set([
+  'AL30', 'GD30', 'AL30D', 'GD30D', 'AE38', 'AL35', 'GD35', 'AL29', 'GD29', 'TX26', 'TX28'
+]);
+
+function isHealthyBymaBondsPanel(bymaData) {
+  if (!Array.isArray(bymaData?.data) || bymaData.data.length === 0) return false;
+  // Un panel de rueda activo en BYMA contiene decenas de especies y bonos soberanos líquidos de referencia;
+  // fuera de horario/mantenimiento nocturno BYMA a veces devuelve 4-6 especies residuales (ej. BAM*) sin soberanos.
+  if (bymaData.data.length >= 15) return true;
+  return bymaData.data.some((b) =>
+    BYMA_CORE_BENCHMARKS.has(String(b?.symbol || '').toUpperCase().replace(/\s+.*$/, ''))
+  );
+}
+
 // Panel de bonos públicos con fallback persistente fuera de horario bursátil (TTL: 60s)
 app.get('/api/byma/panel/public-bonds', cacheMiddleware(60), async (req, res, next) => {
   try {
@@ -447,46 +564,49 @@ app.get('/api/byma/panel/public-bonds', cacheMiddleware(60), async (req, res, ne
       {
         timeout: httpClient.TIMEOUTS.LIVE_MARKET,
         headers: { 'Content-Type': 'application/json' }
-      }
+      },
+      { retries: 0 }
     );
 
     const bymaData = response.data;
-    const hasActiveData = Array.isArray(bymaData?.data) && bymaData.data.length > 0;
+    const hasActiveData = isHealthyBymaBondsPanel(bymaData);
 
     if (hasActiveData) {
-      // Guardar el último panel válido en caché persistente para cuando el mercado esté cerrado
+      // Guardar el último panel completo válido en caché persistente para contingencia y fichas técnicas
       cacheService.set(BYMA_FALLBACK_CACHE_KEY, bymaData, cacheService.TTL.FALLBACK_PERSISTENT);
       return res.json({
-        ...bymaData,
+        ...projectSlimBondsPanel(bymaData),
         marketOpen: true
       });
     }
 
-    // Si BYMA retorna data vacía (fuera de horario de mercado), servir el panel de contingencia
+    // Si BYMA retorna data vacía (fuera de horario de mercado), servir el panel de contingencia adelgazado
     const fallbackPanel = getFallbackBondsPanel();
     if (fallbackPanel && Array.isArray(fallbackPanel.data) && fallbackPanel.data.length > 0) {
       return res.json({
-        ...fallbackPanel,
+        ...projectSlimBondsPanel(fallbackPanel),
         marketOpen: false,
         isFallback: true,
         cached: true
       });
     }
 
-    // Si no hay datos ni fallback previo, devolver la respuesta original de BYMA
+    // Si no hay datos ni fallback previo, devolver la respuesta original de BYMA adelgazada
     res.json({
-      ...bymaData,
+      ...projectSlimBondsPanel(bymaData),
       marketOpen: false,
       isFallback: false
     });
   } catch (error) {
-    console.warn('[BYMA] Error consultando panel de bonos en vivo:', error.message);
+    if (!error.isCircuitOpen) {
+      console.warn('[BYMA] Error consultando panel de bonos en vivo:', error.message);
+    }
 
     // Intentar entregar panel en caché o snapshot persistente ante error upstream
     const fallbackPanel = getFallbackBondsPanel();
     if (fallbackPanel && Array.isArray(fallbackPanel.data) && fallbackPanel.data.length > 0) {
       return res.json({
-        ...fallbackPanel,
+        ...projectSlimBondsPanel(fallbackPanel),
         marketOpen: false,
         isFallback: true,
         cached: true
@@ -498,8 +618,40 @@ app.get('/api/byma/panel/public-bonds', cacheMiddleware(60), async (req, res, ne
   }
 });
 
+function validateBymaSymbol(req, res, next) {
+  const rawSubpath = (req.originalUrl || req.url || '').split('?')[0];
+  const rawSym = String(req.params.symbol || '');
+  if (
+    hasDangerousPathTokens(rawSubpath) ||
+    hasDangerousPathTokens(rawSym) ||
+    /[\x00-\x1f\x7f]/.test(rawSym)
+  ) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Símbolo BYMA inválido.',
+      path: req.originalUrl
+    });
+  }
+  const sym = rawSym.trim();
+  const baseSym = sym.replace(/ (24HS|CI|48HS|72HS)$/i, '');
+  if (
+    !/^[A-Za-z0-9_.-]{1,30}( (24HS|CI|48HS|72HS))?$/i.test(sym) ||
+    !/[A-Za-z0-9]/.test(baseSym)
+  ) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Símbolo BYMA inválido.',
+      path: req.originalUrl
+    });
+  }
+  req.params.symbol = sym;
+  next();
+}
+
 // Ficha técnica de especie/bono (TTL: 60s)
-app.get('/api/byma/bond-info/:symbol', cacheMiddleware(60), async (req, res, next) => {
+app.get('/api/byma/bond-info/:symbol', validateBymaSymbol, cacheMiddleware(60), async (req, res, next) => {
   const { symbol } = req.params;
   const cleanSymbol = symbol ? symbol.replace(/\s+(24HS|CI|48HS|72HS)$/i, '').replace(/[DCXYZ]$/, '').trim() : '';
 
@@ -510,7 +662,8 @@ app.get('/api/byma/bond-info/:symbol', cacheMiddleware(60), async (req, res, nex
       {
         timeout: httpClient.TIMEOUTS.LIVE_MARKET,
         headers: { 'Content-Type': 'application/json' }
-      }
+      },
+      { retries: 0 }
     );
 
     if (response.data && Array.isArray(response.data.data) && response.data.data.length > 0) {
@@ -530,7 +683,9 @@ app.get('/api/byma/bond-info/:symbol', cacheMiddleware(60), async (req, res, nex
 
     res.json(response.data);
   } catch (error) {
-    console.warn(`[BYMA] Error en ficha técnica ${symbol}:`, error.message);
+    if (!error.isCircuitOpen) {
+      console.warn(`[BYMA] Error en ficha técnica ${symbol}:`, error.message);
+    }
 
     // Entregar fallback del snapshot si existe
     const bond = findFallbackBond(symbol, cleanSymbol);
@@ -555,7 +710,7 @@ app.get('/api/byma/bond-info/:symbol', cacheMiddleware(60), async (req, res, nex
 });
 
 // Histórico OHLCV de especie (TTL: 60s)
-app.get('/api/byma/historico/:symbol', cacheMiddleware(60), async (req, res, next) => {
+app.get('/api/byma/historico/:symbol', validateBymaSymbol, cacheMiddleware(60), async (req, res, next) => {
   const { symbol } = req.params;
   const nowUnix = Math.floor(Date.now() / 1000);
   const oneYearAgoUnix = nowUnix - (365 * 24 * 60 * 60);
@@ -578,7 +733,7 @@ app.get('/api/byma/historico/:symbol', cacheMiddleware(60), async (req, res, nex
     const response = await httpClient.get(`${BYMA_BASE}/chart/historical-series/history`, {
       params,
       timeout: httpClient.TIMEOUTS.LIVE_MARKET
-    });
+    }, { retries: 0 });
 
     if (response.data && response.data.s === 'ok' && Array.isArray(response.data.c) && response.data.c.length > 0) {
       return res.json(response.data);
@@ -596,7 +751,9 @@ app.get('/api/byma/historico/:symbol', cacheMiddleware(60), async (req, res, nex
 
     res.json(response.data);
   } catch (error) {
-    console.warn(`[BYMA] Error en histórico ${symbol}:`, error.message);
+    if (!error.isCircuitOpen) {
+      console.warn(`[BYMA] Error en histórico ${symbol}:`, error.message);
+    }
 
     // Entregar fallback del snapshot si existe
     const cleanSym = symbol.replace(/\s+(24HS|CI|48HS|72HS)$/i, '').trim();
@@ -669,7 +826,12 @@ app.get('/api/byma/indicadores', cacheMiddleware(60), async (req, res, next) => 
 // ==========================================
 
 // Proxy para Estadísticas Cambiarias (Cotizaciones oficiales y divisas) (TTL: 30-60s)
-app.use('/api/bcra-cambiarias', cacheMiddleware('LIVE_MARKET'), async (req, res, next) => {
+app.use(
+  '/api/bcra-cambiarias',
+  requireGetOrHead,
+  validateProxySubpath(/^\/(Cotizaciones(\/[A-Za-z]{3})?|Maestros\/Divisas)$/, 'Subruta de BCRA Cambiarias no permitida.'),
+  cacheMiddleware('LIVE_MARKET'),
+  async (req, res, next) => {
   const targetUrl = `${BCRA_CAMBIARIAS_BASE}${req.path}`;
   try {
     const response = await httpClient.request({
@@ -696,7 +858,15 @@ app.use('/api/bcra-cambiarias', cacheMiddleware('LIVE_MARKET'), async (req, res,
 });
 
 // Proxy para Régimen de Transparencia (Plazos fijos, comisiones, préstamos) (TTL: 30m)
-app.use('/api/bcra-transparencia', cacheMiddleware('TRANSPARENCY'), async (req, res, next) => {
+app.use(
+  '/api/bcra-transparencia',
+  requireGetOrHead,
+  validateProxySubpath(
+    /^\/(PlazosFijos|PaquetesProductos|Comisiones|CajasAhorros|TarjetasCredito|Prestamos(\/(Personales|Hipotecarios|Prendarios))?)$/,
+    'Subruta de BCRA Transparencia no permitida.'
+  ),
+  cacheMiddleware('TRANSPARENCY'),
+  async (req, res, next) => {
   const targetUrl = `${BCRA_TRANSPARENCIA_BASE}${req.path}`;
   try {
     const response = await httpClient.request({
@@ -956,30 +1126,207 @@ const HIPOTECARIOS_UVA_DATA = [
   }
 ];
 
-app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY'), (req, res) => {
+const DEFAULT_UVA_REFERENCIA = 2196.12;
+const HIPOTECARIOS_UVA_CACHE_KEY = 'hipotecarios:live_uva';
+const HIPOTECARIOS_UVA_FALLBACK_KEY = 'hipotecarios:last_valid_uva';
+const HIPOTECARIOS_LIVE_BANKS_KEY = 'hipotecarios:live_banks';
+const HIPOTECARIOS_FALLBACK_BANKS_KEY = 'hipotecarios:last_valid_banks';
+const PLAZOS_FIJOS_FALLBACK_PANEL_KEY = 'finanzas:last_valid_pf_panel';
+const PLAZOS_FIJOS_FALLBACK_HIST_KEY = 'finanzas:last_valid_pf_hist';
+const COTIZACIONES_LIVE_FALLBACK_KEY = 'mercado:last_valid_cotizaciones_live';
+
+function buildCuratedHipotecariosSummary() {
+  const enriched = HIPOTECARIOS_UVA_DATA.map((item) => ({
+    ...item,
+    teaClientes: Number(((Math.pow(1 + (item.tnaClientes / 100) / 12, 12) - 1) * 100).toFixed(2)),
+    teaNoClientes: Number(((Math.pow(1 + (item.tnaNoClientes / 100) / 12, 12) - 1) * 100).toFixed(2)),
+    cftMaximo: Number((item.tnaClientes + 1.2).toFixed(2)),
+    destinosCategorias: ['vivienda_unica', 'segunda_vivienda', 'construccion', 'refaccion'],
+    cantidadLineas: 1,
+    lineasDetalle: [],
+    source: 'curated_fallback'
+  }));
+  const sorted = [...enriched].sort((a, b) => a.tnaClientes - b.tnaClientes);
+  const minBank = sorted[0];
+  const plazoMaxSistema = sorted.reduce((m, b) => Math.max(m, b.plazoMaxAnos), 0);
+  const bancos30 = sorted.filter((b) => b.plazoMaxAnos >= 30).map((b) => b.entidad);
+  const ltvBank = sorted.reduce((best, b) => (!best || b.ltvMax > best.ltvMax ? b : best), null);
+  return {
+    banks: sorted,
+    totalLineasUva: sorted.length,
+    fechaUltimaDDJJ: null,
+    dataSource: 'curated_fallback',
+    resumenMercado: {
+      tasaMinClientes: minBank?.tnaClientes || 0,
+      teaMinClientes: minBank?.teaClientes || 0,
+      bancoTasaMin: minBank?.entidad || '-',
+      plazoMaxSistema,
+      bancosCon30AnosCount: bancos30.length,
+      bancosCon30AnosPreview: bancos30.slice(0, 4),
+      ltvMaxSistema: ltvBank?.ltvMax || 0,
+      bancoLtvMax: ltvBank?.entidad || '-',
+      cuotaIngresoMax: sorted.reduce((m, b) => Math.max(m, b.relacionCuotaIngreso), 0),
+      totalEntidades: sorted.length,
+      totalLineasUva: sorted.length,
+      fechaUltimaDDJJ: null
+    }
+  };
+}
+
+async function resolveLiveUva(bypassCache = false) {
+  if (!bypassCache) {
+    const cached = cacheService.get(HIPOTECARIOS_UVA_CACHE_KEY);
+    if (cached && cached.valor > 100) {
+      return cached;
+    }
+  }
+
+  const indicadoresSnap = cacheService.get(CRIPTOYA_FALLBACK_INDICADORES_KEY);
+
+  // 1. Primario: CriptoYa /uva (timeout 3s, retries: 0)
+  try {
+    const res = await httpClient.get(`${CRIPTOYA_BASE}/uva`, { timeout: 3000 }, { retries: 0 });
+    const val = schemaValidator.sanitizeNumber(res.data?.value ?? res.data?.valor);
+    if (val > 100) {
+      const result = { valor: Number(val.toFixed(2)), source: 'criptoya' };
+      cacheService.set(HIPOTECARIOS_UVA_CACHE_KEY, result, cacheService.TTL.INDICADORES);
+      cacheService.set(HIPOTECARIOS_UVA_FALLBACK_KEY, result, cacheService.TTL.FALLBACK_PERSISTENT);
+      return result;
+    }
+  } catch (err) {
+    console.warn('[Hipotecarios UVA] Error consultando CriptoYa /uva:', err.message);
+  }
+
+  // 2. Secundario: ArgentinaDatos /finanzas/indices/uva (timeout 3s, retries: 0)
+  try {
+    const res = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/uva`, { timeout: 3000 }, { retries: 0 });
+    const list = Array.isArray(res.data) ? res.data : [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const val = schemaValidator.sanitizeNumber(list[i]?.valor);
+      if (val > 100) {
+        const result = { valor: Number(val.toFixed(2)), source: 'argentinadatos' };
+        cacheService.set(HIPOTECARIOS_UVA_CACHE_KEY, result, cacheService.TTL.INDICADORES);
+        cacheService.set(HIPOTECARIOS_UVA_FALLBACK_KEY, result, cacheService.TTL.FALLBACK_PERSISTENT);
+        return result;
+      }
+    }
+  } catch (err) {
+    console.warn('[Hipotecarios UVA] Error consultando ArgentinaDatos UVA:', err.message);
+  }
+
+  // 3. Cache fallback persistente
+  const persistent = cacheService.get(HIPOTECARIOS_UVA_FALLBACK_KEY);
+  if (persistent && persistent.valor > 100) {
+    return { valor: persistent.valor, source: 'cache_fallback' };
+  }
+  if (indicadoresSnap?.uva?.valor > 100) {
+    return { valor: indicadoresSnap.uva.valor, source: 'cache_fallback' };
+  }
+
+  // 4. Default seguro
+  return { valor: DEFAULT_UVA_REFERENCIA, source: 'default_fallback' };
+}
+
+async function resolveLiveHipotecarios(bypassCache = false) {
+  if (!bypassCache) {
+    const cached = cacheService.get(HIPOTECARIOS_LIVE_BANKS_KEY);
+    if (cached && Array.isArray(cached.banks) && cached.banks.length >= 10) {
+      return cached;
+    }
+  }
+
+  // 1. Fuente primaria oficial: Régimen de Transparencia del BCRA (/transparencia/v1.0/Prestamos/Hipotecarios)
+  try {
+    const res = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/Prestamos/Hipotecarios`, { timeout: 6000 }, { retries: 0 });
+    const rows = Array.isArray(res.data?.results) ? res.data.results : (Array.isArray(res.data) ? res.data : []);
+    if (rows.length > 0) {
+      const normalized = schemaValidator.normalizeBcraHipotecarios(rows, HIPOTECARIOS_UVA_DATA);
+      if (normalized.banks && normalized.banks.length >= 10) {
+        const result = {
+          ...normalized,
+          dataSource: 'bcra_transparencia_live'
+        };
+        cacheService.set(HIPOTECARIOS_LIVE_BANKS_KEY, result, cacheService.TTL.TRANSPARENCY);
+        cacheService.set(HIPOTECARIOS_FALLBACK_BANKS_KEY, result, cacheService.TTL.FALLBACK_PERSISTENT);
+        return result;
+      }
+    }
+  } catch (err) {
+    console.warn('[Hipotecarios BCRA] No se pudo consultar /Prestamos/Hipotecarios en vivo, usando respaldo:', err.message);
+  }
+
+  // 2. Snapshot persistente en memoria (7 días)
+  const persistent = cacheService.get(HIPOTECARIOS_FALLBACK_BANKS_KEY);
+  if (persistent && Array.isArray(persistent.banks) && persistent.banks.length >= 10) {
+    return {
+      ...persistent,
+      dataSource: 'cache_fallback'
+    };
+  }
+
+  // 3. Catálogo curado de contingencia
+  return buildCuratedHipotecariosSummary();
+}
+
+app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+  const bypassCache = req.query.nocache === 'true';
+  const [uva, hipo] = await Promise.all([
+    resolveLiveUva(bypassCache),
+    resolveLiveHipotecarios(bypassCache)
+  ]);
   res.json({
     status: 200,
     timestamp: new Date().toISOString(),
-    totalEntidades: HIPOTECARIOS_UVA_DATA.length,
-    valorUvaReferencia: 2196.12,
-    results: HIPOTECARIOS_UVA_DATA
+    totalEntidades: hipo.banks.length,
+    totalLineasUva: hipo.totalLineasUva,
+    fechaUltimaDDJJ: hipo.fechaUltimaDDJJ,
+    dataSource: hipo.dataSource,
+    valorUvaReferencia: uva.valor,
+    uvaSource: uva.source,
+    resumenMercado: hipo.resumenMercado,
+    banks: hipo.banks,
+    results: hipo.banks
   });
 });
 
-// Proxy para Central de Deudores con normalización de HTTP 404 a situación limpia (TTL: 5m)
-app.use('/api/bcra-deudores', cacheMiddleware('IDENTIFIER_QUERY'), async (req, res, next) => {
-  const isChequesRechazados = req.path.includes('/ChequesRechazados');
+function validateBcraDeudoresIdentifier(req, res, next) {
   const pathParts = req.path.split('/').filter(Boolean);
-  const rawIdentifier = pathParts[pathParts.length - 1] || '0';
-  let decodedIdentifier = '';
+  const rawIdentifier = pathParts[pathParts.length - 1] || '';
+  let rawDecoded = '';
   try {
-    decodedIdentifier = decodeURIComponent(rawIdentifier).trim();
+    rawDecoded = decodeURIComponent(rawIdentifier);
   } catch {
-    decodedIdentifier = rawIdentifier.trim();
+    rawDecoded = rawIdentifier;
   }
 
-  // Validación temprana de caracteres inválidos (emojis, letras, símbolos que no sean guiones o espacios)
-  if (/[^0-9\s\-]/.test(decodedIdentifier)) {
+  if (
+    hasDangerousPathTokens(rawIdentifier) ||
+    hasDangerousPathTokens(rawDecoded) ||
+    /[\x00-\x1f\x7f]/.test(rawIdentifier) ||
+    /[\x00-\x1f\x7f]/.test(rawDecoded)
+  ) {
+    return res.status(400).json({
+      status: 400,
+      results: {
+        identificacion: rawDecoded.trim(),
+        tieneDeuda: false,
+        peorSituacion: 1,
+        entidades: [],
+        chequesRechazados: []
+      },
+      error: true,
+      message: 'La identificación o CUIT ingresado contiene caracteres inválidos.'
+    });
+  }
+
+  const decodedIdentifier = rawDecoded.trim();
+  if (
+    rawDecoded.length > 30 ||
+    decodedIdentifier.length < 1 ||
+    decodedIdentifier.length > 30 ||
+    /[^0-9 -]/.test(decodedIdentifier) ||
+    !/\d/.test(decodedIdentifier)
+  ) {
     return res.status(400).json({
       status: 400,
       results: {
@@ -994,6 +1341,20 @@ app.use('/api/bcra-deudores', cacheMiddleware('IDENTIFIER_QUERY'), async (req, r
     });
   }
 
+  res.locals.decodedIdentifier = decodedIdentifier;
+  next();
+}
+
+// Proxy para Central de Deudores con normalización de HTTP 404 a situación limpia (TTL: 5m)
+app.use(
+  '/api/bcra-deudores',
+  requireGetOrHead,
+  validateProxySubpath(/^\/Deudas(\/(Historicas|ChequesRechazados))?\/[^/]+$/, 'Subruta de BCRA Deudores no permitida.'),
+  validateBcraDeudoresIdentifier,
+  cacheMiddleware('IDENTIFIER_QUERY'),
+  async (req, res, next) => {
+  const isChequesRechazados = req.path.includes('/ChequesRechazados');
+  const decodedIdentifier = res.locals.decodedIdentifier || '';
   const cleanDigits = decodedIdentifier.replace(/\D/g, '');
   const isStandardCuit = cleanDigits.length === 11;
   const targetUrl = `${BCRA_DEUDORES_BASE}${req.path}`;
@@ -1061,7 +1422,12 @@ app.use('/api/bcra-deudores', cacheMiddleware('IDENTIFIER_QUERY'), async (req, r
 });
 
 // Proxy para Cheques Denunciados con normalización de 404 (TTL: 5m)
-app.use('/api/bcra-cheques', cacheMiddleware('IDENTIFIER_QUERY'), async (req, res, next) => {
+app.use(
+  '/api/bcra-cheques',
+  requireGetOrHead,
+  validateProxySubpath(/^\/denunciados\/\d{1,5}\/\d{1,12}$/, 'Subruta de BCRA Cheques no permitida.'),
+  cacheMiddleware('IDENTIFIER_QUERY'),
+  async (req, res, next) => {
   const targetUrl = `${BCRA_CHEQUES_BASE}${req.path}`;
   try {
     const response = await httpClient.request({
@@ -1106,7 +1472,15 @@ app.use('/api/bcra-cheques', cacheMiddleware('IDENTIFIER_QUERY'), async (req, re
 });
 
 // Proxy para DolarApi (Cotizaciones de dólares y divisas en vivo) (TTL: 30s)
-app.use('/api/mercado-dolarapi', cacheMiddleware('LIVE_MARKET'), async (req, res, next) => {
+app.use(
+  '/api/mercado-dolarapi',
+  requireGetOrHead,
+  validateProxySubpath(
+    /^\/(dolares(\/(oficial|blue|bolsa|contadoconliqui|tarjeta|mayorista|cripto))?|cotizaciones(\/(usd|eur|brl|clp|uyu))?)$/,
+    'Subruta de DolarApi no permitida.'
+  ),
+  cacheMiddleware('LIVE_MARKET'),
+  async (req, res, next) => {
   const targetUrl = `${DOLARAPI_BASE}${req.path}`;
   try {
     const response = await httpClient.request({
@@ -1125,7 +1499,15 @@ app.use('/api/mercado-dolarapi', cacheMiddleware('LIVE_MARKET'), async (req, res
 });
 
 // Proxy para ArgentinaDatos (Series históricas de inflación, dólar, UVA, tasas) (TTL: 1h)
-app.use('/api/argentinadatos', cacheMiddleware('HISTORICAL_SERIES'), async (req, res, next) => {
+app.use(
+  '/api/argentinadatos',
+  requireGetOrHead,
+  validateProxySubpath(
+    /^\/(cotizaciones\/dolares(\/(oficial|blue|bolsa|contadoconliqui|tarjeta|mayorista|cripto))?|finanzas\/(indices\/(inflacion|inflacionInteranual|uva|riesgo-pais(\/ultimo)?)|tasas\/(plazoFijo|depositos30Dias|plazoFijoPrecancelable|plazoFijoUvaPagoPeriodico)|rendimientos))$/,
+    'Subruta de ArgentinaDatos no permitida.'
+  ),
+  cacheMiddleware('HISTORICAL_SERIES'),
+  async (req, res, next) => {
   const targetUrl = `${ARGENTINADATOS_BASE}${req.path}`;
   try {
     const response = await httpClient.request({
@@ -1139,6 +1521,326 @@ app.use('/api/argentinadatos', cacheMiddleware('HISTORICAL_SERIES'), async (req,
   } catch (error) {
     console.warn(`[ArgentinaDatos] Error en (${req.path}):`, error.message);
     const { status, body } = formatUpstreamError(error, 'Error al consultar series históricas de ArgentinaDatos');
+    res.status(status).json(body);
+  }
+});
+
+// ==========================================
+// 5b. ENDPOINTS CONSOLIDADOS: COTIZACIONES LIVE & PLAZOS FIJOS 360°
+// ==========================================
+
+const SERVER_LIQUID_TICKERS = new Set(['AL30', 'GD30', 'GGAL', 'YPFD', 'PAMP', 'BMA', 'BBAR']);
+
+function computeLiquidMedianFromData912(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const liquid = [];
+  const all = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== 'object') continue;
+    const val = schemaValidator.sanitizeNumber(
+      r.CCL_mark ?? r.CCL_close ?? r.MEP_mark ?? r.MEP_close ?? r.mark ?? r.close ?? r.price ?? r.valor,
+      0
+    );
+    if (val > 0) {
+      all.push(val);
+      const ticker = String(r.ticker || r.symbol || r.ticker_ar || '').toUpperCase().replace(/\s+.*$/, '');
+      if (SERVER_LIQUID_TICKERS.has(ticker)) liquid.push(val);
+    }
+  }
+  const pool = liquid.length > 0 ? liquid : all;
+  if (pool.length === 0) return 0;
+  pool.sort((a, b) => a - b);
+  const mid = Math.floor(pool.length / 2);
+  const med = pool.length % 2 !== 0 ? pool[mid] : (pool[mid - 1] + pool[mid]) / 2;
+  return Number(med.toFixed(2));
+}
+
+// Snapshot consolidado de cotizaciones en tiempo real (TTL: 15s, bypass con ?nocache=true)
+app.get('/api/mercado/cotizaciones-live', cacheMiddleware(15), async (req, res) => {
+  try {
+    const [
+      dolarApiDolaresRes,
+      dolarApiCotizRes,
+      criptoYaRes,
+      data912MepRes,
+      data912CclRes,
+      bcraCambRes
+    ] = await Promise.allSettled([
+      httpClient.get(`${DOLARAPI_BASE}/dolares`, { timeout: 4500 }, { retries: 0 }),
+      httpClient.get(`${DOLARAPI_BASE}/cotizaciones`, { timeout: 4500 }, { retries: 0 }),
+      httpClient.get(`${CRIPTOYA_BASE}/dolar`, { timeout: 4500 }, { retries: 0 }),
+      httpClient.get(`${DATA912_BASE}/mep`, { timeout: 4500 }, { retries: 0 }),
+      httpClient.get(`${DATA912_BASE}/ccl`, { timeout: 4500 }, { retries: 0 }),
+      httpClient.get(`${BCRA_CAMBIARIAS_BASE}/Cotizaciones`, { timeout: 4500 }, { retries: 0 })
+    ]);
+
+    const dolarList = dolarApiDolaresRes.status === 'fulfilled' && Array.isArray(dolarApiDolaresRes.value.data)
+      ? dolarApiDolaresRes.value.data
+      : [];
+    const cotizList = dolarApiCotizRes.status === 'fulfilled' && Array.isArray(dolarApiCotizRes.value.data)
+      ? dolarApiCotizRes.value.data
+      : [];
+    const criptoNorm = criptoYaRes.status === 'fulfilled'
+      ? schemaValidator.normalizeDolarData(criptoYaRes.value.data)
+      : null;
+    const mep912 = data912MepRes.status === 'fulfilled'
+      ? computeLiquidMedianFromData912(data912MepRes.value.data)
+      : 0;
+    const ccl912 = data912CclRes.status === 'fulfilled'
+      ? computeLiquidMedianFromData912(data912CclRes.value.data)
+      : 0;
+    const bcraDet = bcraCambRes.status === 'fulfilled'
+      ? (Array.isArray(bcraCambRes.value.data?.results?.detalle)
+          ? bcraCambRes.value.data.results.detalle
+          : (Array.isArray(bcraCambRes.value.data?.results) ? bcraCambRes.value.data.results : []))
+      : [];
+
+    const byCasa = new Map(dolarList.map((d) => [String(d?.casa || '').toLowerCase(), d]));
+    const byMoneda = new Map(cotizList.map((c) => [String(c?.moneda || '').toUpperCase(), c]));
+    const findBcraCurr = (code) => bcraDet.find((d) => String(d?.codigoMoneda || '').toUpperCase() === code);
+
+    const pickVal = (...vals) => {
+      for (const v of vals) {
+        const n = schemaValidator.sanitizeNumber(v, 0);
+        if (n > 0) return Number(n.toFixed(2));
+      }
+      return 0;
+    };
+
+    const dOficial = byCasa.get('oficial');
+    const dBlue = byCasa.get('blue');
+    const dBolsa = byCasa.get('bolsa');
+    const dCcl = byCasa.get('contadoconliqui');
+    const dMayorista = byCasa.get('mayorista');
+    const dTarjeta = byCasa.get('tarjeta');
+    const dCripto = byCasa.get('cripto');
+    const cEur = byMoneda.get('EUR');
+    const cBrl = byMoneda.get('BRL');
+    const bUsd = findBcraCurr('USD');
+    const bEur = findBcraCurr('EUR');
+    const bBrl = findBcraCurr('BRL');
+
+    const oficial = pickVal(dOficial?.venta, criptoNorm?.oficial?.venta, criptoNorm?.oficial?.precio);
+    const blueCompra = pickVal(dBlue?.compra, criptoNorm?.blue?.compra);
+    const blueVenta = pickVal(dBlue?.venta, criptoNorm?.blue?.venta, criptoNorm?.blue?.precio);
+    const mep = pickVal(mep912, dBolsa?.venta, criptoNorm?.mep?.venta, criptoNorm?.mep?.precio);
+    const ccl = pickVal(ccl912, dCcl?.venta, criptoNorm?.ccl?.venta, criptoNorm?.ccl?.precio);
+    const mayorista = pickVal(dMayorista?.venta, bUsd?.tipoCotizacion, bUsd?.tipoCambioVendedor, criptoNorm?.mayorista?.precio);
+    const tarjeta = pickVal(dTarjeta?.venta, criptoNorm?.tarjeta?.precio);
+    const cripto = pickVal(dCripto?.venta, criptoNorm?.cripto?.venta, criptoNorm?.cripto?.precio);
+    const euro = pickVal(cEur?.venta, bEur?.tipoCotizacion, bEur?.tipoCambioVendedor);
+    const real = pickVal(cBrl?.venta, bBrl?.tipoCotizacion, bBrl?.tipoCambioVendedor);
+
+    const hasAnyLive = oficial > 0 || mep > 0 || blueVenta > 0 || ccl > 0;
+    if (!hasAnyLive) {
+      const snap = cacheService.get(COTIZACIONES_LIVE_FALLBACK_KEY);
+      if (snap) {
+        return res.json({
+          ...snap,
+          isFallback: true,
+          cached: true,
+          fetchedAt: new Date().toISOString()
+        });
+      }
+    }
+
+    const calcBrechaPct = (val, base) => (val > 0 && base > 0 ? Number((((val - base) / base) * 100).toFixed(2)) : 0);
+
+    const payload = {
+      status: 200,
+      live: {
+        oficial,
+        oficialCompra: pickVal(dOficial?.compra, criptoNorm?.oficial?.compra),
+        blue: blueVenta,
+        blueCompra,
+        blueVenta,
+        mep,
+        ccl,
+        mayorista,
+        tarjeta,
+        cripto,
+        euro,
+        real
+      },
+      brechas: {
+        mepVsOficial: calcBrechaPct(mep, oficial),
+        cclVsOficial: calcBrechaPct(ccl, oficial),
+        blueVsOficial: calcBrechaPct(blueVenta, oficial),
+        criptoVsOficial: calcBrechaPct(cripto, oficial)
+      },
+      sources: {
+        oficial: dOficial?.venta > 0 ? 'DolarApi' : (criptoNorm?.oficial?.venta > 0 ? 'CriptoYa' : 'N/A'),
+        blue: dBlue?.venta > 0 ? 'DolarApi' : (criptoNorm?.blue?.venta > 0 ? 'CriptoYa' : 'N/A'),
+        mep: mep912 > 0 ? 'Data912' : (dBolsa?.venta > 0 ? 'DolarApi' : (criptoNorm?.mep?.venta > 0 ? 'CriptoYa' : 'N/A')),
+        ccl: ccl912 > 0 ? 'Data912' : (dCcl?.venta > 0 ? 'DolarApi' : (criptoNorm?.ccl?.venta > 0 ? 'CriptoYa' : 'N/A')),
+        mayorista: dMayorista?.venta > 0 ? 'DolarApi' : (bUsd ? 'BCRA' : 'CriptoYa'),
+        cripto: dCripto?.venta > 0 ? 'DolarApi' : (criptoNorm?.cripto?.venta > 0 ? 'CriptoYa' : 'N/A'),
+        divisas: (cEur || cBrl) ? 'DolarApi' : ((bEur || bBrl) ? 'BCRA' : 'N/A')
+      },
+      updatedAt: dBlue?.fechaActualizacion || dBolsa?.fechaActualizacion || dOficial?.fechaActualizacion || new Date().toISOString(),
+      fetchedAt: new Date().toISOString(),
+      isFallback: false
+    };
+
+    if (hasAnyLive) {
+      cacheService.set(COTIZACIONES_LIVE_FALLBACK_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+    }
+
+    res.json(payload);
+  } catch (error) {
+    console.warn('[Cotizaciones Live] Error consolidando cotizaciones:', error.message);
+    const snap = cacheService.get(COTIZACIONES_LIVE_FALLBACK_KEY);
+    if (snap) {
+      return res.json({
+        ...snap,
+        isFallback: true,
+        cached: true,
+        fetchedAt: new Date().toISOString()
+      });
+    }
+    const { status, body } = formatUpstreamError(error, 'Error al consolidar cotizaciones en vivo');
+    res.status(status).json(body);
+  }
+});
+
+// Panel consolidado de Plazos Fijos actuales (33 bancos TNA Clientes/No Clientes + UVA Precancelable + Referencias BCRA)
+app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+  try {
+    const [argPfRes, argPrecRes, bcra12Res, bcra7Res, bcra44Res] = await Promise.allSettled([
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/plazoFijo`, { timeout: 6000 }, { retries: 0 }),
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/plazoFijoPrecancelable`, { timeout: 6000 }, { retries: 0 }),
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/12`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 }),
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/7`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 }),
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/44`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 })
+    ]);
+
+    const argPfList = argPfRes.status === 'fulfilled' && Array.isArray(argPfRes.value.data) ? argPfRes.value.data : [];
+    const argPrecList = argPrecRes.status === 'fulfilled' && Array.isArray(argPrecRes.value.data) ? argPrecRes.value.data : [];
+
+    let bcraFallbackList = [];
+    if (argPfList.length === 0) {
+      try {
+        const bcraPf = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/PlazosFijos`, { timeout: 8000 }, { retries: 0 });
+        bcraFallbackList = Array.isArray(bcraPf.data?.results) ? bcraPf.data.results : [];
+      } catch (e) {
+        console.warn('[Plazos Fijos Panel] Fallback BCRA también falló:', e.message);
+      }
+    }
+
+    const panel = schemaValidator.normalizePlazosFijosPanel(argPfList, bcraFallbackList, argPrecList);
+
+    const pickLatestBcra = (settled) => {
+      if (settled.status !== 'fulfilled') return { valor: 0, fecha: null };
+      const det = settled.value.data?.results?.[0]?.detalle;
+      const item = Array.isArray(det) && det.length > 0 ? det[0] : null;
+      return {
+        valor: schemaValidator.sanitizeNumber(item?.valor, 0),
+        fecha: item?.fecha || null
+      };
+    };
+
+    const ref30d = pickLatestBcra(bcra12Res);
+    const refBadlar = pickLatestBcra(bcra7Res);
+    const refTamar = pickLatestBcra(bcra44Res);
+
+    if (panel.tradicionales.length === 0) {
+      const snap = cacheService.get(PLAZOS_FIJOS_FALLBACK_PANEL_KEY);
+      if (snap) {
+        return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+      }
+    }
+
+    const responsePayload = {
+      status: 200,
+      source: panel.source,
+      totalEntidades: panel.tradicionales.length,
+      tradicionales: panel.tradicionales,
+      results: panel.tradicionales,
+      precancelablesUva: panel.precancelablesUva,
+      referencias: {
+        depositos30d: ref30d.valor,
+        fechaDepositos30d: ref30d.fecha,
+        badlar: refBadlar.valor,
+        fechaBadlar: refBadlar.fecha,
+        tamar: refTamar.valor,
+        fechaTamar: refTamar.fecha
+      },
+      timestamp: new Date().toISOString(),
+      isFallback: false
+    };
+
+    if (panel.tradicionales.length > 0) {
+      cacheService.set(PLAZOS_FIJOS_FALLBACK_PANEL_KEY, responsePayload, cacheService.TTL.FALLBACK_PERSISTENT);
+    }
+
+    res.json(responsePayload);
+  } catch (error) {
+    console.warn('[Plazos Fijos Panel] Error general:', error.message);
+    const snap = cacheService.get(PLAZOS_FIJOS_FALLBACK_PANEL_KEY);
+    if (snap) {
+      return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+    }
+    const { status, body } = formatUpstreamError(error, 'Error al obtener panel consolidado de plazos fijos');
+    res.status(status).json(body);
+  }
+});
+
+// Histórico consolidado de tasas de Plazo Fijo 30d, BADLAR, TAMAR y cruce mensual vs. Inflación (TTL: 1h)
+app.get('/api/finanzas/plazos-fijos/historico', cacheMiddleware('HISTORICAL_SERIES'), async (req, res) => {
+  try {
+    const [dep30Res, bcra12Res, bcra7Res, bcra44Res, infRes] = await Promise.allSettled([
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/depositos30Dias`, { timeout: 8000 }, { retries: 0 }),
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/12`, { params: { limit: 90 }, timeout: 6000 }, { retries: 0 }),
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/7`, { params: { limit: 1500 }, timeout: 8000 }, { retries: 0 }),
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/44`, { params: { limit: 1500 }, timeout: 8000 }, { retries: 0 }),
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/inflacion`, { timeout: 8000 }, { retries: 0 })
+    ]);
+
+    const extractDetalle = (settled) => {
+      if (settled.status !== 'fulfilled') return [];
+      const d = settled.value.data;
+      if (Array.isArray(d?.results?.[0]?.detalle)) return d.results[0].detalle;
+      return Array.isArray(d) ? d : [];
+    };
+
+    const normalized = schemaValidator.normalizePlazosFijosHistorico({
+      depositos30d: dep30Res.status === 'fulfilled' && Array.isArray(dep30Res.value.data) ? dep30Res.value.data : [],
+      bcraVar12: extractDetalle(bcra12Res),
+      badlar: extractDetalle(bcra7Res),
+      tamar: extractDetalle(bcra44Res),
+      inflacion: infRes.status === 'fulfilled' && Array.isArray(infRes.value.data) ? infRes.value.data : []
+    });
+
+    if (normalized.diario.length === 0) {
+      const snap = cacheService.get(PLAZOS_FIJOS_FALLBACK_HIST_KEY);
+      if (snap) {
+        return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+      }
+    }
+
+    const payload = {
+      status: 200,
+      count: normalized.diario.length,
+      diario: normalized.diario,
+      mensualVsInflacion: normalized.mensualVsInflacion,
+      resumen: normalized.resumen,
+      timestamp: new Date().toISOString(),
+      isFallback: false
+    };
+
+    if (normalized.diario.length > 0) {
+      cacheService.set(PLAZOS_FIJOS_FALLBACK_HIST_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+    }
+
+    res.json(payload);
+  } catch (error) {
+    console.warn('[Plazos Fijos Histórico] Error consolidando histórico:', error.message);
+    const snap = cacheService.get(PLAZOS_FIJOS_FALLBACK_HIST_KEY);
+    if (snap) {
+      return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+    }
+    const { status, body } = formatUpstreamError(error, 'Error al obtener histórico de tasas de plazos fijos');
     res.status(status).json(body);
   }
 });
@@ -1192,7 +1894,38 @@ app.get('/api/criptoya/dolar', cacheMiddleware('LIVE_MARKET'), async (req, res) 
 });
 
 // Cotizaciones de criptomonedas por exchange y detección de mejor arbitraje (TTL: 30s)
-app.get('/api/criptoya/cripto/:coin?/:fiat?', cacheMiddleware('LIVE_MARKET'), async (req, res) => {
+app.get('/api/criptoya/cripto/:coin?/:fiat?', (req, res, next) => {
+  const rawSubpath = (req.originalUrl || req.url || '').split('?')[0];
+  const rawCoin = req.params.coin !== undefined ? String(req.params.coin) : 'usdt';
+  const rawFiat = req.params.fiat !== undefined ? String(req.params.fiat) : 'ars';
+  if (
+    hasDangerousPathTokens(rawSubpath) ||
+    hasDangerousPathTokens(rawCoin) ||
+    hasDangerousPathTokens(rawFiat) ||
+    /[\x00-\x1f\x7f]/.test(rawCoin) ||
+    /[\x00-\x1f\x7f]/.test(rawFiat)
+  ) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Par cripto/fiat inválido o no soportado.',
+      path: req.originalUrl
+    });
+  }
+  const coin = rawCoin.trim().toLowerCase();
+  const fiat = rawFiat.trim().toLowerCase();
+  if (!ALLOWED_CRIPTO_COINS.has(coin) || !ALLOWED_CRIPTO_FIATS.has(fiat)) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Par cripto/fiat inválido o no soportado.',
+      path: req.originalUrl
+    });
+  }
+  req.params.coin = coin;
+  req.params.fiat = fiat;
+  next();
+}, cacheMiddleware('LIVE_MARKET'), async (req, res) => {
   const coin = (req.params.coin || 'usdt').toLowerCase();
   const fiat = (req.params.fiat || 'ars').toLowerCase();
   const pair = `${coin}/${fiat}`.toUpperCase();
@@ -1417,7 +2150,7 @@ app.get('/api/health', (req, res) => {
     status: 'ok',
     uptimeSeconds: process.uptime(),
     timestamp: new Date().toISOString(),
-    cacheStats: cacheService.getStats()
+    cacheStats: cacheService.getStats({ includeKeys: false })
   });
 });
 
@@ -1430,8 +2163,20 @@ app.get('/api/cache/stats', (req, res) => {
 // 8. MANEJO DE ERRORES Y SPA FALLBACK
 // ==========================================
 
-// Redirigir cualquier otra ruta no encontrada a la SPA
+// Rechazar rutas /api/* no definidas con 404 JSON en vez de caer al fallback HTML de la SPA
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: true,
+    status: 404,
+    message: 'Endpoint de API no encontrado.',
+    path: req.originalUrl,
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Redirigir cualquier otra ruta web no encontrada a la SPA
 app.get('*', (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 

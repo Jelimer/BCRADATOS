@@ -1,7 +1,7 @@
 # REPORTE TÉCNICO INTEGRAL DE AUDITORÍA 360°, OPTIMIZACIÓN Y CERTIFICACIÓN FINAL
 **Proyecto:** Portal Financiero y Macroeconómico Argentino (`bcra-monetarias`)  
-**Fecha de Emisión:** 29 de Octubre de 2026  
-**Versión:** 2.8.0-PROD (Optimización Integral: Diseño, Experiencia Visual, Accesibilidad WCAG AA, Rendimiento Extremo O(1), Resiliencia Forense y Suite de 303 Tests)  
+**Fecha de Emisión:** 07 de Diciembre de 2026  
+**Versión:** 3.0.0-PROD (Motor de Cotizaciones en Vivo 15s/30s, Plazos Fijos 360° con Histórico de Tasas vs. Inflación, Créditos Hipotecarios UVA Oficiales del BCRA en Vivo, Endurecimiento de Backend, 400 Tests Unitarios + 95 Casos E2E en Chrome Headless)  
 **Entorno de Ejecución:** Node.js v22.18.0 (x64 / Windows / Linux) — Express 4.x, Vanilla ESM SPA & Native node:test runner  
 **Auditor Responsable:** `worker_opt_3` (teamwork_worker / Documentation & Final Verification Specialist)  
 **Estado General:** **PRODUCCIÓN / CERTIFICADO CON MÁXIMO RIGOR (100% DE REQUERIMIENTOS CUMPLIDOS — R1 A R4)** ✅
@@ -600,14 +600,52 @@ El ciclo integral de optimización y certificación v2.8.0-PROD fue verificado r
 │ Milestone 1 (v2.8)      │ M1_VISUAL_CHARTS      │ 280 / 280    │ PASS     │ worker_remed│
 │ Milestone 2 (v2.8)      │ M2_PERF_CODE          │ 285 / 285    │ PASS     │ worker_opt_2│
 │ Milestone 3 (v2.8)      │ M3_E2E_AUDIT          │ 303 / 303    │ PASS     │ worker_opt_3│
+│ Milestone 1 (v3.0)      │ M1_V3_HARDENING       │ 400 / 400    │ PASS     │ Antigravity │
+│ Milestone 2 (v3.0)      │ M2_V3_LIVE_APIS       │ 400 / 400    │ PASS     │ Antigravity │
+│ Milestone 3 (v3.0)      │ M3_V3_E2E_BENCHMARK   │ 95 / 95 E2E  │ PASS     │ Chrome CDP  │
 └─────────────────────────┴───────────────────────┴──────────────┴──────────┴────────────┘
 ```
 
-Todas las compuertas fueron superadas con veredicto de **APROBADO** y dictámenes forenses **CLEAN** (sin trampas, sin hardcoding de resultados y sin fachadas/facades).
+---
+
+## 10. ACTUALIZACIÓN v3.0.0-PROD: NUEVAS APIS OFICIALES, MOTOR EN VIVO Y BENCHMARKS COMPARATIVOS
+
+### 10.1. Integración de APIs Oficiales en Vivo y Mejoras Funcionales (Fase 6)
+1. **Motor de Cotizaciones en Vivo (`/api/mercado/cotizaciones-live`):**
+   - Consolidación paralela de DolarApi (`/dolares` y `/cotizaciones`), CriptoYa (`/dolar`), Data912 (`/mep`, `/ccl`) y BCRA Cambiarias con caché dedicada de **15 segundos** y bypass explícito (`?nocache=true`).
+   - Desacoplamiento en `tabDolares.js` entre caché de cotizaciones vivas (`15s`) y series históricas (`15m`), eliminando la congelación al reingresar a la pestaña y priorizando fuentes vivas sobre el catálogo BCRA de 24h.
+   - Auto-refresh inteligente cada **30 segundos** en `tabDolares.js` y `tabByma.js` que se pausa automáticamente al cambiar de pestaña o cuando `document.visibilityState === 'hidden'`, acompañado de botón manual **"Actualizar ahora"** (`#btnRefreshDolaresNow`, `#btnRefreshActiveView`), timestamp visible y animación `.kpi-value-flash`.
+2. **Plazos Fijos 360° e Histórico de Tasas vs. Inflación:**
+   - Nuevo endpoint `/api/finanzas/plazos-fijos/panel` normalizando **33 bancos** tradicionales (Clientes vs. No Clientes), **7 líneas UVA Precancelable** y tasas oficiales de referencia BCRA (Depósitos 30d, BADLAR y TAMAR).
+   - Nuevo endpoint `/api/finanzas/plazos-fijos/historico` integrando **6.593 puntos diarios** desde el año 2000 (Depósitos 30d, BADLAR, TAMAR) y **322 meses** de cruce TEM vs. IPC con cálculo de tasa real mensual.
+   - UI renovada con 4 KPIs de mercado, gráfico Chart.js interactivo (modos *Tasas TNA* y *TEM vs. Inflación / Tasa Real*, rangos `3M..Todo`, exportación CSV/PNG), simulador interactivo de capital/plazo/perfil y sub-tabla UVA Precancelable.
+3. **Créditos Hipotecarios UVA Oficiales del BCRA en Vivo:**
+   - Integración directa con `BCRA Transparencia /v1.0/Prestamos/Hipotecarios` (**26 bancos**, **199 líneas UVA**), conversión exacta TEA→TNA (`teaToTna`), columna **`CFT Máx (%)`**, KPIs dinámicos, etiqueta de fecha DDJJ oficial, filtro por destino y modal enriquecido con tabla de sub-líneas, ingreso mínimo y comisión de precancelación.
+4. **Endurecimiento de Backend y Resiliencia Nocturna BYMA:**
+   - Coalescing *single-flight* en `cacheMiddleware.js`, circuit breaker en `httpClient.js`, adelgazamiento de payloads BYMA (`projectSlimBondsPanel`), validación estricta de parámetros/allowlists en proxies, ETag + `Cache-Control: no-cache, must-revalidate` en activos estáticos, y guarda `isHealthyBymaBondsPanel()` que evita que paneles nocturnos parciales de BYMA (p. ej. 6 especies `BAM*` sin soberanos) sobrescriban el snapshot persistente de 26 bonos.
+
+### 10.2. Resultados Empíricos de Benchmarks (`scripts/baseline_metrics.json` vs. `scripts/post_final_metrics.json`)
+
+| Métrica Medida | Línea Base (Antes) | Versión v3.0.0-PROD (Después) | Variación |
+|---|---:|---:|---:|
+| **Llamadas upstream en ráfaga (10 GET concurrentes)** | 10 llamadas | **1 llamada** | **-90,0%** |
+| **Flujo degradado BYMA (panel + ficha + histórico)** | 31.098,15 ms | **302,22 ms** | **-99,0%** |
+| **Tamaño panel BYMA (raw)** | 113.682 B | **11.093 B** | **-90,2%** |
+| **Tamaño panel BYMA (gzip)** | 26.727 B | **2.058 B** | **-92,3%** |
+| **Carga inicial DOMContentLoaded (Chrome CDP)** | 245,4 ms | **179,0 ms** | **-27,1%** |
+| **Carga inicial window.load (Chrome CDP)** | 309,9 ms | **254,5 ms** | **-17,9%** |
+| **Bytes locales en recarga (Chrome CDP)** | 122.707 B | **32.105 B** | **-73,8%** |
+| **Respuestas HTTP 304 Not Modified en recarga** | 0 | **14** | **+14 (ETag activo)** |
+| **Tiempo medio de cambio de pestaña (Chrome CDP)** | 33,19 ms | **32,57 ms** | **-1,9%** |
+
+### 10.3. Certificación Final v3.0.0-PROD
+- **Suite unitaria e integración (`npm test`):** **400/400 tests aprobados** (147 suites, 0 fallos, Exit Code 0).
+- **Suite E2E navegador real Chrome Headless (`node scripts/e2e_verify.mjs --tier=all`):** **95/95 casos aprobados** (Tier 1: 37/37, Tier 2: 40/40, Tier 3: 12/12, Tier 4: 6/6, 0 errores de consola ni de red).
+- **Veredicto Final:** **APROBADO PARA PRODUCCIÓN (v3.0.0-PROD RELEASE READY)** ✅
 
 ---
 
-## 10. GUÍA DE INSTALACIÓN, OPERACIÓN Y DESPLIEGUE v2.8.0-PROD
+## 11. GUÍA DE INSTALACIÓN, OPERACIÓN Y DESPLIEGUE v3.0.0-PROD
 
 ### 10.1. Requisitos del Sistema
 - **Runtime:** Node.js versión 18.x, 20.x o 22.x LTS (recomendado Node.js v22+).
@@ -623,19 +661,19 @@ cd bcra-monetarias
 # 2. Instalar dependencias del proyecto
 npm install
 
-# 3. Ejecutar la suite completa certificada de 303 pruebas automatizadas
+# 3. Ejecutar la suite completa certificada de 400 pruebas automatizadas
 npm test
 
-# 4. Ejecutar las 4 suites de verificación adversarial
-node tests/adversarial-challenger-m2-2.js
-node tests/adversarial-mutation-harness.js
-node tests/adversarial-challenger-charts-stress.js
-node tests/adversarial-challenger-m1-2.js
+# 4. Ejecutar la suite E2E completa en navegador real Chrome Headless (95 casos)
+node scripts/e2e_verify.mjs --tier=all
 
-# 5. Iniciar el servidor en producción (puerto 3000 por defecto)
+# 5. Ejecutar benchmarks reproducibles comparados contra línea base
+node scripts/benchmark.js --out scripts/post_final_metrics.json --compare scripts/baseline_metrics.json
+
+# 6. Iniciar el servidor en producción (puerto 3000 por defecto)
 npm start
 
-# 6. Iniciar en modo desarrollo interactivo
+# 7. Iniciar en modo desarrollo interactivo
 npm run dev
 ```
 

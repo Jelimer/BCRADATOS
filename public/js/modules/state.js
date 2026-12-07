@@ -162,11 +162,20 @@ export const appState = {
       cripto: 0,
       brechas: {}
     },
+    liveSources: {},
+    liveUpdatedAt: null,
+    liveFetchedAt: null,
+    autoRefresh: true,
     historical: {
       oficial: [],
       mep: [],
       blue: [],
-      dates: []
+      dates: [],
+      mepMap: new Map(),
+      oficialMap: new Map(),
+      blueMap: new Map(),
+      mepIndexMap: new Map(),
+      oficialIndexMap: new Map()
     },
     chart: null,
     activeView: 'prices', // 'prices' o 'brecha'
@@ -192,10 +201,30 @@ export const appState = {
   comparador: {
     activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'prestamos', 'cuentasRemuneradas', 'hipotecarios'
     plazosFijos: [],
+    plazosFijosPrecancelables: [],
+    plazosFijosReferencias: null,
+    plazosFijosSource: 'argentinadatos',
+    plazosFijosSubMode: 'tradicional', // 'tradicional' | 'uva'
+    plazosFijosHistorico: {
+      diario: [],
+      mensualVsInflacion: [],
+      resumen: null
+    },
+    pfChart: null,
+    pfChartMode: 'tasas', // 'tasas' | 'real'
+    pfChartRange: 365, // días o 'all'
     comisiones: [],
     prestamos: [],
     cuentasRemuneradas: [],
-    hipotecarios: []
+    hipotecarios: [],
+    hipoResumen: null,
+    hipoDataSource: 'default_fallback',
+    hipoFechaDDJJ: null,
+    hipoTotalLineasUva: 0,
+    hipoDestinoFilter: 'todos',
+    valorUva: 2196.12,
+    uvaSource: 'default_fallback',
+    sortState: {}
   },
 
   // Módulo CONSULTAS (Deudores y Cheques)
@@ -203,12 +232,5 @@ export const appState = {
     activeTab: 'deudores', // 'deudores', 'cheques'
     deudorCache: null,
     chequeCache: null
-  },
-
-  // Módulo CRIPTOYA / FINTECH
-  cripto: {
-    dolarCripto: null,
-    rendimientos: [],
-    bancos: []
   }
 };

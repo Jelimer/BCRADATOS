@@ -8,51 +8,64 @@
 
 import { fetchIndecSeries } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatDate } from './utils.js';
-import { maxMinLabelPlugin, registerChart, downloadChartPNG } from './charts.js';
-import { showToast } from './ui.js';
+import { formatValue, formatDate, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { showToast, updateFreshnessBadge } from './ui.js';
 
 export const tabIndec = {
   initialized: false,
+  initPromise: null,
+  listenersAttached: false,
+  dateIndexMap: new Map(),
 
   async init() {
     if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
 
-    // Configurar event listeners de INDEC
-    const indecRanges = document.getElementById('indecRanges');
-    if (indecRanges) {
-      indecRanges.addEventListener('click', (e) => {
-        const btn = e.target.closest('.range-btn');
-        if (!btn) return;
-        document.querySelectorAll('#indecRanges .range-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        appState.indec.days = btn.getAttribute('data-days') === 'all' ? 'all' : parseInt(btn.getAttribute('data-days'), 10);
-        this.processAndRender();
-      });
-    }
+    this.initPromise = (async () => {
+      if (!this.listenersAttached) {
+        // Configurar event listeners de INDEC
+        const indecRanges = document.getElementById('indecRanges');
+        if (indecRanges) {
+          indecRanges.addEventListener('click', (e) => {
+            const btn = e.target.closest('.range-btn');
+            if (!btn) return;
+            document.querySelectorAll('#indecRanges .range-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            appState.indec.days = btn.getAttribute('data-days') === 'all' ? 'all' : parseInt(btn.getAttribute('data-days'), 10);
+            this.processAndRender();
+          });
+        }
 
-    const applyDatesBtn = document.getElementById('applyIndecDatesBtn');
-    if (applyDatesBtn) {
-      applyDatesBtn.addEventListener('click', () => this.applyManualDatesFilter());
-    }
+        const applyDatesBtn = document.getElementById('applyIndecDatesBtn');
+        if (applyDatesBtn) {
+          applyDatesBtn.addEventListener('click', () => this.applyManualDatesFilter());
+        }
 
-    const btnIpc = document.getElementById('btnShowIpc');
-    const btnEmae = document.getElementById('btnShowEmae');
-    const btnSalarios = document.getElementById('btnShowSalarios');
+        const btnIpc = document.getElementById('btnShowIpc');
+        const btnEmae = document.getElementById('btnShowEmae');
+        const btnSalarios = document.getElementById('btnShowSalarios');
 
-    if (btnIpc) btnIpc.addEventListener('click', () => this.switchMetric('ipc'));
-    if (btnEmae) btnEmae.addEventListener('click', () => this.switchMetric('emae'));
-    if (btnSalarios) btnSalarios.addEventListener('click', () => this.switchMetric('salarios'));
+        if (btnIpc) btnIpc.addEventListener('click', () => this.switchMetric('ipc'));
+        if (btnEmae) btnEmae.addEventListener('click', () => this.switchMetric('emae'));
+        if (btnSalarios) btnSalarios.addEventListener('click', () => this.switchMetric('salarios'));
 
-    const btnDownload = document.getElementById('btnDownloadIndecChart');
-    if (btnDownload) {
-      btnDownload.addEventListener('click', () => {
-        downloadChartPNG(appState.indec.chart, `indec_${appState.indec.activeMetric}.png`);
-      });
-    }
+        const btnDownload = document.getElementById('btnDownloadIndecChart');
+        if (btnDownload) {
+          btnDownload.addEventListener('click', () => {
+            downloadChartPNG(appState.indec.chart, `indec_${appState.indec.activeMetric}.png`);
+          });
+        }
+        this.listenersAttached = true;
+      }
 
-    await this.fetchData();
-    this.initialized = true;
+      await this.fetchData();
+      this.initialized = true;
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
   },
 
   applyManualDatesFilter() {
@@ -62,7 +75,7 @@ export const tabIndec = {
       showToast('Selecciona ambas fechas.', 'warning');
       return;
     }
-    if (new Date(startStr) > new Date(endStr)) {
+    if (startStr > endStr) {
       showToast('Fecha de inicio posterior a la fecha de fin.', 'warning');
       return;
     }
@@ -71,11 +84,20 @@ export const tabIndec = {
     this.processAndRender();
   },
 
+  rebuildDateIndexMap() {
+    this.dateIndexMap = new Map();
+    const data = appState.indec.parsedData || [];
+    for (let i = 0; i < data.length; i++) {
+      this.dateIndexMap.set(data[i].date, i);
+    }
+  },
+
   async fetchData() {
     const cached = clientCache.get('indec_series_data');
     if (cached) {
       appState.indec.raw = cached.raw;
       appState.indec.parsedData = cached.parsedData;
+      this.rebuildDateIndexMap();
       const dates = appState.indec.parsedData.map(d => d.date);
       if (dates.length > 0) {
         document.getElementById('indecStartDate').value = dates[0];
@@ -101,14 +123,18 @@ export const tabIndec = {
       appState.indec.parsedData = raw.data.map(row => {
         const entry = { date: row[0] };
         fields.forEach((fid, index) => {
-          let val = parseFloat(row[index + 1]);
-          if (fid === '145.3_INGNACUAL_DICI_M_38' && val !== null && !isNaN(val)) {
+          const rawCell = row[index + 1];
+          let val = (rawCell === null || rawCell === undefined || rawCell === '') ? null : parseFloat(rawCell);
+          if (val !== null && isNaN(val)) val = null;
+          if (fid === '145.3_INGNACUAL_DICI_M_38' && val !== null && !isNaN(val) && Math.abs(val) < 1) {
             val = val * 100;
           }
           entry[fid] = val;
         });
         return entry;
-      }).filter(e => e.date).sort((a, b) => a.date.localeCompare(b.date));
+      }).filter(e => e.date).sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
+
+      this.rebuildDateIndexMap();
 
       // Calcular variación mensual de inflación núcleo
       appState.indec.parsedData.forEach((entry, idx, arr) => {
@@ -118,7 +144,7 @@ export const tabIndec = {
           const prev = arr[idx - 1];
           const valPrev = prev['148.3_INUCLEONAL_DICI_M_19'];
           const valAct = entry['148.3_INUCLEONAL_DICI_M_19'];
-          if (valPrev > 0 && valAct > 0) {
+          if (valPrev !== null && valAct !== null && valPrev > 0 && valAct > 0) {
             entry['148.3_INUCLEONAL_DICI_M_19_variacion'] = ((valAct - valPrev) / valPrev) * 100;
           } else {
             entry['148.3_INUCLEONAL_DICI_M_19_variacion'] = null;
@@ -139,6 +165,7 @@ export const tabIndec = {
       }
 
       this.processAndRender();
+      updateFreshnessBadge(raw?.isFallback ? 'INDEC • Respaldo local' : 'INDEC • En línea', Boolean(raw?.isFallback));
       showToast('Datos del INDEC cargados con éxito.', 'success');
     } catch (error) {
       console.error(error);
@@ -182,11 +209,11 @@ export const tabIndec = {
 
     // 1. Poblar KPIs
     const ipcMensual = latestIpc ? latestIpc['145.3_INGNACUAL_DICI_M_38'] : null;
-    document.getElementById('ipcMensualValue').textContent = ipcMensual !== null ? `${ipcMensual.toFixed(1)}%` : '-';
+    document.getElementById('ipcMensualValue').textContent = (ipcMensual !== null && !isNaN(ipcMensual)) ? `${ipcMensual.toFixed(1)}%` : '-';
     document.getElementById('ipcMensualDate').textContent = latestIpc ? formatDate(latestIpc.date) : '-';
 
-    let ipcAnualVal = 0;
-    let validIpcMonths = [];
+    let ipcAnualVal = null;
+    const validIpcMonths = [];
     for (let i = len - 1; i >= 0; i--) {
       const val = data[i]['145.3_INGNACUAL_DICI_M_38'];
       if (val !== null && !isNaN(val)) {
@@ -196,48 +223,49 @@ export const tabIndec = {
     }
     if (validIpcMonths.length === 12) {
       let acum = 1;
-      validIpcMonths.forEach(tasa => {
-        acum *= (1 + tasa / 100);
-      });
+      for (let i = 0; i < validIpcMonths.length; i++) {
+        acum *= (1 + validIpcMonths[i] / 100);
+      }
       ipcAnualVal = (acum - 1) * 100;
     }
-    document.getElementById('ipcAnualValue').textContent = ipcAnualVal > 0 ? `${ipcAnualVal.toFixed(1)}%` : '-';
+    document.getElementById('ipcAnualValue').textContent = (ipcAnualVal !== null && !isNaN(ipcAnualVal)) ? `${ipcAnualVal.toFixed(1)}%` : '-';
     document.getElementById('ipcAnualDate').textContent = `Acumulado 12 Meses`;
 
     const ripte = latestRipte ? latestRipte['158.1_REPTE_0_0_5'] : null;
-    document.getElementById('ripteValue').textContent = ripte ? `$${formatValue(ripte)}` : '-';
+    document.getElementById('ripteValue').textContent = (ripte !== null && !isNaN(ripte)) ? `$${formatValue(ripte)}` : '-';
     document.getElementById('ripteDate').textContent = latestRipte ? `Salario promedio a ${formatDate(latestRipte.date).slice(3)}` : '-';
 
-    let emaeYoY = 0;
+    let emaeYoY = null;
     if (emaeIndexInGeneral >= 12 && latestEmae) {
       const emaeAct = latestEmae['143.3_NO_PR_2004_A_21'];
-      const targetDateObj = new Date(latestEmae.date);
-      targetDateObj.setFullYear(targetDateObj.getFullYear() - 1);
-      const targetDateStr = targetDateObj.toISOString().split('T')[0].slice(0, 7);
+      const [yStr, mStr] = String(latestEmae.date).split('-');
+      const targetPrefix = `${Number(yStr) - 1}-${mStr}`;
 
       let emaePrevObj = null;
       for (let i = emaeIndexInGeneral - 1; i >= 0; i--) {
-        if (data[i].date.startsWith(targetDateStr)) {
+        if (data[i].date.startsWith(targetPrefix)) {
           emaePrevObj = data[i];
           break;
         }
       }
-      const emaePrev = emaePrevObj ? emaePrevObj['143.3_NO_PR_2004_A_21'] : data[emaeIndexInGeneral - 12]['143.3_NO_PR_2004_A_21'];
-      if (emaePrev > 0) {
+      const emaePrev = emaePrevObj
+        ? emaePrevObj['143.3_NO_PR_2004_A_21']
+        : data[emaeIndexInGeneral - 12]['143.3_NO_PR_2004_A_21'];
+      if (emaePrev !== null && !isNaN(emaePrev) && emaePrev > 0 && emaeAct !== null && !isNaN(emaeAct)) {
         emaeYoY = ((emaeAct - emaePrev) / emaePrev) * 100;
       }
     }
-    document.getElementById('emaeValue').textContent = emaeYoY !== 0 ? (emaeYoY >= 0 ? '+' : '') + emaeYoY.toFixed(1) + '%' : '-';
+    document.getElementById('emaeValue').textContent = (emaeYoY !== null && !isNaN(emaeYoY))
+      ? `${emaeYoY >= 0 ? '+' : ''}${emaeYoY.toFixed(1)}%`
+      : '-';
     if (latestEmae) {
       document.getElementById('emaeDate').textContent = `Var. Interanual a ${formatDate(latestEmae.date).slice(3)}`;
     }
 
-    // 2. Filtrar por rango
+    // 2. Filtrar por rango (UTC-safe)
     let filtered = [...data];
     if (appState.indec.days !== 'all' && appState.indec.days !== 'manual') {
-      const targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() - appState.indec.days);
-      const targetStr = targetDate.toISOString().split('T')[0];
+      const targetStr = shiftIsoDateDays(getTodayIsoLocal(), -appState.indec.days);
       filtered = data.filter(d => d.date >= targetStr);
       if (filtered.length > 0) {
         document.getElementById('indecStartDate').value = filtered[0].date;
@@ -295,36 +323,51 @@ export const tabIndec = {
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
 
-    const labels = chartData.map(d => formatDate(d.date).slice(3));
+    const len = chartData.length;
+    const labels = new Array(len);
     let datasets = [];
 
+    const buildPointStyles = (arr, maxIdx, minIdx, baseColor, baseRadius = 3.5) => {
+      const n = arr.length;
+      const defaultR = n > 80 ? 0 : baseRadius;
+      const pointRadius = new Array(n);
+      const pointBackgroundColor = new Array(n);
+      const pointHoverRadius = new Array(n);
+      const hoverDefault = baseRadius === 3 ? 5 : 6;
+      for (let i = 0; i < n; i++) {
+        const isExt = (i === maxIdx || i === minIdx);
+        pointRadius[i] = isExt ? 7 : defaultR;
+        pointBackgroundColor[i] = isExt ? '#ffd60a' : baseColor;
+        pointHoverRadius[i] = isExt ? 9 : hoverDefault;
+      }
+      return { pointRadius, pointBackgroundColor, pointHoverRadius };
+    };
+
     if (appState.indec.activeMetric === 'ipc') {
-      const ipcData = chartData.map(d => d['145.3_INGNACUAL_DICI_M_38']);
-      const nucleoData = chartData.map(d => d['148.3_INUCLEONAL_DICI_M_19_variacion']);
-
+      const ipcData = new Array(len);
+      const nucleoData = new Array(len);
       let maxIdxG = -1, minIdxG = -1, maxValG = -Infinity, minValG = Infinity;
-      ipcData.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValG) { maxValG = val; maxIdxG = idx; }
-          if (val < minValG) { minValG = val; minIdxG = idx; }
-        }
-      });
-
       let maxIdxN = -1, minIdxN = -1, maxValN = -Infinity, minValN = Infinity;
-      nucleoData.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValN) { maxValN = val; maxIdxN = idx; }
-          if (val < minValN) { minValN = val; minIdxN = idx; }
+
+      for (let i = 0; i < len; i++) {
+        const d = chartData[i];
+        labels[i] = formatDate(d.date).slice(3);
+        const gVal = d['145.3_INGNACUAL_DICI_M_38'];
+        const nVal = d['148.3_INUCLEONAL_DICI_M_19_variacion'];
+        ipcData[i] = gVal;
+        nucleoData[i] = nVal;
+        if (gVal !== null && gVal !== undefined && !isNaN(gVal)) {
+          if (gVal > maxValG) { maxValG = gVal; maxIdxG = i; }
+          if (gVal < minValG) { minValG = gVal; minIdxG = i; }
         }
-      });
+        if (nVal !== null && nVal !== undefined && !isNaN(nVal)) {
+          if (nVal > maxValN) { maxValN = nVal; maxIdxN = i; }
+          if (nVal < minValN) { minValN = nVal; minIdxN = i; }
+        }
+      }
 
-      const pointRadiiG = ipcData.map((val, idx) => (idx === maxIdxG || idx === minIdxG) ? 7 : (ipcData.length > 80 ? 0 : 3.5));
-      const pointBgColorsG = ipcData.map((val, idx) => (idx === maxIdxG || idx === minIdxG) ? '#ffd60a' : '#bf5af2');
-      const pointHoverRadiiG = ipcData.map((val, idx) => (idx === maxIdxG || idx === minIdxG) ? 9 : 6);
-
-      const pointRadiiN = nucleoData.map((val, idx) => (idx === maxIdxN || idx === minIdxN) ? 7 : (nucleoData.length > 80 ? 0 : 3));
-      const pointBgColorsN = nucleoData.map((val, idx) => (idx === maxIdxN || idx === minIdxN) ? '#ffd60a' : '#f43f5e');
-      const pointHoverRadiiN = nucleoData.map((val, idx) => (idx === maxIdxN || idx === minIdxN) ? 9 : 5);
+      const stylesG = buildPointStyles(ipcData, maxIdxG, minIdxG, '#bf5af2', 3.5);
+      const stylesN = buildPointStyles(nucleoData, maxIdxN, minIdxN, '#f43f5e', 3);
 
       datasets = [
         {
@@ -335,14 +378,14 @@ export const tabIndec = {
           fill: true,
           tension: 0.15,
           borderWidth: 2,
-          pointRadius: pointRadiiG,
-          pointBackgroundColor: pointBgColorsG,
+          pointRadius: stylesG.pointRadius,
+          pointBackgroundColor: stylesG.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiG,
+          pointHoverRadius: stylesG.pointHoverRadius,
           maxIdx: maxIdxG,
           minIdx: minIdxG,
-          formatLabel: val => val.toFixed(1) + '%'
+          formatLabel: val => (val !== null && val !== undefined && !isNaN(val)) ? val.toFixed(1) + '%' : '-'
         },
         {
           label: 'Inflación Núcleo (%)',
@@ -353,41 +396,51 @@ export const tabIndec = {
           fill: false,
           tension: 0.15,
           borderWidth: 1.5,
-          pointRadius: pointRadiiN,
-          pointBackgroundColor: pointBgColorsN,
+          pointRadius: stylesN.pointRadius,
+          pointBackgroundColor: stylesN.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiN,
+          pointHoverRadius: stylesN.pointHoverRadius,
           maxIdx: maxIdxN,
           minIdx: minIdxN,
-          formatLabel: val => val.toFixed(1) + '%'
+          formatLabel: val => (val !== null && val !== undefined && !isNaN(val)) ? val.toFixed(1) + '%' : '-'
         }
       ];
     } else if (appState.indec.activeMetric === 'emae') {
-      const emaeYoYList = chartData.map((d) => {
-        const fullIdx = appState.indec.parsedData.findIndex(x => x.date === d.date);
-        if (fullIdx >= 12) {
-          const act = appState.indec.parsedData[fullIdx]['143.3_NO_PR_2004_A_21'];
-          const prev = appState.indec.parsedData[fullIdx - 12]['143.3_NO_PR_2004_A_21'];
-          return prev > 0 ? ((act - prev) / prev) * 100 : 0;
-        }
-        return 0;
-      });
-
+      const emaeYoYList = new Array(len);
       let maxIdx = -1, minIdx = -1, maxVal = -Infinity, minVal = Infinity;
-      emaeYoYList.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxVal) { maxVal = val; maxIdx = idx; }
-          if (val < minVal) { minVal = val; minIdx = idx; }
-        }
-      });
+      const parsedAll = appState.indec.parsedData;
 
-      const barBgColors = emaeYoYList.map((val, idx) => (idx === maxIdx || idx === minIdx) ? '#ffd60a' : 'rgba(255, 214, 10, 0.2)');
-      const barBorderColors = emaeYoYList.map((val, idx) => (idx === maxIdx || idx === minIdx) ? '#ffd60a' : '#ffd60a');
+      for (let i = 0; i < len; i++) {
+        const d = chartData[i];
+        labels[i] = formatDate(d.date).slice(3);
+        const fullIdx = this.dateIndexMap.get(d.date);
+        let yoy = null;
+        if (fullIdx !== undefined && fullIdx >= 12) {
+          const act = parsedAll[fullIdx]['143.3_NO_PR_2004_A_21'];
+          const prev = parsedAll[fullIdx - 12]['143.3_NO_PR_2004_A_21'];
+          if (act !== null && !isNaN(act) && prev !== null && !isNaN(prev) && prev > 0) {
+            yoy = ((act - prev) / prev) * 100;
+          }
+        }
+        emaeYoYList[i] = yoy;
+        if (yoy !== null && !isNaN(yoy)) {
+          if (yoy > maxVal) { maxVal = yoy; maxIdx = i; }
+          if (yoy < minVal) { minVal = yoy; minIdx = i; }
+        }
+      }
+
+      const barBgColors = new Array(len);
+      const barBorderColors = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const isExt = (i === maxIdx || i === minIdx);
+        barBgColors[i] = isExt ? '#ffd60a' : 'rgba(255, 214, 10, 0.25)';
+        barBorderColors[i] = isDark ? '#ffd60a' : '#d97706';
+      }
 
       datasets = [
         {
-          label: 'Crecimiento de la Actividad Económica (EMAE YoY %)',
+          label: 'Crecimiento de la Actividad Económica (EMAE Interanual %)',
           data: emaeYoYList,
           borderColor: barBorderColors,
           backgroundColor: barBgColors,
@@ -396,73 +449,79 @@ export const tabIndec = {
           borderWidth: 1.5,
           maxIdx: maxIdx,
           minIdx: minIdx,
-          formatLabel: val => val.toFixed(1) + '%'
+          formatLabel: val => (val !== null && val !== undefined && !isNaN(val)) ? val.toFixed(1) + '%' : '-'
         }
       ];
     } else if (appState.indec.activeMetric === 'salarios') {
       let baseIpc = 100;
-      let baseRipte = 100;
+      const ipcAcumulado = new Array(len);
+      const ripteAcumulado = new Array(len);
 
-      const ipcAcumulado = [];
-      const ripteAcumulado = [];
-
-      chartData.forEach((d, idx) => {
-        if (idx === 0) {
-          ipcAcumulado.push(100);
-          ripteAcumulado.push(100);
-        } else {
-          const tasaIpc = d['145.3_INGNACUAL_DICI_M_38'] || 0;
-          baseIpc *= (1 + tasaIpc / 100);
-          ipcAcumulado.push(baseIpc);
-
-          const ripteActual = d['158.1_REPTE_0_0_5'];
-          const ripteBaseVal = chartData[0]['158.1_REPTE_0_0_5'];
-          const ripteIdx = ripteBaseVal > 0 ? (ripteActual / ripteBaseVal) * 100 : 100;
-          ripteAcumulado.push(ripteIdx);
+      let ripteBaseVal = null;
+      for (let i = 0; i < len; i++) {
+        const v = chartData[i]['158.1_REPTE_0_0_5'];
+        if (v !== null && v !== undefined && !isNaN(v) && v > 0) {
+          ripteBaseVal = v;
+          break;
         }
-      });
+      }
 
       let maxIdxR = -1, minIdxR = -1, maxValR = -Infinity, minValR = Infinity;
-      ripteAcumulado.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValR) { maxValR = val; maxIdxR = idx; }
-          if (val < minValR) { minValR = val; minIdxR = idx; }
-        }
-      });
-
       let maxIdxI = -1, minIdxI = -1, maxValI = -Infinity, minValI = Infinity;
-      ipcAcumulado.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValI) { maxValI = val; maxIdxI = idx; }
-          if (val < minValI) { minValI = val; minIdxI = idx; }
+
+      for (let i = 0; i < len; i++) {
+        const d = chartData[i];
+        labels[i] = formatDate(d.date).slice(3);
+
+        if (i === 0) {
+          ipcAcumulado[i] = 100;
+        } else {
+          const tasaIpc = d['145.3_INGNACUAL_DICI_M_38'];
+          const tasaSafe = (tasaIpc !== null && tasaIpc !== undefined && !isNaN(tasaIpc)) ? tasaIpc : 0;
+          baseIpc *= (1 + tasaSafe / 100);
+          ipcAcumulado[i] = baseIpc;
         }
-      });
 
-      const pointRadiiR = ripteAcumulado.map((val, idx) => (idx === maxIdxR || idx === minIdxR) ? 7 : (ripteAcumulado.length > 80 ? 0 : 3.5));
-      const pointBgColorsR = ripteAcumulado.map((val, idx) => (idx === maxIdxR || idx === minIdxR) ? '#ffd60a' : '#00f0ff');
-      const pointHoverRadiiR = ripteAcumulado.map((val, idx) => (idx === maxIdxR || idx === minIdxR) ? 9 : 6);
+        const iVal = ipcAcumulado[i];
+        if (iVal !== null && !isNaN(iVal)) {
+          if (iVal > maxValI) { maxValI = iVal; maxIdxI = i; }
+          if (iVal < minValI) { minValI = iVal; minIdxI = i; }
+        }
 
-      const pointRadiiI = ipcAcumulado.map((val, idx) => (idx === maxIdxI || idx === minIdxI) ? 7 : (ipcAcumulado.length > 80 ? 0 : 3.5));
-      const pointBgColorsI = ipcAcumulado.map((val, idx) => (idx === maxIdxI || idx === minIdxI) ? '#ffd60a' : '#bf5af2');
-      const pointHoverRadiiI = ipcAcumulado.map((val, idx) => (idx === maxIdxI || idx === minIdxI) ? 9 : 6);
+        const ripteActual = d['158.1_REPTE_0_0_5'];
+        const ripteVal = (ripteActual !== null && ripteActual !== undefined && !isNaN(ripteActual) && ripteBaseVal !== null && ripteBaseVal > 0)
+          ? (ripteActual / ripteBaseVal) * 100
+          : null;
+        ripteAcumulado[i] = ripteVal;
+
+        if (ripteVal !== null && !isNaN(ripteVal)) {
+          if (ripteVal > maxValR) { maxValR = ripteVal; maxIdxR = i; }
+          if (ripteVal < minValR) { minValR = ripteVal; minIdxR = i; }
+        }
+      }
+
+      const ripteColor = isDark ? '#00f0ff' : '#0284c7';
+      const stylesR = buildPointStyles(ripteAcumulado, maxIdxR, minIdxR, ripteColor, 3.5);
+      const stylesI = buildPointStyles(ipcAcumulado, maxIdxI, minIdxI, '#bf5af2', 3.5);
 
       datasets = [
         {
           label: 'Evolución de Salarios RIPTE (Base 100)',
           data: ripteAcumulado,
-          borderColor: '#00f0ff',
+          borderColor: ripteColor,
           backgroundColor: 'transparent',
           fill: false,
           tension: 0.1,
           borderWidth: 2.5,
-          pointRadius: pointRadiiR,
-          pointBackgroundColor: pointBgColorsR,
+          spanGaps: false,
+          pointRadius: stylesR.pointRadius,
+          pointBackgroundColor: stylesR.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiR,
+          pointHoverRadius: stylesR.pointHoverRadius,
           maxIdx: maxIdxR,
           minIdx: minIdxR,
-          formatLabel: val => val.toFixed(1)
+          formatLabel: val => (val !== null && val !== undefined && !isNaN(val)) ? val.toFixed(1) : '-'
         },
         {
           label: 'Evolución del Costo de Vida IPC (Base 100)',
@@ -472,22 +531,25 @@ export const tabIndec = {
           fill: false,
           tension: 0.1,
           borderWidth: 2.5,
-          pointRadius: pointRadiiI,
-          pointBackgroundColor: pointBgColorsI,
+          pointRadius: stylesI.pointRadius,
+          pointBackgroundColor: stylesI.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiI,
+          pointHoverRadius: stylesI.pointHoverRadius,
           maxIdx: maxIdxI,
           minIdx: minIdxI,
-          formatLabel: val => val.toFixed(1)
+          formatLabel: val => (val !== null && val !== undefined && !isNaN(val)) ? val.toFixed(1) : '-'
         }
       ];
     }
 
+    const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
+
     if (appState.indec.chart) {
       appState.indec.chart.data.labels = labels;
       appState.indec.chart.data.datasets = datasets;
-      appState.indec.chart.update('active');
+      appState.indec.chart.options.animation = isLargeDataset ? false : undefined;
+      appState.indec.chart.update(isLargeDataset ? 'none' : 'active');
       return;
     }
 
@@ -498,6 +560,7 @@ export const tabIndec = {
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        animation: isLargeDataset ? false : undefined,
         plugins: {
           legend: { display: true, labels: { color: textColor, font: { family: 'Inter', size: 11 } } },
           tooltip: {

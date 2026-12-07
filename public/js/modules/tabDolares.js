@@ -6,73 +6,301 @@
  * gráfico reactivo multivariable, tabla paginada y exportación a CSV.
  */
 
-import { fetchMercadoLive, fetchDolarBlueLive, fetchDivisasCambiarias, fetchBcraHistorical, fetchBymaHistorical, fetchDolarBlueHistorical, fetchDolarMepHistorical, fetchDolarOficialHistorical } from './api.js';
+import { fetchCotizacionesLive, fetchMercadoLive, fetchDolarBlueLive, fetchDivisasCambiarias, fetchBcraHistorical, fetchBymaHistorical, fetchDolarBlueHistorical, fetchDolarMepHistorical, fetchDolarOficialHistorical, fetchCriptoYaDolar } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatDate, downloadBlob } from './utils.js';
-import { maxMinLabelPlugin, registerChart, downloadChartPNG } from './charts.js';
-import { showToast } from './ui.js';
+import { formatValue, formatDate, downloadBlob, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { showToast, updateFreshnessBadge } from './ui.js';
 import { tabCripto } from './tabCripto.js';
+
+const LIQUID_TICKERS = new Set(['AL30', 'GD30', 'GGAL', 'YPFD', 'PAMP', 'BMA', 'BBAR']);
+
+function computeMedian(nums) {
+  if (!nums || nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function extractNumericPrice(item) {
+  if (typeof item === 'number') return isNaN(item) ? 0 : item;
+  if (typeof item === 'string') {
+    const n = parseFloat(item);
+    return isNaN(n) ? 0 : n;
+  }
+  if (!item || typeof item !== 'object') return 0;
+  const candidates = [
+    item.CCL_mark,
+    item.CCL_close,
+    item.MEP_mark,
+    item.MEP_close,
+    item.mark,
+    item.close,
+    item.price,
+    item.valor,
+    item.value,
+    item.ask,
+    item.bid,
+    item.CCL_ask,
+    item.CCL_bid
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const v = parseFloat(candidates[i]);
+    if (!isNaN(v) && v > 0) return v;
+  }
+  return 0;
+}
+
+export function parseMarketPrice(data) {
+  if (Array.isArray(data)) {
+    const liquidPrices = [];
+    const allPrices = [];
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i];
+      const p = extractNumericPrice(row);
+      if (p > 0) {
+        allPrices.push(p);
+        const ticker = String(row?.ticker || row?.symbol || '').toUpperCase().replace(/\s+.*$/, '');
+        if (LIQUID_TICKERS.has(ticker)) {
+          liquidPrices.push(p);
+        }
+      }
+    }
+    if (liquidPrices.length > 0) return Number(computeMedian(liquidPrices).toFixed(2));
+    if (allPrices.length > 0) return Number(computeMedian(allPrices).toFixed(2));
+    return 0;
+  }
+  return extractNumericPrice(data);
+}
+
+const LIVE_REFRESH_INTERVAL_MS = 30 * 1000;
+const LIVE_CLIENT_CACHE_TTL_MS = 15 * 1000;
+const HIST_CLIENT_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function formatLocalTimeNow(isoOrDate = null) {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 
 export const tabDolares = {
   initialized: false,
+  _initPromise: null,
+  _listenersBound: false,
+  _autoRefreshTimer: null,
+  _liveRefreshInFlight: false,
 
   async init() {
     if (this.initialized) {
       this.renderLiveCards();
-      setTimeout(() => {
+      this.startAutoRefresh();
+      if (!clientCache.has('dolares_live_quotes')) {
+        this.refreshLiveQuotes({ silent: true });
+      }
+      requestAnimationFrame(() => {
         if (appState.dolares.chart) appState.dolares.chart.resize();
-        this.renderChart();
-      }, 30);
+      });
       return;
     }
+    if (this._initPromise) return this._initPromise;
 
-    // Rango rápido de dólares
-    const ranges = document.getElementById('dolaresRanges');
-    if (ranges) {
-      ranges.addEventListener('click', (e) => {
-        const btn = e.target.closest('.range-btn');
-        if (!btn) return;
-        document.querySelectorAll('#dolaresRanges .range-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        appState.dolares.days = btn.getAttribute('data-days') === 'all' ? 'all' : parseInt(btn.getAttribute('data-days'), 10);
-        appState.dolares.tablePage = 1;
-        this.renderChart();
-      });
-    }
+    this._initPromise = (async () => {
+      if (!this._listenersBound) {
+        // Rango rápido de dólares
+        const ranges = document.getElementById('dolaresRanges');
+        if (ranges) {
+          ranges.addEventListener('click', (e) => {
+            const btn = e.target.closest('.range-btn');
+            if (!btn) return;
+            document.querySelectorAll('#dolaresRanges .range-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            appState.dolares.days = btn.getAttribute('data-days') === 'all' ? 'all' : parseInt(btn.getAttribute('data-days'), 10);
+            appState.dolares.tablePage = 1;
+            this.renderChart();
+          });
+        }
 
-    const applyDatesBtn = document.getElementById('applyDolaresDatesBtn');
-    if (applyDatesBtn) {
-      applyDatesBtn.addEventListener('click', () => this.applyManualDatesFilter());
-    }
+        const applyDatesBtn = document.getElementById('applyDolaresDatesBtn');
+        if (applyDatesBtn) {
+          applyDatesBtn.addEventListener('click', () => this.applyManualDatesFilter());
+        }
 
-    const btnPrices = document.getElementById('btnShowDolarChart');
-    const btnBrecha = document.getElementById('btnShowBrechaChart');
-    const btnExport = document.getElementById('exportDolaresCsvBtn');
-    const btnDownload = document.getElementById('btnDownloadDolaresChart');
+        const btnPrices = document.getElementById('btnShowDolarChart');
+        const btnBrecha = document.getElementById('btnShowBrechaChart');
+        const btnExport = document.getElementById('exportDolaresCsvBtn');
+        const btnDownload = document.getElementById('btnDownloadDolaresChart');
+        const btnRefreshNow = document.getElementById('btnRefreshDolaresNow');
+        const toggleAuto = document.getElementById('toggleDolaresAutoRefresh');
 
-    if (btnPrices) btnPrices.addEventListener('click', () => this.switchView('prices'));
-    if (btnBrecha) btnBrecha.addEventListener('click', () => this.switchView('brecha'));
-    if (btnExport) btnExport.addEventListener('click', () => this.exportToCsv());
-    if (btnDownload) {
-      btnDownload.addEventListener('click', () => {
-        downloadChartPNG(appState.dolares.chart, `dolares_${appState.dolares.activeView}.png`);
-      });
-    }
+        if (btnPrices) btnPrices.addEventListener('click', () => this.switchView('prices'));
+        if (btnBrecha) btnBrecha.addEventListener('click', () => this.switchView('brecha'));
+        if (btnExport) btnExport.addEventListener('click', () => this.exportToCsv());
+        if (btnDownload) {
+          btnDownload.addEventListener('click', () => {
+            downloadChartPNG(appState.dolares.chart, `dolares_${appState.dolares.activeView}.png`);
+          });
+        }
+        if (btnRefreshNow) {
+          btnRefreshNow.addEventListener('click', () => this.refreshLiveQuotes({ forceRefresh: true, silent: false }));
+        }
+        if (toggleAuto) {
+          toggleAuto.checked = appState.dolares.autoRefresh !== false;
+          toggleAuto.addEventListener('change', () => {
+            appState.dolares.autoRefresh = Boolean(toggleAuto.checked);
+            if (appState.dolares.autoRefresh) {
+              this.startAutoRefresh();
+              showToast('Actualización automática de cotizaciones activada (cada 30 s).', 'info');
+            } else {
+              this.stopAutoRefresh();
+              showToast('Actualización automática pausada. Usa "Actualizar ahora" cuando necesites.', 'info');
+            }
+          });
+        }
 
-    // Checkboxes de visualización
-    ['chkOficial', 'chkMep', 'chkBlueCompra', 'chkBlueVenta'].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) el.addEventListener('change', () => this.renderChart());
+        // Checkboxes de visualización
+        ['chkOficial', 'chkMep', 'chkBlueCompra', 'chkBlueVenta'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener('change', () => this.renderChart());
+        });
+
+        // Paginación
+        const btnPrev = document.getElementById('btnPrevDolaresPage');
+        const btnNext = document.getElementById('btnNextDolaresPage');
+        if (btnPrev) btnPrev.addEventListener('click', () => this.changeTablePage(-1));
+        if (btnNext) btnNext.addEventListener('click', () => this.changeTablePage(1));
+
+        this._listenersBound = true;
+      }
+
+      await this.fetchData();
+      this.initialized = true;
+      this.startAutoRefresh();
+    })().finally(() => {
+      this._initPromise = null;
     });
 
-    // Paginación
-    const btnPrev = document.getElementById('btnPrevDolaresPage');
-    const btnNext = document.getElementById('btnNextDolaresPage');
-    if (btnPrev) btnPrev.addEventListener('click', () => this.changeTablePage(-1));
-    if (btnNext) btnNext.addEventListener('click', () => this.changeTablePage(1));
+    return this._initPromise;
+  },
 
-    await this.fetchData();
-    this.initialized = true;
+  startAutoRefresh() {
+    this.stopAutoRefresh();
+    if (!appState.dolares.autoRefresh) return;
+    if (typeof setInterval !== 'function') return;
+
+    this._autoRefreshTimer = setInterval(() => {
+      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (isHidden || appState.activeTab !== 'dolares' || !appState.dolares.autoRefresh) {
+        return;
+      }
+      this.refreshLiveQuotes({ forceRefresh: false, silent: true });
+    }, LIVE_REFRESH_INTERVAL_MS);
+    if (this._autoRefreshTimer && typeof this._autoRefreshTimer.unref === 'function') {
+      this._autoRefreshTimer.unref();
+    }
+  },
+
+  stopAutoRefresh() {
+    if (this._autoRefreshTimer) {
+      clearInterval(this._autoRefreshTimer);
+      this._autoRefreshTimer = null;
+    }
+  },
+
+  updateLiveTimestampUI(fetchedAt = null, isFallback = false) {
+    const timeStr = formatLocalTimeNow(fetchedAt || appState.dolares.liveFetchedAt || new Date());
+    const elUpdated = document.getElementById('dolaresLastUpdated');
+    if (elUpdated) {
+      elUpdated.textContent = isFallback
+        ? `Respaldo • ${timeStr}`
+        : `Actualizado ${timeStr}`;
+    }
+    this.updateDolaresFreshness(
+      isFallback ? `Mercado • Respaldo (${timeStr})` : `Mercado • En vivo (${timeStr})`,
+      isFallback
+    );
+  },
+
+  async refreshLiveQuotes({ forceRefresh = false, silent = false } = {}) {
+    if (this._liveRefreshInFlight) return;
+    if (!forceRefresh) {
+      const cachedLive = clientCache.get('dolares_live_quotes');
+      if (cachedLive) {
+        appState.dolares.live = { ...appState.dolares.live, ...cachedLive.live };
+        appState.dolares.liveSources = cachedLive.sources || {};
+        appState.dolares.liveFetchedAt = cachedLive.fetchedAt;
+        this.renderLiveCards();
+        this.updateLiveTimestampUI(cachedLive.fetchedAt, Boolean(cachedLive.isFallback));
+        return;
+      }
+    }
+
+    this._liveRefreshInFlight = true;
+    const btnRefresh = document.getElementById('btnRefreshDolaresNow');
+    if (btnRefresh) {
+      btnRefresh.disabled = true;
+      btnRefresh.classList.add('is-refreshing');
+    }
+
+    const prevLive = { ...appState.dolares.live };
+    let usedFallback = false;
+
+    try {
+      const res = await fetchCotizacionesLive({ forceRefresh });
+      if (res && res.live) {
+        const l = res.live;
+        if (l.oficial > 0) appState.dolares.live.oficial = l.oficial;
+        if (l.mep > 0) appState.dolares.live.mep = l.mep;
+        if (l.ccl > 0) appState.dolares.live.ccl = l.ccl;
+        if (l.blueCompra > 0) appState.dolares.live.blueCompra = l.blueCompra;
+        if (l.blueVenta > 0) {
+          appState.dolares.live.blueVenta = l.blueVenta;
+          appState.dolares.live.blue = l.blueVenta;
+        }
+        if (l.mayorista > 0) appState.dolares.live.mayorista = l.mayorista;
+        if (l.euro > 0) appState.dolares.live.euro = l.euro;
+        if (l.real > 0) appState.dolares.live.real = l.real;
+        if (l.cripto > 0) appState.dolares.live.cripto = l.cripto;
+        appState.dolares.liveSources = res.sources || {};
+        appState.dolares.liveUpdatedAt = res.updatedAt || null;
+        appState.dolares.liveFetchedAt = res.fetchedAt || new Date().toISOString();
+        usedFallback = Boolean(res.isFallback);
+
+        clientCache.set('dolares_live_quotes', {
+          live: { ...appState.dolares.live },
+          sources: appState.dolares.liveSources,
+          updatedAt: appState.dolares.liveUpdatedAt,
+          fetchedAt: appState.dolares.liveFetchedAt,
+          isFallback: usedFallback
+        }, LIVE_CLIENT_CACHE_TTL_MS);
+
+        this.renderLiveCards(prevLive);
+        if (l.cripto > 0) {
+          tabCripto.updateDolarCriptoCard({
+            oficial: { venta: appState.dolares.live.oficial, precio: appState.dolares.live.oficial },
+            cripto: { venta: l.cripto, precio: l.cripto },
+            mep: { venta: appState.dolares.live.mep }
+          });
+        } else {
+          tabCripto.updateDolarCriptoCard();
+        }
+        this.updateLiveTimestampUI(appState.dolares.liveFetchedAt, usedFallback);
+
+        if (!silent) {
+          showToast('Cotizaciones en vivo actualizadas.', 'success');
+        }
+      }
+    } catch (err) {
+      console.warn('[Dólares Live] Error en actualización rápida:', err.message);
+      if (!silent) {
+        showToast('No se pudieron refrescar todas las cotizaciones en vivo.', 'warning');
+      }
+    } finally {
+      this._liveRefreshInFlight = false;
+      if (btnRefresh) {
+        btnRefresh.disabled = false;
+        btnRefresh.classList.remove('is-refreshing');
+      }
+    }
   },
 
   applyManualDatesFilter() {
@@ -82,7 +310,7 @@ export const tabDolares = {
       showToast('Selecciona ambas fechas.', 'warning');
       return;
     }
-    if (new Date(startStr) > new Date(endStr)) {
+    if (startStr > endStr) {
       showToast('Fecha de inicio posterior a la fecha de fin.', 'warning');
       return;
     }
@@ -92,39 +320,96 @@ export const tabDolares = {
     this.renderChart();
   },
 
-  async fetchData() {
-    const cached = clientCache.get('dolares_market_data');
-    if (cached) {
-      appState.dolares.live = cached.live;
-      appState.dolares.historical = cached.historical;
-      this.renderLiveCards();
-      tabCripto.updateDolarCriptoCard();
+  rebuildHistoricalIndex() {
+    const hist = appState.dolares.historical;
+    const mepData = hist.mep || [];
+    const oficialData = hist.oficial || [];
+    const blueData = hist.blue || [];
 
-      const allAvailableDates = Array.from(new Set([
-        ...(appState.dolares.historical.mep || []).map(d => d.date),
-        ...(appState.dolares.historical.oficial || []).map(d => d.date),
-        ...(appState.dolares.historical.blue || []).map(d => d.date)
-      ])).sort();
+    const allDatesSet = new Set();
+    const mepMap = new Map();
+    const mepIndexMap = new Map();
+    for (let i = 0; i < mepData.length; i++) {
+      const d = mepData[i];
+      allDatesSet.add(d.date);
+      mepMap.set(d.date, d.value);
+      mepIndexMap.set(d.date, i);
+    }
 
-      if (allAvailableDates.length > 0) {
-        const startInput = document.getElementById('dolaresStartDate');
-        const endInput = document.getElementById('dolaresEndDate');
-        if (startInput && endInput) {
-          startInput.min = allAvailableDates[0];
-          startInput.max = allAvailableDates[allAvailableDates.length - 1];
-          endInput.min = allAvailableDates[0];
-          endInput.max = allAvailableDates[allAvailableDates.length - 1];
+    const oficialMap = new Map();
+    const oficialIndexMap = new Map();
+    for (let i = 0; i < oficialData.length; i++) {
+      const d = oficialData[i];
+      allDatesSet.add(d.date);
+      oficialMap.set(d.date, d.value);
+      oficialIndexMap.set(d.date, i);
+    }
 
-          const daysCount = typeof appState.dolares.days === 'number' ? appState.dolares.days : 90;
-          const tDate = new Date();
-          tDate.setDate(tDate.getDate() - daysCount);
-          const tStr = tDate.toISOString().split('T')[0];
-          const validStart = allAvailableDates.find(d => d >= tStr) || allAvailableDates[0];
-          startInput.value = validStart;
-          endInput.value = allAvailableDates[allAvailableDates.length - 1];
-        }
+    const blueMap = new Map();
+    for (let i = 0; i < blueData.length; i++) {
+      const d = blueData[i];
+      allDatesSet.add(d.date);
+      blueMap.set(d.date, { compra: d.compra, venta: d.venta });
+    }
+
+    hist.dates = Array.from(allDatesSet).sort();
+    hist.mepMap = mepMap;
+    hist.oficialMap = oficialMap;
+    hist.blueMap = blueMap;
+    hist.mepIndexMap = mepIndexMap;
+    hist.oficialIndexMap = oficialIndexMap;
+  },
+
+  updateDolaresFreshness(text, isFallback = false) {
+    const badge = document.getElementById('dolaresFreshnessBadge');
+    const txt = document.getElementById('dolaresFreshnessText');
+    if (badge && txt) {
+      txt.textContent = text;
+      badge.classList.toggle('fallback', Boolean(isFallback));
+      badge.classList.remove('hidden');
+    }
+    updateFreshnessBadge(text, isFallback);
+  },
+
+  applyDateInputsFromCache() {
+    const allAvailableDates = appState.dolares.historical.dates || [];
+    if (allAvailableDates.length > 0) {
+      const startInput = document.getElementById('dolaresStartDate');
+      const endInput = document.getElementById('dolaresEndDate');
+      if (startInput && endInput) {
+        startInput.min = allAvailableDates[0];
+        startInput.max = allAvailableDates[allAvailableDates.length - 1];
+        endInput.min = allAvailableDates[0];
+        endInput.max = allAvailableDates[allAvailableDates.length - 1];
+
+        const daysCount = typeof appState.dolares.days === 'number' ? appState.dolares.days : 90;
+        const tStr = shiftIsoDateDays(getTodayIsoLocal(), -daysCount);
+        const validStart = allAvailableDates.find(d => d >= tStr) || allAvailableDates[0];
+        startInput.value = validStart;
+        endInput.value = allAvailableDates[allAvailableDates.length - 1];
       }
+    }
+  },
+
+  async fetchData({ forceRefresh = false } = {}) {
+    const cachedHist = !forceRefresh ? clientCache.get('dolares_historical_series') : null;
+    const cachedLive = !forceRefresh ? clientCache.get('dolares_live_quotes') : null;
+
+    if (cachedHist && cachedLive) {
+      appState.dolares.live = { ...appState.dolares.live, ...cachedLive.live };
+      appState.dolares.historical = cachedHist;
+      if (!appState.dolares.historical.mepMap || !appState.dolares.historical.dates?.length) {
+        this.rebuildHistoricalIndex();
+      }
+      this.renderLiveCards();
+      tabCripto.updateDolarCriptoCard(
+        appState.dolares.live.cripto > 0
+          ? { oficial: { venta: appState.dolares.live.oficial }, cripto: { venta: appState.dolares.live.cripto } }
+          : null
+      );
+      this.applyDateInputsFromCache();
       this.renderChart();
+      this.updateLiveTimestampUI(cachedLive.fetchedAt, Boolean(cachedLive.isFallback));
       return;
     }
 
@@ -132,202 +417,178 @@ export const tabDolares = {
     if (loader) loader.classList.remove('hidden');
 
     try {
-      // 1. Obtener Dólar MEP y CCL en vivo
-      const [mepRaw, cclRaw] = await Promise.all([
-        fetchMercadoLive('mep').catch(() => 1200),
-        fetchMercadoLive('ccl').catch(() => 1240)
-      ]);
-
-      const getPrice = (data) => {
-        if (typeof data === 'number') return data;
-        if (typeof data === 'string') return parseFloat(data);
-        if (Array.isArray(data) && data.length > 0) return getPrice(data[0]);
-        if (data && typeof data === 'object') return parseFloat(data.price || data.valor || data.value || data.close || 0);
-        return 0;
-      };
-
-      appState.dolares.live.mep = getPrice(mepRaw) || 1200;
-      appState.dolares.live.ccl = getPrice(cclRaw) || 1240;
-
-      // 2. Obtener Dólar Oficial actual (Variable 4 del BCRA)
-      const oficialVar = appState.bcra.variables.find(v => String(v.idVariable || v.id) === '4');
-      appState.dolares.live.oficial = oficialVar ? parseFloat(oficialVar.ultValorInformado) : 950;
-
-      // 2a. Obtener Dólar Blue real en vivo
-      try {
-        const blueData = await fetchDolarBlueLive();
-        appState.dolares.live.blueCompra = parseFloat(blueData.compra || 0);
-        appState.dolares.live.blueVenta = parseFloat(blueData.venta || 0);
-        appState.dolares.live.blue = appState.dolares.live.blueVenta;
-      } catch (e) {
-        console.warn('Usando fallback para cotización del Dólar Blue en vivo:', e.message);
-        appState.dolares.live.blueCompra = appState.dolares.live.mep * 1.015;
-        appState.dolares.live.blueVenta = appState.dolares.live.mep * 1.035;
-        appState.dolares.live.blue = appState.dolares.live.blueVenta;
-      }
-
-      // 2b. Obtener divisas oficiales (Euro, Real, Dólar Mayorista A3500)
-      try {
-        const cambData = await fetchDivisasCambiarias();
-        let results = [];
-        if (cambData && cambData.results) {
-          if (Array.isArray(cambData.results)) {
-            results = cambData.results;
-          } else if (Array.isArray(cambData.results.detalle)) {
-            results = cambData.results.detalle;
-          }
-        } else if (Array.isArray(cambData)) {
-          results = cambData;
-        }
-
-        const usdMayorista = results.find(d =>
-          d.codigoMoneda === 'USD' ||
-          (d.descripcion && d.descripcion.toLowerCase().includes('estadounidense')) ||
-          (d.detalle && typeof d.detalle === 'string' && d.detalle.toLowerCase().includes('mayorista')) ||
-          d.codigo === 'A3500'
-        );
-        const eurOficial = results.find(d =>
-          d.codigoMoneda === 'EUR' ||
-          (d.descripcion && d.descripcion.toLowerCase().includes('euro')) ||
-          (d.detalle && typeof d.detalle === 'string' && d.detalle.toLowerCase().includes('euro'))
-        );
-        const brlOficial = results.find(d =>
-          d.codigoMoneda === 'BRL' ||
-          (d.descripcion && d.descripcion.toLowerCase().includes('real')) ||
-          (d.detalle && typeof d.detalle === 'string' && d.detalle.toLowerCase().includes('real'))
-        );
-
-        appState.dolares.live.mayorista = usdMayorista ? parseFloat(usdMayorista.tipoCotizacion || usdMayorista.tipoCambioVendedor || usdMayorista.valor || usdMayorista.close) : (appState.dolares.live.oficial * 0.985);
-        appState.dolares.live.euro = eurOficial ? parseFloat(eurOficial.tipoCotizacion || eurOficial.tipoCambioVendedor || eurOficial.valor || eurOficial.close) : (appState.dolares.live.oficial * 1.09);
-        appState.dolares.live.real = brlOficial ? parseFloat(brlOficial.tipoCotizacion || brlOficial.tipoCambioVendedor || brlOficial.valor || brlOficial.close) : (appState.dolares.live.oficial * 0.185);
-      } catch (e) {
-        console.warn('Usando fallback para cotizaciones cambiarias oficiales:', e.message);
-        appState.dolares.live.mayorista = appState.dolares.live.oficial * 0.985;
-        appState.dolares.live.euro = appState.dolares.live.oficial * 1.09;
-        appState.dolares.live.real = appState.dolares.live.oficial * 0.185;
-      }
-
-      // Actualizar tarjetas en vivo y tarjeta cripto
-      this.renderLiveCards();
-      tabCripto.updateDolarCriptoCard();
-
-      // 3. Obtener Históricos
       const to = Math.floor(Date.now() / 1000);
       const from = to - (365 * 24 * 60 * 60);
-      const [oficialHistBcra, al30Hist, al30dHist, blueHist, mepHistArg, oficialHistArg] = await Promise.all([
-        fetchBcraHistorical(4).catch(() => []),
-        fetchBymaHistorical('AL30 24HS', from, to).catch(() => ({})),
-        fetchBymaHistorical('AL30D 24HS', from, to).catch(() => ({})),
-        fetchDolarBlueHistorical().catch(() => []),
-        fetchDolarMepHistorical().catch(() => []),
-        fetchDolarOficialHistorical().catch(() => [])
+
+      // Disparar endpoint consolidado de cotizaciones vivas + históricos en paralelo
+      const [
+        liveConsolidadoRes,
+        oficialHistBcraRes,
+        blueHistRes,
+        mepHistArgRes,
+        oficialHistArgRes
+      ] = await Promise.allSettled([
+        fetchCotizacionesLive({ forceRefresh }),
+        cachedHist ? Promise.resolve(null) : fetchBcraHistorical(4),
+        cachedHist ? Promise.resolve(null) : fetchDolarBlueHistorical(),
+        cachedHist ? Promise.resolve(null) : fetchDolarMepHistorical(),
+        cachedHist ? Promise.resolve(null) : fetchDolarOficialHistorical()
       ]);
 
-      // Consolidar Dólar Oficial histórico desde ArgentinaDatos y BCRA
-      const oficialDateMap = new Map();
-      if (Array.isArray(oficialHistArg)) {
-        oficialHistArg.forEach(item => {
-          const val = parseFloat(item.venta || item.compra || item.valor || 0);
-          if (item.fecha && !isNaN(val) && val > 0) {
-            oficialDateMap.set(item.fecha, val);
-          }
-        });
-      }
-      if (Array.isArray(oficialHistBcra)) {
-        oficialHistBcra.forEach(item => {
-          if (item.date && item.value > 0) {
-            oficialDateMap.set(item.date, item.value);
-          }
-        });
-      }
-      const parsedOficial = [];
-      oficialDateMap.forEach((value, date) => {
-        parsedOficial.push({ date, value });
-      });
-
-      // Consolidar Dólar MEP histórico desde ArgentinaDatos y enriquecer con BYMA
+      let parsedOficial = cachedHist ? cachedHist.oficial : [];
+      let parsedMep = cachedHist ? cachedHist.mep : [];
+      let parsedBlue = cachedHist ? cachedHist.blue : [];
       const mepDateMap = new Map();
-      if (Array.isArray(mepHistArg)) {
-        mepHistArg.forEach(item => {
-          const val = parseFloat(item.venta || item.compra || item.valor || 0);
-          if (item.fecha && !isNaN(val) && val > 0) {
-            mepDateMap.set(item.fecha, val);
-          }
-        });
-      }
 
-      // Emparejar bonos BYMA por fecha ISO (YYYY-MM-DD) para máxima resiliencia
-      if (al30Hist && al30Hist.t && al30dHist && al30dHist.t) {
-        const al30dByDate = new Map();
-        al30dHist.t.forEach((ts, idx) => {
-          const dStr = new Date(ts * 1000).toISOString().split('T')[0];
-          const val = al30dHist.c[idx];
-          if (val && val > 0) al30dByDate.set(dStr, val);
-        });
+      if (!cachedHist) {
+        const oficialHistBcra = oficialHistBcraRes.status === 'fulfilled' ? oficialHistBcraRes.value : [];
+        const blueHist = blueHistRes.status === 'fulfilled' ? blueHistRes.value : [];
+        const mepHistArg = mepHistArgRes.status === 'fulfilled' ? mepHistArgRes.value : [];
+        const oficialHistArg = oficialHistArgRes.status === 'fulfilled' ? oficialHistArgRes.value : [];
 
-        al30Hist.t.forEach((ts, idx) => {
-          const dStr = new Date(ts * 1000).toISOString().split('T')[0];
-          const pes = al30Hist.c[idx];
-          const usd = al30dByDate.get(dStr);
-          if (pes && usd && usd > 0) {
-            mepDateMap.set(dStr, pes / usd);
-          }
-        });
-      }
-
-      const parsedMep = [];
-      mepDateMap.forEach((value, date) => {
-        parsedMep.push({ date, value });
-      });
-
-      const parsedBlue = [];
-      const rawBlue = Array.isArray(blueHist) ? blueHist : [];
-      rawBlue.forEach(item => {
-        const valCompra = parseFloat(item.compra);
-        const valVenta = parseFloat(item.venta);
-        if (item.fecha && !isNaN(valVenta)) {
-          parsedBlue.push({
-            date: item.fecha,
-            compra: isNaN(valCompra) ? valVenta * 0.985 : valCompra,
-            venta: valVenta
+        const oficialDateMap = new Map();
+        if (Array.isArray(oficialHistArg)) {
+          oficialHistArg.forEach(item => {
+            const val = parseFloat(item.venta || item.compra || item.valor || 0);
+            if (item.fecha && !isNaN(val) && val > 0) {
+              oficialDateMap.set(item.fecha, val);
+            }
           });
         }
-      });
-
-      appState.dolares.historical.oficial = parsedOficial;
-      appState.dolares.historical.mep = parsedMep.sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
-      appState.dolares.historical.blue = parsedBlue.sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
-
-      clientCache.set('dolares_market_data', { live: appState.dolares.live, historical: appState.dolares.historical }, 60 * 1000);
-
-      const allAvailableDates = Array.from(new Set([
-        ...appState.dolares.historical.mep.map(d => d.date),
-        ...appState.dolares.historical.oficial.map(d => d.date),
-        ...appState.dolares.historical.blue.map(d => d.date)
-      ])).sort();
-
-      if (allAvailableDates.length > 0) {
-        const startInput = document.getElementById('dolaresStartDate');
-        const endInput = document.getElementById('dolaresEndDate');
-        if (startInput && endInput) {
-          startInput.min = allAvailableDates[0];
-          startInput.max = allAvailableDates[allAvailableDates.length - 1];
-          endInput.min = allAvailableDates[0];
-          endInput.max = allAvailableDates[allAvailableDates.length - 1];
-
-          // Configurar fechas iniciales acordes al filtro activo
-          const daysCount = typeof appState.dolares.days === 'number' ? appState.dolares.days : 90;
-          const tDate = new Date();
-          tDate.setDate(tDate.getDate() - daysCount);
-          const tStr = tDate.toISOString().split('T')[0];
-          const validStart = allAvailableDates.find(d => d >= tStr) || allAvailableDates[0];
-          startInput.value = validStart;
-          endInput.value = allAvailableDates[allAvailableDates.length - 1];
+        if (Array.isArray(oficialHistBcra)) {
+          oficialHistBcra.forEach(item => {
+            if (item.date && item.value > 0) {
+              oficialDateMap.set(item.date, item.value);
+            }
+          });
         }
+        parsedOficial = [];
+        oficialDateMap.forEach((value, date) => parsedOficial.push({ date, value }));
+        parsedOficial.sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
+
+        if (Array.isArray(mepHistArg)) {
+          mepHistArg.forEach(item => {
+            const val = parseFloat(item.venta || item.compra || item.valor || 0);
+            if (item.fecha && !isNaN(val) && val > 0) {
+              mepDateMap.set(item.fecha, val);
+            }
+          });
+        }
+        parsedMep = [];
+        mepDateMap.forEach((value, date) => parsedMep.push({ date, value }));
+        parsedMep.sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
+
+        parsedBlue = [];
+        const rawBlue = Array.isArray(blueHist) ? blueHist : [];
+        rawBlue.forEach(item => {
+          const valCompra = parseFloat(item.compra);
+          const valVenta = parseFloat(item.venta);
+          if (item.fecha && !isNaN(valVenta)) {
+            parsedBlue.push({
+              date: item.fecha,
+              compra: isNaN(valCompra) ? valVenta * 0.985 : valCompra,
+              venta: valVenta
+            });
+          }
+        });
+        parsedBlue.sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
       }
 
+      const latestOficialHist = parsedOficial.length > 0 ? parsedOficial[parsedOficial.length - 1].value : 0;
+      const latestMepHist = parsedMep.length > 0 ? parsedMep[parsedMep.length - 1].value : 0;
+      const latestBlueHist = parsedBlue.length > 0 ? parsedBlue[parsedBlue.length - 1] : null;
+
+      let usedFallback = false;
+      let criptoCardPayload = null;
+
+      if (liveConsolidadoRes.status === 'fulfilled' && liveConsolidadoRes.value?.live) {
+        const res = liveConsolidadoRes.value;
+        const l = res.live;
+        usedFallback = Boolean(res.isFallback);
+
+        appState.dolares.live.oficial = l.oficial > 0 ? l.oficial : latestOficialHist;
+        appState.dolares.live.mep = l.mep > 0 ? l.mep : latestMepHist;
+        appState.dolares.live.ccl = l.ccl > 0 ? l.ccl : 0;
+        appState.dolares.live.blueCompra = l.blueCompra > 0 ? l.blueCompra : (latestBlueHist?.compra || 0);
+        appState.dolares.live.blueVenta = l.blueVenta > 0 ? l.blueVenta : (latestBlueHist?.venta || 0);
+        appState.dolares.live.blue = appState.dolares.live.blueVenta;
+        appState.dolares.live.mayorista = l.mayorista > 0 ? l.mayorista : 0;
+        appState.dolares.live.euro = l.euro > 0 ? l.euro : 0;
+        appState.dolares.live.real = l.real > 0 ? l.real : 0;
+        appState.dolares.live.cripto = l.cripto > 0 ? l.cripto : 0;
+        appState.dolares.liveSources = res.sources || {};
+        appState.dolares.liveUpdatedAt = res.updatedAt || null;
+        appState.dolares.liveFetchedAt = res.fetchedAt || new Date().toISOString();
+
+        if (l.cripto > 0) {
+          criptoCardPayload = {
+            oficial: { venta: appState.dolares.live.oficial, precio: appState.dolares.live.oficial },
+            cripto: { venta: l.cripto, precio: l.cripto },
+            mep: { venta: appState.dolares.live.mep }
+          };
+        }
+      } else {
+        // Fallback legado individual si el endpoint consolidado fallara
+        usedFallback = true;
+        const [mepRes, cclRes, blueRes, cambRes, criptoRes] = await Promise.allSettled([
+          fetchMercadoLive('mep', { forceRefresh }),
+          fetchMercadoLive('ccl', { forceRefresh }),
+          fetchDolarBlueLive({ forceRefresh }),
+          fetchDivisasCambiarias({ forceRefresh }),
+          fetchCriptoYaDolar({ forceRefresh })
+        ]);
+        const mepRaw = mepRes.status === 'fulfilled' ? mepRes.value : null;
+        const cclRaw = cclRes.status === 'fulfilled' ? cclRes.value : null;
+        const blueData = blueRes.status === 'fulfilled' ? blueRes.value : null;
+        const cambData = cambRes.status === 'fulfilled' ? cambRes.value : null;
+        const criptoRaw = criptoRes.status === 'fulfilled' ? (criptoRes.value?.results || criptoRes.value) : null;
+        criptoCardPayload = criptoRaw;
+
+        const oficialVar = appState.bcra.variables.find(v => String(v.idVariable || v.id) === '4');
+        const liveOficial = Number(criptoRaw?.oficial?.venta || criptoRaw?.oficial?.precio || 0) || parseFloat(oficialVar?.ultValorInformado) || latestOficialHist || 0;
+        appState.dolares.live.oficial = liveOficial;
+        appState.dolares.live.mep = parseMarketPrice(mepRaw) || Number(criptoRaw?.mep?.venta || criptoRaw?.mep?.precio || 0) || latestMepHist || 0;
+        appState.dolares.live.ccl = parseMarketPrice(cclRaw) || Number(criptoRaw?.ccl?.venta || criptoRaw?.ccl?.precio || 0) || 0;
+        appState.dolares.live.blueCompra = parseFloat(blueData?.compra || criptoRaw?.blue?.compra || latestBlueHist?.compra || 0);
+        appState.dolares.live.blueVenta = parseFloat(blueData?.venta || criptoRaw?.blue?.venta || latestBlueHist?.venta || 0);
+        appState.dolares.live.blue = appState.dolares.live.blueVenta;
+
+        const results = Array.isArray(cambData?.results?.detalle) ? cambData.results.detalle : (Array.isArray(cambData?.results) ? cambData.results : []);
+        const usdMay = results.find(d => d.codigoMoneda === 'USD' || d.codigo === 'A3500');
+        const eurOf = results.find(d => d.codigoMoneda === 'EUR');
+        const brlOf = results.find(d => d.codigoMoneda === 'BRL');
+        appState.dolares.live.mayorista = parseFloat(usdMay?.tipoCotizacion || usdMay?.tipoCambioVendedor || 0);
+        appState.dolares.live.euro = parseFloat(eurOf?.tipoCotizacion || eurOf?.tipoCambioVendedor || 0);
+        appState.dolares.live.real = parseFloat(brlOf?.tipoCotizacion || brlOf?.tipoCambioVendedor || 0);
+        appState.dolares.liveFetchedAt = new Date().toISOString();
+      }
+
+      if (!cachedHist) {
+        appState.dolares.historical.oficial = parsedOficial;
+        appState.dolares.historical.mep = parsedMep;
+        appState.dolares.historical.blue = parsedBlue;
+        this.rebuildHistoricalIndex();
+        clientCache.set('dolares_historical_series', appState.dolares.historical, HIST_CLIENT_CACHE_TTL_MS);
+      }
+
+      clientCache.set('dolares_live_quotes', {
+        live: { ...appState.dolares.live },
+        sources: appState.dolares.liveSources,
+        updatedAt: appState.dolares.liveUpdatedAt,
+        fetchedAt: appState.dolares.liveFetchedAt,
+        isFallback: usedFallback
+      }, LIVE_CLIENT_CACHE_TTL_MS);
+
+      this.renderLiveCards();
+      tabCripto.updateDolarCriptoCard(criptoCardPayload);
+      this.applyDateInputsFromCache();
       this.renderChart();
+      this.updateLiveTimestampUI(appState.dolares.liveFetchedAt, usedFallback);
       showToast('Cotizaciones y brecha cambiaria actualizadas.', 'success');
+
+      if (!cachedHist) {
+        this.enrichWithBymaHistorical(mepDateMap, from, to);
+      }
     } catch (error) {
       console.error(error);
       showToast('Error al obtener cotizaciones del mercado.', 'danger');
@@ -336,7 +597,52 @@ export const tabDolares = {
     }
   },
 
-  renderLiveCards() {
+  async enrichWithBymaHistorical(mepDateMap, from, to) {
+    try {
+      const [al30Res, al30dRes] = await Promise.allSettled([
+        fetchBymaHistorical('AL30 24HS', from, to),
+        fetchBymaHistorical('AL30D 24HS', from, to)
+      ]);
+      const al30Hist = al30Res.status === 'fulfilled' ? al30Res.value : null;
+      const al30dHist = al30dRes.status === 'fulfilled' ? al30dRes.value : null;
+
+      if (al30Hist?.t?.length && al30dHist?.t?.length) {
+        const al30dByDate = new Map();
+        al30dHist.t.forEach((ts, idx) => {
+          const dStr = new Date(ts * 1000).toISOString().split('T')[0];
+          const val = al30dHist.c[idx];
+          if (val && val > 0) al30dByDate.set(dStr, val);
+        });
+
+        let enrichedCount = 0;
+        al30Hist.t.forEach((ts, idx) => {
+          const dStr = new Date(ts * 1000).toISOString().split('T')[0];
+          const pes = al30Hist.c[idx];
+          const usd = al30dByDate.get(dStr);
+          if (pes && usd && usd > 0) {
+            mepDateMap.set(dStr, pes / usd);
+            enrichedCount++;
+          }
+        });
+
+        if (enrichedCount > 0) {
+          const updatedMep = [];
+          mepDateMap.forEach((value, date) => updatedMep.push({ date, value }));
+          updatedMep.sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
+          appState.dolares.historical.mep = updatedMep;
+          this.rebuildHistoricalIndex();
+          clientCache.set('dolares_historical_series', appState.dolares.historical, HIST_CLIENT_CACHE_TTL_MS);
+          if (appState.activeTab === 'dolares') {
+            this.renderChart();
+          }
+        }
+      }
+    } catch (_) {
+      // Enriquecimiento opcional silencioso
+    }
+  },
+
+  renderLiveCards(prevLive = null) {
     const live = appState.dolares.live;
 
     const elOficial = document.getElementById('dolarOficialValue');
@@ -348,26 +654,36 @@ export const tabDolares = {
     const elEuro = document.getElementById('euroOficialValue');
     const elReal = document.getElementById('realOficialValue');
 
-    if (elOficial) elOficial.textContent = `$${formatValue(live.oficial)}`;
-    if (elMep) elMep.textContent = `$${formatValue(live.mep)}`;
-    if (elCcl) elCcl.textContent = `$${formatValue(live.ccl)}`;
-    if (elBlueCompra) elBlueCompra.textContent = `$${formatValue(live.blueCompra)}`;
-    if (elBlueVenta) elBlueVenta.textContent = `$${formatValue(live.blueVenta)}`;
-    if (elMayorista) elMayorista.textContent = `$${formatValue(live.mayorista)}`;
-    if (elEuro) elEuro.textContent = `$${formatValue(live.euro)}`;
-    if (elReal) elReal.textContent = `$${formatValue(live.real)}`;
+    const flashIfChanged = (el, oldVal, newVal) => {
+      if (!el || !prevLive || !oldVal || !newVal || oldVal === newVal) return;
+      if (el.classList) {
+        el.classList.remove('kpi-value-flash');
+        void el.offsetWidth;
+        el.classList.add('kpi-value-flash');
+      }
+    };
 
-    const brechaMep = live.oficial > 0 ? ((live.mep - live.oficial) / live.oficial) * 100 : 0;
-    const brechaCcl = live.oficial > 0 ? ((live.ccl - live.oficial) / live.oficial) * 100 : 0;
-    const brechaBlue = live.oficial > 0 ? ((live.blueVenta - live.oficial) / live.oficial) * 100 : 0;
+    const fmtPrice = (v) => (v && v > 0 ? `$${formatValue(v)}` : '-');
+    if (elOficial) { elOficial.textContent = fmtPrice(live.oficial); flashIfChanged(elOficial, prevLive?.oficial, live.oficial); }
+    if (elMep) { elMep.textContent = fmtPrice(live.mep); flashIfChanged(elMep, prevLive?.mep, live.mep); }
+    if (elCcl) { elCcl.textContent = fmtPrice(live.ccl); flashIfChanged(elCcl, prevLive?.ccl, live.ccl); }
+    if (elBlueCompra) { elBlueCompra.textContent = fmtPrice(live.blueCompra); flashIfChanged(elBlueCompra, prevLive?.blueCompra, live.blueCompra); }
+    if (elBlueVenta) { elBlueVenta.textContent = fmtPrice(live.blueVenta); flashIfChanged(elBlueVenta, prevLive?.blueVenta, live.blueVenta); }
+    if (elMayorista) { elMayorista.textContent = fmtPrice(live.mayorista); flashIfChanged(elMayorista, prevLive?.mayorista, live.mayorista); }
+    if (elEuro) { elEuro.textContent = fmtPrice(live.euro); flashIfChanged(elEuro, prevLive?.euro, live.euro); }
+    if (elReal) { elReal.textContent = fmtPrice(live.real); flashIfChanged(elReal, prevLive?.real, live.real); }
+
+    const fmtBrecha = (target) => (live.oficial > 0 && target > 0)
+      ? `Brecha: ${(((target - live.oficial) / live.oficial) * 100).toFixed(1)}%`
+      : 'Brecha: -%';
 
     const elBrechaMep = document.getElementById('brechaMepValue');
     const elBrechaCcl = document.getElementById('brechaCclValue');
     const elBrechaBlue = document.getElementById('brechaBlueValue');
 
-    if (elBrechaMep) elBrechaMep.textContent = `Brecha: ${brechaMep.toFixed(1)}%`;
-    if (elBrechaCcl) elBrechaCcl.textContent = `Brecha: ${brechaCcl.toFixed(1)}%`;
-    if (elBrechaBlue) elBrechaBlue.textContent = `Brecha: ${brechaBlue.toFixed(1)}%`;
+    if (elBrechaMep) elBrechaMep.textContent = fmtBrecha(live.mep);
+    if (elBrechaCcl) elBrechaCcl.textContent = fmtBrecha(live.ccl);
+    if (elBrechaBlue) elBrechaBlue.textContent = fmtBrecha(live.blueVenta);
   },
 
   switchView(view) {
@@ -412,17 +728,14 @@ export const tabDolares = {
     const isDark = document.body.classList.contains('dark-theme');
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+    const oficialColor = isDark ? '#ffffff' : '#0f172a';
 
-    const mepData = appState.dolares.historical.mep || [];
-    const oficialData = appState.dolares.historical.oficial || [];
-    const blueData = appState.dolares.historical.blue || [];
+    const hist = appState.dolares.historical;
+    if (!hist.mepMap || !hist.dates?.length) {
+      this.rebuildHistoricalIndex();
+    }
 
-    const allDatesSet = new Set();
-    mepData.forEach(d => allDatesSet.add(d.date));
-    oficialData.forEach(d => allDatesSet.add(d.date));
-    blueData.forEach(d => allDatesSet.add(d.date));
-    const allChronologicalDates = Array.from(allDatesSet).sort();
-
+    const allChronologicalDates = hist.dates || [];
     if (allChronologicalDates.length === 0) {
       this.renderTable([], new Map(), new Map(), new Map());
       return;
@@ -432,9 +745,7 @@ export const tabDolares = {
     let endStr = document.getElementById('dolaresEndDate')?.value;
 
     if (appState.dolares.days !== 'all' && appState.dolares.days !== 'manual') {
-      const targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() - appState.dolares.days);
-      const targetStr = targetDate.toISOString().split('T')[0];
+      const targetStr = shiftIsoDateDays(getTodayIsoLocal(), -appState.dolares.days);
       startStr = allChronologicalDates.find(d => d >= targetStr) || allChronologicalDates[0];
       endStr = allChronologicalDates[allChronologicalDates.length - 1];
       const startEl = document.getElementById('dolaresStartDate');
@@ -450,24 +761,58 @@ export const tabDolares = {
       if (endEl) endEl.value = endStr;
     }
 
-    const dates = allChronologicalDates.filter(d => {
-      if (startStr && d < startStr) return false;
-      if (endStr && d > endStr) return false;
-      return true;
-    });
+    const dates = [];
+    for (let i = 0; i < allChronologicalDates.length; i++) {
+      const d = allChronologicalDates[i];
+      if (startStr && d < startStr) continue;
+      if (endStr && d > endStr) continue;
+      dates.push(d);
+    }
 
-    const mepMap = new Map();
-    mepData.forEach(d => mepMap.set(d.date, d.value));
-
-    const oficialMap = new Map();
-    oficialData.forEach(d => oficialMap.set(d.date, d.value));
-
-    const blueMap = new Map();
-    blueData.forEach(d => blueMap.set(d.date, { compra: d.compra, venta: d.venta }));
+    const mepMap = hist.mepMap;
+    const oficialMap = hist.oficialMap;
+    const blueMap = hist.blueMap;
 
     this.renderTable(dates, mepMap, oficialMap, blueMap);
 
-    const labels = dates.map(d => formatDate(d));
+    const len = dates.length;
+    const labels = new Array(len);
+    for (let i = 0; i < len; i++) {
+      labels[i] = formatDate(dates[i]);
+    }
+
+    const buildSeriesStats = (getter, baseColor, defaultRadius = 3.5) => {
+      const data = new Array(len);
+      let maxIdx = -1;
+      let minIdx = -1;
+      let maxVal = -Infinity;
+      let minVal = Infinity;
+
+      for (let i = 0; i < len; i++) {
+        const val = getter(dates[i]);
+        data[i] = val;
+        if (val !== null && val !== undefined && !isNaN(val)) {
+          if (val > maxVal) { maxVal = val; maxIdx = i; }
+          if (val < minVal) { minVal = val; minIdx = i; }
+        }
+      }
+
+      const normalR = len > 80 ? 0 : defaultRadius;
+      const hoverNormalR = defaultRadius === 3 ? 5 : 6;
+      const pointRadius = new Array(len);
+      const pointBackgroundColor = new Array(len);
+      const pointHoverRadius = new Array(len);
+
+      for (let i = 0; i < len; i++) {
+        const isExt = (i === maxIdx || i === minIdx);
+        pointRadius[i] = isExt ? 7 : normalR;
+        pointBackgroundColor[i] = isExt ? '#ffd60a' : baseColor;
+        pointHoverRadius[i] = isExt ? 9 : hoverNormalR;
+      }
+
+      return { data, maxIdx, minIdx, pointRadius, pointBackgroundColor, pointHoverRadius };
+    };
+
     let datasets = [];
 
     const showOficial = document.getElementById('chkOficial')?.checked ?? true;
@@ -476,186 +821,149 @@ export const tabDolares = {
     const showBlueVenta = document.getElementById('chkBlueVenta')?.checked ?? true;
 
     if (appState.dolares.activeView === 'prices') {
-      const mepPrices = dates.map(d => mepMap.has(d) ? mepMap.get(d) : null);
-      const oficialPrices = dates.map(d => oficialMap.has(d) ? oficialMap.get(d) : null);
-      const blueCompraPrices = dates.map(d => blueMap.has(d) ? blueMap.get(d).compra : null);
-      const blueVentaPrices = dates.map(d => blueMap.has(d) ? blueMap.get(d).venta : null);
-
-      let maxIdxM = -1, minIdxM = -1, maxValM = -Infinity, minValM = Infinity;
-      mepPrices.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValM) { maxValM = val; maxIdxM = idx; }
-          if (val < minValM) { minValM = val; minIdxM = idx; }
-        }
-      });
-      const pointRadiiM = mepPrices.map((val, idx) => (idx === maxIdxM || idx === minIdxM) ? 7 : (mepPrices.length > 80 ? 0 : 3.5));
-      const pointBgColorsM = mepPrices.map((val, idx) => (idx === maxIdxM || idx === minIdxM) ? '#ffd60a' : '#30d158');
-      const pointHoverRadiiM = mepPrices.map((val, idx) => (idx === maxIdxM || idx === minIdxM) ? 9 : 6);
-
-      let maxIdxO = -1, minIdxO = -1, maxValO = -Infinity, minValO = Infinity;
-      oficialPrices.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValO) { maxValO = val; maxIdxO = idx; }
-          if (val < minValO) { minValO = val; minIdxO = idx; }
-        }
-      });
-      const pointRadiiO = oficialPrices.map((val, idx) => (idx === maxIdxO || idx === minIdxO) ? 7 : (oficialPrices.length > 80 ? 0 : 3));
-      const pointBgColorsO = oficialPrices.map((val, idx) => (idx === maxIdxO || idx === minIdxO) ? '#ffd60a' : '#ffffff');
-      const pointHoverRadiiO = oficialPrices.map((val, idx) => (idx === maxIdxO || idx === minIdxO) ? 9 : 5);
-
-      let maxIdxBC = -1, minIdxBC = -1, maxValBC = -Infinity, minValBC = Infinity;
-      blueCompraPrices.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValBC) { maxValBC = val; maxIdxBC = idx; }
-          if (val < minValBC) { minValBC = val; minIdxBC = idx; }
-        }
-      });
-      const pointRadiiBC = blueCompraPrices.map((val, idx) => (idx === maxIdxBC || idx === minIdxBC) ? 7 : (blueCompraPrices.length > 80 ? 0 : 3));
-      const pointBgColorsBC = blueCompraPrices.map((val, idx) => (idx === maxIdxBC || idx === minIdxBC) ? '#ffd60a' : '#0a84ff');
-      const pointHoverRadiiBC = blueCompraPrices.map((val, idx) => (idx === maxIdxBC || idx === minIdxBC) ? 9 : 5);
-
-      let maxIdxBV = -1, minIdxBV = -1, maxValBV = -Infinity, minValBV = Infinity;
-      blueVentaPrices.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxValBV) { maxValBV = val; maxIdxBV = idx; }
-          if (val < minValBV) { minValBV = val; minIdxBV = idx; }
-        }
-      });
-      const pointRadiiBV = blueVentaPrices.map((val, idx) => (idx === maxIdxBV || idx === minIdxBV) ? 7 : (blueVentaPrices.length > 80 ? 0 : 3.5));
-      const pointBgColorsBV = blueVentaPrices.map((val, idx) => (idx === maxIdxBV || idx === minIdxBV) ? '#ffd60a' : '#5e5ce6');
-      const pointHoverRadiiBV = blueVentaPrices.map((val, idx) => (idx === maxIdxBV || idx === minIdxBV) ? 9 : 6);
-
       if (showMep) {
+        const s = buildSeriesStats(d => mepMap.has(d) ? mepMap.get(d) : null, '#30d158', 3.5);
         datasets.push({
           label: 'Dólar MEP ($)',
-          data: mepPrices,
+          data: s.data,
           borderColor: '#30d158',
           backgroundColor: 'rgba(48, 209, 88, 0.1)',
           fill: true,
           tension: 0.1,
           borderWidth: 2.5,
           spanGaps: true,
-          pointRadius: pointRadiiM,
-          pointBackgroundColor: pointBgColorsM,
+          pointRadius: s.pointRadius,
+          pointBackgroundColor: s.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiM,
-          maxIdx: maxIdxM,
-          minIdx: minIdxM,
+          pointHoverRadius: s.pointHoverRadius,
+          maxIdx: s.maxIdx,
+          minIdx: s.minIdx,
           formatLabel: val => '$' + formatValue(val)
         });
       }
 
       if (showOficial) {
+        const s = buildSeriesStats(d => oficialMap.has(d) ? oficialMap.get(d) : null, oficialColor, 3);
         datasets.push({
           label: 'Dólar Oficial BNA ($)',
-          data: oficialPrices,
-          borderColor: '#ffffff',
+          data: s.data,
+          borderColor: oficialColor,
           backgroundColor: 'transparent',
           fill: false,
           tension: 0.1,
           borderWidth: 2,
           spanGaps: true,
-          pointRadius: pointRadiiO,
-          pointBackgroundColor: pointBgColorsO,
+          pointRadius: s.pointRadius,
+          pointBackgroundColor: s.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiO,
-          maxIdx: maxIdxO,
-          minIdx: minIdxO,
+          pointHoverRadius: s.pointHoverRadius,
+          maxIdx: s.maxIdx,
+          minIdx: s.minIdx,
           formatLabel: val => '$' + formatValue(val)
         });
       }
 
       if (showBlueCompra) {
+        const s = buildSeriesStats(d => blueMap.has(d) ? blueMap.get(d).compra : null, '#0a84ff', 3);
         datasets.push({
           label: 'Dólar Blue Compra ($)',
-          data: blueCompraPrices,
+          data: s.data,
           borderColor: '#0a84ff',
           backgroundColor: 'transparent',
           fill: false,
           tension: 0.1,
           borderWidth: 2,
           spanGaps: true,
-          pointRadius: pointRadiiBC,
-          pointBackgroundColor: pointBgColorsBC,
+          pointRadius: s.pointRadius,
+          pointBackgroundColor: s.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiBC,
-          maxIdx: maxIdxBC,
-          minIdx: minIdxBC,
+          pointHoverRadius: s.pointHoverRadius,
+          maxIdx: s.maxIdx,
+          minIdx: s.minIdx,
           formatLabel: val => '$' + formatValue(val)
         });
       }
 
       if (showBlueVenta) {
+        const s = buildSeriesStats(d => blueMap.has(d) ? blueMap.get(d).venta : null, '#5e5ce6', 3.5);
         datasets.push({
           label: 'Dólar Blue Venta ($)',
-          data: blueVentaPrices,
+          data: s.data,
           borderColor: '#5e5ce6',
           backgroundColor: 'rgba(94, 92, 230, 0.1)',
           fill: true,
           tension: 0.1,
           borderWidth: 2.5,
           spanGaps: true,
-          pointRadius: pointRadiiBV,
-          pointBackgroundColor: pointBgColorsBV,
+          pointRadius: s.pointRadius,
+          pointBackgroundColor: s.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadiiBV,
-          maxIdx: maxIdxBV,
-          minIdx: minIdxBV,
+          pointHoverRadius: s.pointHoverRadius,
+          maxIdx: s.maxIdx,
+          minIdx: s.minIdx,
           formatLabel: val => '$' + formatValue(val)
         });
       }
     } else {
-      const brechaData = dates.map(d => {
+      const brechaColor = isDark ? '#ffd60a' : '#d97706';
+      const s = buildSeriesStats(d => {
         const mepVal = mepMap.get(d);
         const oficialPrice = oficialMap.get(d);
         if (mepVal > 0 && oficialPrice > 0) {
           return ((mepVal - oficialPrice) / oficialPrice) * 100;
         }
         return null;
-      });
-
-      let maxIdx = -1, minIdx = -1, maxVal = -Infinity, minVal = Infinity;
-      brechaData.forEach((val, idx) => {
-        if (val !== null && !isNaN(val)) {
-          if (val > maxVal) { maxVal = val; maxIdx = idx; }
-          if (val < minVal) { minVal = val; minIdx = idx; }
-        }
-      });
-
-      const pointRadii = brechaData.map((val, idx) => (idx === maxIdx || idx === minIdx) ? 7 : (brechaData.length > 80 ? 0 : 3.5));
-      const pointBgColors = brechaData.map((val, idx) => (idx === maxIdx || idx === minIdx) ? '#ffd60a' : '#ffd60a');
-      const pointHoverRadii = brechaData.map((val, idx) => (idx === maxIdx || idx === minIdx) ? 9 : 6);
+      }, brechaColor, 3.5);
 
       datasets = [
         {
           label: 'Brecha Cambiaria (%)',
-          data: brechaData,
-          borderColor: '#ffd60a',
-          backgroundColor: 'rgba(255, 214, 10, 0.15)',
+          data: s.data,
+          borderColor: brechaColor,
+          backgroundColor: isDark ? 'rgba(255, 214, 10, 0.15)' : 'rgba(217, 119, 6, 0.15)',
           fill: true,
           tension: 0.1,
           borderWidth: 2,
           spanGaps: true,
-          pointRadius: pointRadii,
-          pointBackgroundColor: pointBgColors,
+          pointRadius: s.pointRadius,
+          pointBackgroundColor: s.pointBackgroundColor,
           pointBorderColor: '#ffffff',
           pointBorderWidth: 1.5,
-          pointHoverRadius: pointHoverRadii,
-          maxIdx: maxIdx,
-          minIdx: minIdx,
+          pointHoverRadius: s.pointHoverRadius,
+          maxIdx: s.maxIdx,
+          minIdx: s.minIdx,
           formatLabel: val => val.toFixed(1) + '%'
         }
       ];
     }
 
+    const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
+
     if (appState.dolares.chart) {
       appState.dolares.chart.data.labels = labels;
       appState.dolares.chart.data.datasets = datasets;
-      appState.dolares.chart.update('active');
+      appState.dolares.chart.options.animation = isLargeDataset ? false : undefined;
+      if (appState.dolares.chart.options?.scales?.x?.ticks) {
+        appState.dolares.chart.options.scales.x.ticks.color = textColor;
+      }
+      if (appState.dolares.chart.options?.scales?.y) {
+        if (appState.dolares.chart.options.scales.y.ticks) appState.dolares.chart.options.scales.y.ticks.color = textColor;
+        if (appState.dolares.chart.options.scales.y.grid) appState.dolares.chart.options.scales.y.grid.color = gridColor;
+      }
+      if (appState.dolares.chart.options?.plugins?.legend?.labels) {
+        appState.dolares.chart.options.plugins.legend.labels.color = textColor;
+      }
+      if (appState.dolares.chart.options?.plugins?.tooltip) {
+        appState.dolares.chart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
+        appState.dolares.chart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
+        appState.dolares.chart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
+        appState.dolares.chart.options.plugins.tooltip.borderColor = gridColor;
+      }
+      appState.dolares.chart.update(isLargeDataset ? 'none' : 'active');
       return;
     }
 
@@ -666,6 +974,7 @@ export const tabDolares = {
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        animation: isLargeDataset ? false : undefined,
         plugins: {
           legend: { display: true, labels: { color: textColor } },
           tooltip: {
@@ -676,7 +985,11 @@ export const tabDolares = {
             borderWidth: 1,
             callbacks: {
               label: function(context) {
-                let labelText = ` ${context.dataset.label}: ${context.raw ? context.raw.toFixed(2) : '-'} `;
+                const rawVal = context.raw;
+                const formatted = (rawVal !== null && rawVal !== undefined && !isNaN(rawVal))
+                  ? formatValue(rawVal)
+                  : '-';
+                let labelText = ` ${context.dataset.label}: ${formatted} `;
                 const maxIdx = context.dataset.maxIdx;
                 const minIdx = context.dataset.minIdx;
                 if (context.dataIndex === maxIdx) labelText += ' 📈 (MÁX)';
@@ -745,13 +1058,11 @@ export const tabDolares = {
       pageDates.push(currentDates[total - 1 - i]);
     }
 
-    const fullMep = appState.dolares.historical.mep || [];
-    const fullOficial = appState.dolares.historical.oficial || [];
-
-    const mepIndexMap = new Map();
-    fullMep.forEach((d, idx) => mepIndexMap.set(d.date, idx));
-    const oficialIndexMap = new Map();
-    fullOficial.forEach((d, idx) => oficialIndexMap.set(d.date, idx));
+    const hist = appState.dolares.historical;
+    const fullMep = hist.mep || [];
+    const fullOficial = hist.oficial || [];
+    const mepIndexMap = hist.mepIndexMap || new Map();
+    const oficialIndexMap = hist.oficialIndexMap || new Map();
 
     const fragment = document.createDocumentFragment();
     pageDates.forEach(date => {
@@ -805,10 +1116,10 @@ export const tabDolares = {
         <td class="text-right font-medium">${mepVal ? formatValue(mepVal) : '-'}</td>
         <td class="text-right ${mepVarClass}">${mepVarText}</td>
         <td class="text-right font-medium">${oficialVal ? formatValue(oficialVal) : '-'}</td>
-        <td class="text-right font-medium text-info" style="color: #0a84ff;">${blueCompraVal ? formatValue(blueCompraVal) : '-'}</td>
-        <td class="text-right font-medium" style="color: #bf5af2;">${blueVentaVal ? formatValue(blueVentaVal) : '-'}</td>
-        <td class="text-right font-medium" style="color: var(--theme-dolares);">${brechaMepText}</td>
-        <td class="text-right font-medium" style="color: #ffd60a;">${brechaBlueText}</td>
+        <td class="text-right font-medium text-info">${blueCompraVal ? formatValue(blueCompraVal) : '-'}</td>
+        <td class="text-right font-medium text-purple-indec">${blueVentaVal ? formatValue(blueVentaVal) : '-'}</td>
+        <td class="text-right font-medium text-success">${brechaMepText}</td>
+        <td class="text-right font-medium text-warning">${brechaBlueText}</td>
       `;
       fragment.appendChild(tr);
     });
@@ -840,12 +1151,11 @@ export const tabDolares = {
       return;
     }
 
-    const fullMep = appState.dolares.historical.mep || [];
-    const fullOficial = appState.dolares.historical.oficial || [];
-    const mepIndexMap = new Map();
-    fullMep.forEach((d, idx) => mepIndexMap.set(d.date, idx));
-    const oficialIndexMap = new Map();
-    fullOficial.forEach((d, idx) => oficialIndexMap.set(d.date, idx));
+    const hist = appState.dolares.historical;
+    const fullMep = hist.mep || [];
+    const fullOficial = hist.oficial || [];
+    const mepIndexMap = hist.mepIndexMap || new Map();
+    const oficialIndexMap = hist.oficialIndexMap || new Map();
 
     let csvHeader = "Fecha";
     if (showMep) csvHeader += ";Dolar MEP;Variacion MEP %;Brecha MEP %";

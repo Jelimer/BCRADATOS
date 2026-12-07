@@ -460,15 +460,615 @@ function normalizeIndicadoresData(uvaRaw, cerRaw) {
   };
 }
 
+/**
+ * Convierte una Tasa Efectiva Anual (TEA %) con capitalización mensual
+ * a su Tasa Nominal Anual (TNA %) comercial equivalente.
+ * @param {number|string} teaPct
+ * @returns {number}
+ */
+function teaToTna(teaPct) {
+  const tea = sanitizeNumber(teaPct, 0);
+  if (tea <= 0) return 0;
+  const tna = 12 * (Math.pow(1 + tea / 100, 1 / 12) - 1) * 100;
+  return Number(tna.toFixed(2));
+}
+
+/**
+ * Mapa de códigos oficiales de entidad BCRA a slugs amigables y estables.
+ */
+const BCRA_HIPO_BANK_SLUGS = {
+  7: 'galicia',
+  11: 'bna',
+  15: 'icbc',
+  17: 'bbva',
+  20: 'bancor',
+  27: 'supervielle',
+  29: 'ciudad',
+  34: 'patagonia',
+  44: 'hipotecario',
+  45: 'san_juan',
+  65: 'municipal_rosario',
+  72: 'santander',
+  83: 'chubut',
+  86: 'santa_cruz',
+  94: 'corrientes',
+  97: 'bpn',
+  143: 'brubank',
+  191: 'credicoop',
+  268: 'tierra_del_fuego',
+  285: 'macro',
+  299: 'comafi',
+  310: 'banco_del_sol',
+  330: 'santa_fe',
+  386: 'entre_rios',
+  448: 'dino'
+};
+
+const BCRA_HIPO_BANK_URLS = {
+  icbc: 'https://www.icbc.com.ar',
+  supervielle: 'https://www.supervielle.com.ar',
+  patagonia: 'https://www.bancopatagonia.com.ar',
+  san_juan: 'https://www.bancosanjuan.com',
+  municipal_rosario: 'https://www.bmros.com.ar',
+  chubut: 'https://www.bancochubut.com.ar',
+  santa_cruz: 'https://www.bancosantacruz.com',
+  corrientes: 'https://www.bancodecorrientes.com.ar',
+  bpn: 'https://www.bpn.com.ar',
+  brubank: 'https://www.brubank.com',
+  tierra_del_fuego: 'https://www.btf.com.ar',
+  banco_del_sol: 'https://www.bancodelsol.com',
+  santa_fe: 'https://www.bancosantafe.com.ar',
+  entre_rios: 'https://www.bancoentrerios.com.ar',
+  dino: 'https://www.bancodino.com'
+};
+
+function formatTitleCaseEntity(rawName = '') {
+  const s = String(rawName || '').trim();
+  if (!s) return 'Entidad Financiera';
+  // Mantener siglas bancarias conocidas en mayúsculas
+  const acronyms = new Set(['S.A.', 'S.A.U.', 'BNA', 'BBVA', 'ICBC', 'HSBC', 'BPN', 'CMF', 'BICE', 'VOII', 'UVA', 'CABA']);
+  return s
+    .toLowerCase()
+    .split(/\s+/)
+    .map((word) => {
+      const upper = word.toUpperCase();
+      if (acronyms.has(upper)) return upper;
+      if (['de', 'del', 'la', 'las', 'los', 'y', 'en', 'e'].includes(word)) return word;
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(' ')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
+function classifyHipoDestino(rawDestino = '') {
+  const d = String(rawDestino || '').toLowerCase();
+  if (/propia|[uú]nica|permanente/.test(d)) return 'vivienda_unica';
+  if (/adicional|2da|segunda|no permanente/.test(d)) return 'segunda_vivienda';
+  if (/construcci/.test(d)) return 'construccion';
+  if (/refacci|mejora|ampliaci|terminaci/.test(d)) return 'refaccion';
+  return 'otros';
+}
+
+function formatMontoMaximoBcra(montoMax, fallbackTexto = 'Sin tope preestablecido') {
+  const n = sanitizeNumber(montoMax, 0);
+  if (n >= 999000000) return 'Sin tope preestablecido (DDJJ BCRA)';
+  if (n >= 10000000) {
+    return `Hasta $${Math.round(n).toLocaleString('es-AR')}`;
+  }
+  if (n >= 10000 && n < 10000000) {
+    return `Hasta ${Math.round(n).toLocaleString('es-AR')} UVAs`;
+  }
+  return fallbackTexto || 'Sujeto a evaluación crediticia';
+}
+
+/**
+ * Normaliza y agrupa por entidad bancaria las líneas hipotecarias UVA declaradas
+ * en el Régimen de Transparencia del BCRA (/transparencia/v1.0/Prestamos/Hipotecarios),
+ * fusionando metadatos de respaldo para los bancos insignia.
+ *
+ * @param {Array} rawResults
+ * @param {Array} [curatedCatalog=[]]
+ * @returns {{ banks: Array, resumenMercado: Object, totalLineasUva: number, fechaUltimaDDJJ: string|null }}
+ */
+function normalizeBcraHipotecarios(rawResults, curatedCatalog = []) {
+  const rows = safeArray(rawResults);
+  const curatedById = new Map();
+  for (const item of safeArray(curatedCatalog)) {
+    if (item && item.id) curatedById.set(item.id, item);
+  }
+
+  // Filtrar líneas hipotecarias ajustables por UVA con tasa y plazo válidos
+  const uvaRows = rows.filter((r) => {
+    if (!r || typeof r !== 'object') return false;
+    const isUva = /uva/i.test(String(r.denominacion || '')) || /uva/i.test(String(r.nombreCompleto || ''));
+    const tea = sanitizeNumber(r.tasaEfectivaAnualMaxima, 0);
+    const plazo = sanitizeNumber(r.plazoMaximoOtorgable, 0);
+    return isUva && tea > 0 && tea < 40 && plazo >= 60;
+  });
+
+  if (uvaRows.length === 0) {
+    return { banks: [], resumenMercado: null, totalLineasUva: 0, fechaUltimaDDJJ: null };
+  }
+
+  const groups = new Map();
+  for (const r of uvaRows) {
+    const code = sanitizeNumber(r.codigoEntidad, 0);
+    const slugFromCode = BCRA_HIPO_BANK_SLUGS[code];
+    const fallbackSlug = String(r.descripcionEntidad || 'entidad')
+      .toLowerCase()
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 32);
+    const id = slugFromCode || fallbackSlug || `entidad_${code}`;
+    if (!groups.has(id)) {
+      groups.set(id, { id, codigoEntidad: code, rawEntidad: r.descripcionEntidad || '', lines: [] });
+    }
+    groups.get(id).lines.push(r);
+  }
+
+  const banks = [];
+  let fechaUltimaDDJJ = '';
+
+  for (const group of groups.values()) {
+    const curated = curatedById.get(group.id) || null;
+    const allLines = group.lines;
+
+    // Priorizar vivienda única permanente para las tasas principales de tabla
+    const vivUnicaLines = allLines.filter((l) => classifyHipoDestino(l.destinoFondos) === 'vivienda_unica');
+    const primaryLines = vivUnicaLines.length > 0 ? vivUnicaLines : allLines;
+
+    const clientLines = primaryLines.filter((l) =>
+      /sueldo|haberes|acredit|empleado.*p[uú]blico/i.test(String(l.beneficiario || ''))
+    );
+    const openLines = primaryLines.filter((l) =>
+      /todos|abierto|no cliente|monotribut|responsable|relaci[oó]n de dependencia|cuenta en la entidad/i.test(String(l.beneficiario || ''))
+    );
+
+    const pickMinTea = (arr) => {
+      const teas = arr.map((x) => sanitizeNumber(x.tasaEfectivaAnualMaxima, 0)).filter((v) => v > 0);
+      return teas.length > 0 ? Math.min(...teas) : 0;
+    };
+    const pickMaxTea = (arr) => {
+      const teas = arr.map((x) => sanitizeNumber(x.tasaEfectivaAnualMaxima, 0)).filter((v) => v > 0);
+      return teas.length > 0 ? Math.max(...teas) : 0;
+    };
+
+    const teaCliRaw = pickMinTea(clientLines) || pickMinTea(primaryLines);
+    const teaOpenCand = pickMinTea(openLines.filter((x) => sanitizeNumber(x.tasaEfectivaAnualMaxima, 0) >= teaCliRaw));
+    const teaNoCliRaw = teaOpenCand || Math.max(teaCliRaw, pickMaxTea(primaryLines));
+
+    const tnaClientes = teaToTna(teaCliRaw);
+    const tnaNoClientes = Math.max(tnaClientes, teaToTna(teaNoCliRaw));
+
+    const cftValues = primaryLines
+      .map((x) => sanitizeNumber(x.costoFinancieroEfectivoTotalMaximo, 0))
+      .filter((v) => v > 0);
+    const cftMaximo = cftValues.length > 0 ? Number(Math.min(...cftValues).toFixed(2)) : Number(teaCliRaw.toFixed(2));
+    const cftMaxGeneral = cftValues.length > 0 ? Number(Math.max(...cftValues).toFixed(2)) : cftMaximo;
+
+    const plazoMaxMeses = Math.max(...allLines.map((x) => sanitizeNumber(x.plazoMaximoOtorgable, 0)).filter((v) => v > 0), 180);
+    const plazoMaxAnos = Math.max(5, Math.round(plazoMaxMeses / 12));
+
+    const ltvVals = allLines.map((x) => sanitizeNumber(x.relacionMontoTasacion, 0)).filter((v) => v > 0);
+    const ltvMax = ltvVals.length > 0 ? Math.min(100, Math.round(Math.max(...ltvVals))) : (curated?.ltvMax || 75);
+
+    const rciVals = primaryLines
+      .map((x) => sanitizeNumber(x.relacionCuotaIngreso, 0))
+      .filter((v) => v >= 15 && v <= 50);
+    const relacionCuotaIngreso = rciVals.length > 0 ? Math.round(Math.min(...rciVals)) : (curated?.relacionCuotaIngreso || 25);
+
+    const montoVals = primaryLines.map((x) => sanitizeNumber(x.montoMaximoOtorgable, 0)).filter((v) => v > 0);
+    const maxMonto = montoVals.length > 0 ? Math.max(...montoVals) : 0;
+    const montoMaximoTexto = formatMontoMaximoBcra(maxMonto, curated?.montoMaximoTexto);
+
+    const ingVals = primaryLines.map((x) => sanitizeNumber(x.ingresoMinimoMensual, 0)).filter((v) => v > 0);
+    const ingresoMinimoMensual = ingVals.length > 0 ? Math.round(Math.min(...ingVals)) : 0;
+
+    const antigVals = allLines.map((x) => sanitizeNumber(x.antiguedadLaboralMinimaMeses, 0)).filter((v) => v > 0);
+    const antiguedadLaboralMeses = antigVals.length > 0 ? Math.min(...antigVals) : 12;
+
+    const edadVals = allLines.map((x) => sanitizeNumber(x.edadMaximaSolicitada, 0)).filter((v) => v >= 50 && v <= 95);
+    const edadMaximaAnos = edadVals.length > 0 ? Math.max(...edadVals) : 75;
+
+    const cancelVals = allLines.map((x) => sanitizeNumber(x.cargoMaximoCancelacionAnticipada, 0)).filter((v) => v >= 0);
+    const cargoCancelacionAnticipada = cancelVals.length > 0 ? Number(Math.max(...cancelVals).toFixed(2)) : 0;
+
+    const fechas = allLines.map((x) => String(x.fechaInformacion || '').trim()).filter((f) => /^\d{4}-\d{2}-\d{2}$/.test(f)).sort();
+    const fechaInformacion = fechas.length > 0 ? fechas[fechas.length - 1] : null;
+    if (fechaInformacion && fechaInformacion > fechaUltimaDDJJ) {
+      fechaUltimaDDJJ = fechaInformacion;
+    }
+
+    const destinosKeysSet = new Set();
+    const destinosTextosSet = new Set();
+    for (const l of allLines) {
+      destinosKeysSet.add(classifyHipoDestino(l.destinoFondos));
+      if (l.destinoFondos) destinosTextosSet.add(String(l.destinoFondos).trim());
+    }
+    const destinosCategorias = Array.from(destinosKeysSet);
+    const destinos = Array.from(destinosTextosSet).join(', ') || curated?.destinos || 'Adquisición de vivienda única y permanente';
+
+    const masInfoObj = allLines.find((l) => l.masInformacion && String(l.masInformacion).trim().length > 10);
+    const masInformacion = masInfoObj ? String(masInfoObj.masInformacion).trim() : '';
+
+    // Deduplicar sub-líneas relevantes para el modal detallado
+    const seenSub = new Set();
+    const lineasDetalle = [];
+    for (const l of allLines) {
+      const lTea = Number(sanitizeNumber(l.tasaEfectivaAnualMaxima, 0).toFixed(2));
+      const lTna = teaToTna(lTea);
+      const lCft = Number(sanitizeNumber(l.costoFinancieroEfectivoTotalMaximo, 0).toFixed(2));
+      const lPlazoAnos = Math.max(5, Math.round(sanitizeNumber(l.plazoMaximoOtorgable, 240) / 12));
+      const lLtv = Math.min(100, Math.round(sanitizeNumber(l.relacionMontoTasacion, ltvMax)));
+      const destTxt = String(l.destinoFondos || 'Vivienda').trim();
+      const benTxt = String(l.beneficiario || 'General').trim();
+      const sig = `${destTxt}|${benTxt}|${lTea}|${lPlazoAnos}|${lLtv}`;
+      if (seenSub.has(sig)) continue;
+      seenSub.add(sig);
+      lineasDetalle.push({
+        nombre: String(l.nombreCorto || l.nombreCompleto || 'Hipotecario UVA').trim(),
+        destino: destTxt,
+        destinoCategoria: classifyHipoDestino(destTxt),
+        beneficiario: benTxt,
+        tna: lTna,
+        tea: lTea,
+        cft: lCft || lTea,
+        plazoAnos: lPlazoAnos,
+        ltv: lLtv,
+        relacionCuotaIngreso: Math.round(sanitizeNumber(l.relacionCuotaIngreso, relacionCuotaIngreso)),
+        ingresoMinimo: Math.round(sanitizeNumber(l.ingresoMinimoMensual, 0)),
+        montoMaximoTexto: formatMontoMaximoBcra(l.montoMaximoOtorgable)
+      });
+    }
+    lineasDetalle.sort((a, b) => a.tna - b.tna);
+
+    const nombreEntidad = curated?.entidad || formatTitleCaseEntity(group.rawEntidad);
+    const lineaNombre = curated?.linea || String(primaryLines[0]?.nombreCorto || primaryLines[0]?.nombreCompleto || 'Préstamo Hipotecario UVA').trim();
+    const tipoEntidad = curated?.tipo || (/provincia|naci[oó]n|ciudad|municipal|chubut|corrientes|neuqu|tierra del fuego/i.test(group.rawEntidad) ? 'Público' : 'Privado');
+    const destacado = curated?.destacado
+      ? `${curated.destacado} • DDJJ BCRA`
+      : `CFT desde ${cftMaximo.toFixed(2)}% • Hasta ${plazoMaxAnos} años y ${ltvMax}% LTV`;
+
+    banks.push({
+      id: group.id,
+      codigoEntidad: group.codigoEntidad,
+      entidad: nombreEntidad,
+      linea: lineaNombre,
+      tipo: tipoEntidad,
+      tnaClientes,
+      teaClientes: Number(teaCliRaw.toFixed(2)),
+      tnaClientesTexto: `UVA + ${tnaClientes.toFixed(2)}%`,
+      tnaNoClientes,
+      teaNoClientes: Number(teaNoCliRaw.toFixed(2)),
+      tnaNoClientesTexto: `UVA + ${tnaNoClientes.toFixed(2)}%`,
+      cftMaximo,
+      cftMaxGeneral,
+      plazoMaxAnos,
+      plazoMaxMeses,
+      ltvMax,
+      montoMaximoPesos: maxMonto,
+      montoMaximoTexto,
+      relacionCuotaIngreso,
+      ingresoMinimoMensual,
+      antiguedadLaboralMeses,
+      edadMaximaAnos,
+      cargoCancelacionAnticipada,
+      fechaInformacion,
+      destacado,
+      antiguedadDependencia: curated?.antiguedadDependencia || `${antiguedadLaboralMeses} meses de antigüedad laboral mínima (DDJJ BCRA)`,
+      antiguedadIndependiente: curated?.antiguedadIndependiente || 'Según evaluación de ingresos formales (Monotributo / Responsable Inscripto)',
+      codeudores: curated?.codeudores || 'Sujeto a política de suma de ingresos familiares de la entidad',
+      edadLimite: `Hasta ${edadMaximaAnos} años (según declaración BCRA)`,
+      destinos,
+      destinosCategorias,
+      segurosYGastos: curated?.segurosYGastos || `Cancelación anticipada máx.: ${cargoCancelacionAnticipada}% (exenta tras 25% del plazo o 180 días)`,
+      masInformacion,
+      sitioWeb: curated?.sitioWeb || BCRA_HIPO_BANK_URLS[group.id] || 'https://www.bcra.gob.ar/BCRAyVos/Comparacion_de_Comisiones.asp',
+      cantidadLineas: lineasDetalle.length,
+      lineasDetalle: lineasDetalle.slice(0, 12),
+      source: 'bcra_transparencia_live'
+    });
+  }
+
+  // Asegurar presencia de los bancos curados insignia si alguno faltara temporalmente en la DDJJ
+  for (const curated of safeArray(curatedCatalog)) {
+    if (curated && curated.id && !groups.has(curated.id)) {
+      banks.push({
+        ...curated,
+        teaClientes: Number(((Math.pow(1 + (curated.tnaClientes / 100) / 12, 12) - 1) * 100).toFixed(2)),
+        teaNoClientes: Number(((Math.pow(1 + (curated.tnaNoClientes / 100) / 12, 12) - 1) * 100).toFixed(2)),
+        cftMaximo: Number((curated.tnaClientes + 1.2).toFixed(2)),
+        destinosCategorias: ['vivienda_unica', 'segunda_vivienda'],
+        cantidadLineas: 1,
+        lineasDetalle: [],
+        source: 'curated_fallback'
+      });
+    }
+  }
+
+  banks.sort((a, b) => a.tnaClientes - b.tnaClientes);
+
+  const minBank = banks[0] || null;
+  const plazoMaxSistema = banks.reduce((m, b) => Math.max(m, b.plazoMaxAnos || 0), 0);
+  const bancosCon30Anos = banks.filter((b) => b.plazoMaxAnos >= 30).map((b) => b.entidad);
+  const ltvBank = banks.reduce((best, b) => (!best || b.ltvMax > best.ltvMax ? b : best), null);
+  const cuotaIngresoMax = banks.reduce((m, b) => Math.max(m, b.relacionCuotaIngreso || 0), 0);
+
+  return {
+    banks,
+    totalLineasUva: uvaRows.length,
+    fechaUltimaDDJJ: fechaUltimaDDJJ || null,
+    resumenMercado: {
+      tasaMinClientes: minBank ? minBank.tnaClientes : 0,
+      teaMinClientes: minBank ? minBank.teaClientes : 0,
+      bancoTasaMin: minBank ? minBank.entidad : '-',
+      plazoMaxSistema,
+      bancosCon30AnosCount: bancosCon30Anos.length,
+      bancosCon30AnosPreview: bancosCon30Anos.slice(0, 4),
+      ltvMaxSistema: ltvBank ? ltvBank.ltvMax : 0,
+      bancoLtvMax: ltvBank ? ltvBank.entidad : '-',
+      cuotaIngresoMax,
+      totalEntidades: banks.length,
+      totalLineasUva: uvaRows.length,
+      fechaUltimaDDJJ: fechaUltimaDDJJ || null
+    }
+  };
+}
+
+/**
+ * Normaliza el panel actual de Plazos Fijos (ArgentinaDatos + fallback BCRA filtrado + UVA precancelable).
+ * @param {Array} argDatosList
+ * @param {Array} bcraRawList
+ * @param {Array} precancelablesList
+ * @returns {{ tradicionales: Array, precancelablesUva: Array, source: string }}
+ */
+function normalizePlazosFijosPanel(argDatosList = [], bcraRawList = [], precancelablesList = []) {
+  const argRows = safeArray(argDatosList);
+  const tradicionales = [];
+  let source = 'argentinadatos';
+
+  for (const item of argRows) {
+    if (!item || typeof item !== 'object') continue;
+    const tnaClientes = normalizePercentage(item.tnaClientes);
+    const tnaNoClientes = normalizePercentage(item.tnaNoClientes);
+    const tnaPrincipal = tnaClientes > 0 ? tnaClientes : tnaNoClientes;
+    if (tnaPrincipal <= 0) continue;
+
+    const tem = Number((tnaPrincipal / 12).toFixed(2));
+    const tea = Number(((Math.pow(1 + (tnaPrincipal / 100) / 12, 12) - 1) * 100).toFixed(2));
+
+    const tasasPlazos = safeArray(item.tasas)
+      .map((t) => ({
+        plazoMinDias: sanitizeNumber(t?.plazoMinDias, 30),
+        plazoMaxDias: sanitizeNumber(t?.plazoMaxDias, 30),
+        tna: normalizePercentage(t?.tna)
+      }))
+      .filter((t) => t.tna > 0);
+
+    tradicionales.push({
+      entidad: formatTitleCaseEntity(item.entidad || 'Entidad Financiera'),
+      descripcionEntidad: formatTitleCaseEntity(item.entidad || 'Entidad Financiera'),
+      tna: tnaPrincipal,
+      tnaClientes,
+      tnaNoClientes,
+      tem,
+      tea,
+      canal: tnaNoClientes > 0 ? 'Online (Clientes y No Clientes)' : 'Home Banking / Clientes',
+      enlace: typeof item.enlace === 'string' && /^https?:\/\//i.test(item.enlace) ? item.enlace : null,
+      tasasPlazos
+    });
+  }
+
+  // Fallback: filtrar BCRA Transparencia /PlazosFijos (Pesos 30d, excluyendo mutuales y convirtiendo TEA->TNA)
+  if (tradicionales.length === 0 && safeArray(bcraRawList).length > 0) {
+    source = 'bcra_transparencia_filtered';
+    const byBank = new Map();
+    for (const item of safeArray(bcraRawList)) {
+      if (!item || typeof item !== 'object') continue;
+      const denom = String(item.denominacion || '').toLowerCase();
+      const nameRaw = String(item.descripcionEntidad || '');
+      const plazoMin = sanitizeNumber(item.plazoMinimoInvertirDias, 30);
+      const teaRaw = sanitizeNumber(item.tasaEfectivaAnualMinima, 0);
+      if (denom && !/peso/.test(denom)) continue;
+      if (/mutual|cooperativa de cr[eé]dito/i.test(nameRaw)) continue;
+      if (plazoMin < 28 || plazoMin > 35) continue;
+      if (teaRaw <= 0 || teaRaw > 250) continue;
+
+      const tna = teaToTna(teaRaw);
+      const key = String(item.codigoEntidad || nameRaw).toLowerCase();
+      const existing = byBank.get(key);
+      if (!existing || tna > existing.tna) {
+        const cleanName = formatTitleCaseEntity(nameRaw);
+        byBank.set(key, {
+          entidad: cleanName,
+          descripcionEntidad: cleanName,
+          tna,
+          tnaClientes: tna,
+          tnaNoClientes: 0,
+          tem: Number((tna / 12).toFixed(2)),
+          tea: Number(teaRaw.toFixed(2)),
+          canal: item.canalConstitucion || 'Digital / Home Banking',
+          enlace: null,
+          tasasPlazos: []
+        });
+      }
+    }
+    tradicionales.push(...byBank.values());
+  }
+
+  tradicionales.sort((a, b) => b.tna - a.tna);
+
+  const precancelablesUva = safeArray(precancelablesList)
+    .filter((x) => x && typeof x === 'object' && x.entidad)
+    .map((x) => ({
+      id: String(x.id || x.entidad).toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+      entidad: formatTitleCaseEntity(x.entidad),
+      canal: x.canal || 'Home Banking / App',
+      enlace: typeof x.enlace === 'string' && /^https?:\/\//i.test(x.enlace) ? x.enlace : null,
+      plazoMinDias: sanitizeNumber(x.plazoMinDias, 180),
+      plazoMaxDias: sanitizeNumber(x.plazoMaxDias, 370),
+      plazoPrecancelacionDias: sanitizeNumber(x.plazoPrecancelacionDias, 30),
+      montoMinimo: sanitizeNumber(x.montoMinimo, 0),
+      montoMaximo: sanitizeNumber(x.montoMaximo, 0),
+      tnaSobreUva: normalizePercentage(x.tna),
+      tnaPrecancelacion: normalizePercentage(x.tnaPrecancelacion)
+    }))
+    .sort((a, b) => b.tnaSobreUva - a.tnaSobreUva);
+
+  return {
+    tradicionales,
+    precancelablesUva,
+    source
+  };
+}
+
+/**
+ * Consolida el histórico diario de tasas de Plazo Fijo (Depósitos 30d, BADLAR, TAMAR)
+ * y el cruce mensual TEM vs. Inflación (Tasa Real Mensual).
+ * @param {Object} params
+ * @returns {{ diario: Array, mensualVsInflacion: Array, resumen: Object }}
+ */
+function normalizePlazosFijosHistorico({
+  depositos30d = [],
+  bcraVar12 = [],
+  badlar = [],
+  tamar = [],
+  inflacion = []
+} = {}) {
+  const dailyMap = new Map();
+  const ensureDay = (fecha) => {
+    if (!dailyMap.has(fecha)) {
+      dailyMap.set(fecha, { fecha, pf30d: null, badlar: null, tamar: null });
+    }
+    return dailyMap.get(fecha);
+  };
+
+  // ArgentinaDatos depositos30Dias viene en fracción decimal (ej. 0.2167 = 21.67%, 1.3042 = 130.42%)
+  for (const row of safeArray(depositos30d)) {
+    const fecha = typeof row?.fecha === 'string' ? row.fecha.slice(0, 10) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+    const raw = sanitizeNumber(row.valor, NaN);
+    if (!Number.isFinite(raw) || raw < 0) continue;
+    const pct = raw <= 5 ? Number((raw * 100).toFixed(2)) : Number(raw.toFixed(2));
+    ensureDay(fecha).pf30d = pct;
+  }
+
+  // BCRA v4 /12 viene ya en porcentaje (ej. 21.67) y refresca la punta más reciente
+  for (const row of safeArray(bcraVar12)) {
+    const fecha = typeof row?.fecha === 'string' ? row.fecha.slice(0, 10) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+    const val = sanitizeNumber(row.valor, NaN);
+    if (!Number.isFinite(val) || val < 0) continue;
+    ensureDay(fecha).pf30d = Number(val.toFixed(2));
+  }
+
+  // BCRA v4 /7 BADLAR bancos privados
+  for (const row of safeArray(badlar)) {
+    const fecha = typeof row?.fecha === 'string' ? row.fecha.slice(0, 10) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+    const val = sanitizeNumber(row.valor, NaN);
+    if (!Number.isFinite(val) || val < 0) continue;
+    ensureDay(fecha).badlar = Number(val.toFixed(2));
+  }
+
+  // BCRA v4 /44 TAMAR bancos privados
+  for (const row of safeArray(tamar)) {
+    const fecha = typeof row?.fecha === 'string' ? row.fecha.slice(0, 10) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+    const val = sanitizeNumber(row.valor, NaN);
+    if (!Number.isFinite(val) || val < 0) continue;
+    ensureDay(fecha).tamar = Number(val.toFixed(2));
+  }
+
+  const diario = Array.from(dailyMap.values()).sort((a, b) => (a.fecha < b.fecha ? -1 : (a.fecha > b.fecha ? 1 : 0)));
+
+  // Agrupar promedio mensual de TNA 30d para cruzar con Inflación Mensual (IPC)
+  const monthlyRateAcc = new Map();
+  for (const d of diario) {
+    if (d.pf30d === null) continue;
+    const ym = d.fecha.slice(0, 7);
+    if (!monthlyRateAcc.has(ym)) {
+      monthlyRateAcc.set(ym, { sum: 0, count: 0 });
+    }
+    const acc = monthlyRateAcc.get(ym);
+    acc.sum += d.pf30d;
+    acc.count++;
+  }
+
+  const inflacionMap = new Map();
+  for (const row of safeArray(inflacion)) {
+    const fecha = typeof row?.fecha === 'string' ? row.fecha.slice(0, 10) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+    const val = sanitizeNumber(row.valor, NaN);
+    if (!Number.isFinite(val)) continue;
+    inflacionMap.set(fecha.slice(0, 7), Number(val.toFixed(2)));
+  }
+
+  const mensualVsInflacion = [];
+  const sortedMonths = Array.from(monthlyRateAcc.keys()).sort();
+  for (const ym of sortedMonths) {
+    if (!inflacionMap.has(ym)) continue;
+    const acc = monthlyRateAcc.get(ym);
+    const tnaPromedio = Number((acc.sum / acc.count).toFixed(2));
+    // Rendimiento efectivo mensual aproximado a 30 días (TNA * 30 / 365)
+    const tem = Number(((tnaPromedio * 30) / 365).toFixed(2));
+    const inflacionMensual = inflacionMap.get(ym);
+    const tasaRealMensual = Number(((((1 + tem / 100) / (1 + inflacionMensual / 100)) - 1) * 100).toFixed(2));
+    mensualVsInflacion.push({
+      periodo: ym,
+      tnaPromedio,
+      tem,
+      inflacionMensual,
+      tasaRealMensual
+    });
+  }
+
+  const findLatest = (field) => {
+    for (let i = diario.length - 1; i >= 0; i--) {
+      if (diario[i][field] !== null && diario[i][field] !== undefined) {
+        return { valor: diario[i][field], fecha: diario[i].fecha };
+      }
+    }
+    return { valor: 0, fecha: null };
+  };
+
+  const ultimoPf30d = findLatest('pf30d');
+  const ultimoBadlar = findLatest('badlar');
+  const ultimoTamar = findLatest('tamar');
+  const ultimoCruce = mensualVsInflacion.length > 0 ? mensualVsInflacion[mensualVsInflacion.length - 1] : null;
+
+  return {
+    diario,
+    mensualVsInflacion,
+    resumen: {
+      ultimoPf30d: ultimoPf30d.valor,
+      fechaPf30d: ultimoPf30d.fecha,
+      temActual: Number(((ultimoPf30d.valor * 30) / 365).toFixed(2)),
+      ultimoBadlar: ultimoBadlar.valor,
+      fechaBadlar: ultimoBadlar.fecha,
+      ultimoTamar: ultimoTamar.valor,
+      fechaTamar: ultimoTamar.fecha,
+      ultimaInflacion: ultimoCruce ? ultimoCruce.inflacionMensual : null,
+      periodoInflacion: ultimoCruce ? ultimoCruce.periodo : null,
+      tasaRealMensual: ultimoCruce ? ultimoCruce.tasaRealMensual : null
+    }
+  };
+}
+
 module.exports = {
   sanitizeNumber,
   normalizePercentage,
   sanitizeDate,
   safeArray,
   safeObject,
+  teaToTna,
   normalizeDolarData,
   normalizeCriptoData,
   normalizeBancosData,
   normalizeRendimientosData,
-  normalizeIndicadoresData
+  normalizeIndicadoresData,
+  normalizeBcraHipotecarios,
+  normalizePlazosFijosPanel,
+  normalizePlazosFijosHistorico
 };

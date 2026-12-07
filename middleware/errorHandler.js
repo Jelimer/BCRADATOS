@@ -11,7 +11,13 @@
  * @param {import('express').NextFunction} next 
  */
 function errorHandler(err, req, res, next) {
-  const statusCode = err.status || err.statusCode || err.response?.status || 500;
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  const statusCode = err.type === 'entity.parse.failed'
+    ? 400
+    : (err.status || err.statusCode || err.response?.status || 500);
   const message = err.customMessage || err.message || 'Error interno del servidor o proveedor externo';
   const details = err.response?.data || err.details || err.code || null;
 

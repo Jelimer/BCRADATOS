@@ -7,12 +7,15 @@
 
 import { fetchBcraCatalog, fetchBcraMethodology, fetchBcraHistorical } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob } from './utils.js';
-import { maxMinLabelPlugin, lineShadowPlugin, registerChart, downloadChartPNG } from './charts.js';
-import { showToast, showDataLoader } from './ui.js';
+import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, shiftIsoDateDays } from './utils.js';
+import { maxMinLabelPlugin, lineShadowPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { showToast, showDataLoader, updateFreshnessBadge } from './ui.js';
 
 export const tabBcra = {
   initialized: false,
+  _listRenderSeq: 0,
+  _historicalReqSeq: 0,
+  _historicalAbortController: null,
 
   // Cache de referencias al DOM del módulo BCRA
   dom: {},
@@ -31,6 +34,7 @@ export const tabBcra = {
       sidebar: document.getElementById('sidebar'),
       toggleSidebarBtn: document.getElementById('toggleSidebarBtn'),
       variableSearch: document.getElementById('variableSearch'),
+      clearBcraSearchBtn: document.getElementById('clearBcraSearchBtn'),
       variablesList: document.getElementById('variablesList'),
       loadingVariables: document.getElementById('loadingVariables'),
       errorVariables: document.getElementById('errorVariables'),
@@ -157,6 +161,18 @@ export const tabBcra = {
         this.calculateVariationKPI();
       });
     }
+
+    if (this.dom.clearBcraSearchBtn) {
+      this.dom.clearBcraSearchBtn.addEventListener('click', () => {
+        if (this.dom.variableSearch) {
+          this.dom.variableSearch.value = '';
+          this.dom.variableSearch.focus();
+        }
+        this.dom.clearBcraSearchBtn.classList.add('hidden');
+        appState.bcra.filteredVariables = [...appState.bcra.variables];
+        this.renderVariablesList();
+      });
+    }
   },
 
   async fetchCatalog() {
@@ -178,6 +194,7 @@ export const tabBcra = {
       appState.bcra.filteredVariables = [...list];
       clientCache.set('bcra_catalog', list, 10 * 60 * 1000);
       this.renderVariablesList();
+      updateFreshnessBadge('BCRA • Catálogo actualizado', false);
     } catch (error) {
       console.error('Error cargando variables del BCRA:', error);
       if (this.dom.errorVariables) this.dom.errorVariables.classList.remove('hidden');
@@ -191,29 +208,31 @@ export const tabBcra = {
     const cached = clientCache.get('bcra_methodologies');
     if (cached) {
       appState.bcra.methodologies = cached;
+      if (appState.bcra.selectedVariable) this.renderMethodology();
       return;
     }
     try {
       const data = await fetchBcraMethodology();
       appState.bcra.methodologies = data;
       clientCache.set('bcra_methodologies', data, 30 * 60 * 1000);
+      if (appState.bcra.selectedVariable) this.renderMethodology();
     } catch (error) {
       console.warn('No se pudo cargar la metodología técnica:', error.message);
     }
   },
 
-  async fetchHistoricalData(idVariable) {
+  async fetchHistoricalData(idVariable, reqSeq = ++this._historicalReqSeq) {
     const cacheKey = `bcra_history_${idVariable}`;
     const cachedData = clientCache.get(cacheKey);
 
     if (cachedData && cachedData.length > 0) {
+      if (reqSeq !== this._historicalReqSeq) return;
       appState.bcra.historicalData = cachedData;
       this.dom.welcomeScreen.classList.add('hidden');
       this.dom.dashboardContent.classList.remove('hidden');
 
-      const dates = appState.bcra.historicalData.map(d => d.date);
-      this.dom.startDate.value = dates[0];
-      this.dom.endDate.value = dates[dates.length - 1];
+      this.dom.startDate.value = cachedData[0].date;
+      this.dom.endDate.value = cachedData[cachedData.length - 1].date;
 
       this.resetQuickRangeButtons();
       const allBtn = document.querySelector('#quickRanges [data-days="all"]');
@@ -224,9 +243,17 @@ export const tabBcra = {
       return;
     }
 
+    if (this._historicalAbortController) {
+      try { this._historicalAbortController.abort(); } catch (_) {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this._historicalAbortController = controller;
+
     showDataLoader(true, 'Consultando datos históricos en la API del BCRA...');
     try {
-      const data = await fetchBcraHistorical(idVariable);
+      const data = await fetchBcraHistorical(idVariable, { signal: controller?.signal });
+      if (reqSeq !== this._historicalReqSeq) return;
+
       appState.bcra.historicalData = data;
 
       if (appState.bcra.historicalData.length === 0) {
@@ -238,9 +265,8 @@ export const tabBcra = {
         this.dom.welcomeScreen.classList.add('hidden');
         this.dom.dashboardContent.classList.remove('hidden');
 
-        const dates = appState.bcra.historicalData.map(d => d.date);
-        this.dom.startDate.value = dates[0];
-        this.dom.endDate.value = dates[dates.length - 1];
+        this.dom.startDate.value = appState.bcra.historicalData[0].date;
+        this.dom.endDate.value = appState.bcra.historicalData[appState.bcra.historicalData.length - 1].date;
 
         this.resetQuickRangeButtons();
         const allBtn = document.querySelector('#quickRanges [data-days="all"]');
@@ -248,18 +274,23 @@ export const tabBcra = {
 
         appState.bcra.filteredData = [...appState.bcra.historicalData];
         this.updateDashboard();
+        updateFreshnessBadge('BCRA • Serie actualizada', false);
         showToast('Datos históricos actualizados.', 'success');
       }
     } catch (error) {
+      if (error?.name === 'AbortError' || reqSeq !== this._historicalReqSeq) return;
       console.error(error);
       showToast('Error al descargar históricos de la variable.', 'danger');
     } finally {
-      showDataLoader(false);
+      if (reqSeq === this._historicalReqSeq) {
+        showDataLoader(false);
+      }
     }
   },
 
   renderVariablesList() {
     if (!this.dom.variablesList) return;
+    const renderSeq = ++this._listRenderSeq;
     this.dom.variablesList.innerHTML = '';
 
     if (appState.bcra.filteredVariables.length === 0) {
@@ -281,57 +312,86 @@ export const tabBcra = {
       }
     }
 
-    const renderItem = (v, container) => {
+    const selectedId = appState.bcra.selectedVariable
+      ? String(appState.bcra.selectedVariable.idVariable || appState.bcra.selectedVariable.id || appState.bcra.selectedVariable.codigo)
+      : null;
+
+    const createItem = (v) => {
       const li = document.createElement('li');
       const id = String(v.idVariable || v.id || v.codigo);
       const desc = v.descripcion || v.name || '';
-
-      const textSpan = document.createElement('span');
-      textSpan.textContent = `${id} - ${desc}`;
-      textSpan.style.flex = '1';
-      textSpan.style.lineHeight = '1.4';
-      textSpan.style.fontSize = '12.5px';
-
-      const starIcon = document.createElement('i');
       const isFav = favSet.has(id);
-      starIcon.className = isFav ? 'fa-solid fa-star fav-icon active' : 'fa-regular fa-star fav-icon';
 
-      li.style.display = 'flex';
-      li.style.alignItems = 'flex-start';
-      li.style.justifyContent = 'space-between';
-      li.style.gap = '8px';
-      li.style.padding = '10px 14px';
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'var-item-text';
+      selectBtn.textContent = `${id} - ${desc}`;
 
-      li.appendChild(textSpan);
-      li.appendChild(starIcon);
+      const starBtn = document.createElement('button');
+      starBtn.type = 'button';
+      starBtn.className = isFav ? 'fa-solid fa-star fav-icon active' : 'fa-regular fa-star fav-icon';
+      starBtn.setAttribute('aria-label', isFav ? `Quitar ${desc} de favoritos` : `Agregar ${desc} a favoritos`);
+      starBtn.setAttribute('aria-pressed', String(isFav));
+
+      li.appendChild(selectBtn);
+      li.appendChild(starBtn);
       li.setAttribute('data-id', id);
 
-      if (appState.bcra.selectedVariable && String(appState.bcra.selectedVariable.idVariable || appState.bcra.selectedVariable.id) === id) {
+      if (selectedId && selectedId === id) {
         li.classList.add('active');
       }
 
-      container.appendChild(li);
+      return li;
     };
 
     const fragment = document.createDocumentFragment();
     if (favoritesList.length > 0) {
       const favHeader = document.createElement('li');
       favHeader.className = 'list-section-header';
-      favHeader.innerHTML = '<i class="fa-solid fa-star" style="color: #f59e0b;"></i> Favoritos';
+      favHeader.innerHTML = '<i class="fa-solid fa-star" aria-hidden="true"></i> Favoritos';
       fragment.appendChild(favHeader);
-      favoritesList.forEach(v => renderItem(v, fragment));
+      for (let i = 0; i < favoritesList.length; i++) {
+        fragment.appendChild(createItem(favoritesList[i]));
+      }
     }
+
+    const INITIAL_WINDOW = 100;
+    const CHUNK_SIZE = 200;
 
     if (othersList.length > 0) {
       const othersHeader = document.createElement('li');
       othersHeader.className = 'list-section-header';
-      othersHeader.innerHTML = '<i class="fa-solid fa-chart-simple"></i> Conceptos';
-      if (favoritesList.length > 0) othersHeader.style.marginTop = '16px';
+      if (favoritesList.length > 0) othersHeader.classList.add('mt-spaced');
+      othersHeader.innerHTML = '<i class="fa-solid fa-chart-simple" aria-hidden="true"></i> Conceptos';
       fragment.appendChild(othersHeader);
-      othersList.forEach(v => renderItem(v, fragment));
+
+      const firstLimit = typeof requestAnimationFrame === 'function'
+        ? Math.min(othersList.length, INITIAL_WINDOW)
+        : othersList.length;
+      for (let i = 0; i < firstLimit; i++) {
+        fragment.appendChild(createItem(othersList[i]));
+      }
     }
 
     this.dom.variablesList.appendChild(fragment);
+
+    if (othersList.length > INITIAL_WINDOW && typeof requestAnimationFrame === 'function') {
+      let cursor = INITIAL_WINDOW;
+      const appendNextChunk = () => {
+        if (renderSeq !== this._listRenderSeq || !this.dom.variablesList) return;
+        const chunkFrag = document.createDocumentFragment();
+        const limit = Math.min(cursor + CHUNK_SIZE, othersList.length);
+        for (let i = cursor; i < limit; i++) {
+          chunkFrag.appendChild(createItem(othersList[i]));
+        }
+        this.dom.variablesList.appendChild(chunkFrag);
+        cursor = limit;
+        if (cursor < othersList.length) {
+          requestAnimationFrame(appendNextChunk);
+        }
+      };
+      requestAnimationFrame(appendNextChunk);
+    }
   },
 
   toggleFavorite(id) {
@@ -350,7 +410,11 @@ export const tabBcra = {
   },
 
   handleVariableSearch(e) {
-    const query = e.target.value.toLowerCase().trim();
+    const rawVal = e?.target?.value ?? '';
+    if (this.dom.clearBcraSearchBtn) {
+      this.dom.clearBcraSearchBtn.classList.toggle('hidden', rawVal.length === 0);
+    }
+    const query = rawVal.toLowerCase().trim();
     appState.bcra.filteredVariables = query
       ? appState.bcra.variables.filter(v =>
           String(v.idVariable || v.id || '').toLowerCase().includes(query) ||
@@ -362,9 +426,17 @@ export const tabBcra = {
 
   handleVariableSelect(variable) {
     appState.bcra.selectedVariable = variable;
-    document.querySelectorAll('.variables-list li').forEach(li => {
-      li.classList.toggle('active', li.getAttribute('data-id') === String(variable.idVariable || variable.id));
-    });
+    const targetId = String(variable.idVariable || variable.id || variable.codigo);
+    const listEl = this.dom.variablesList;
+    if (listEl && typeof listEl.querySelector === 'function') {
+      const prevActive = listEl.querySelector('li.active');
+      if (prevActive) prevActive.classList.remove('active');
+      const escapedId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+      const nextActive = listEl.querySelector(`li[data-id="${escapedId}"]`);
+      if (nextActive) nextActive.classList.add('active');
+    }
 
     if (window.innerWidth <= 992 && this.dom.sidebar && this.dom.toggleSidebarBtn) {
       this.dom.sidebar.classList.remove('active');
@@ -375,11 +447,38 @@ export const tabBcra = {
       this.dom.selectedVariableNameTitle.textContent = variable.descripcion || `Variable ${variable.idVariable}`;
     }
 
-    this.fetchHistoricalData(variable.idVariable || variable.id);
+    const reqSeq = ++this._historicalReqSeq;
+    this.fetchHistoricalData(variable.idVariable || variable.id, reqSeq);
   },
 
   updateDashboard() {
-    if (appState.bcra.filteredData.length === 0) return;
+    if (appState.bcra.filteredData.length === 0) {
+      if (this.dom.latestValue) this.dom.latestValue.textContent = '-';
+      if (this.dom.latestDate) this.dom.latestDate.textContent = '-';
+      if (this.dom.changeValue) this.dom.changeValue.textContent = '-';
+      if (this.dom.changePercent) this.dom.changePercent.textContent = '-';
+      if (this.dom.maxValue) this.dom.maxValue.textContent = '-';
+      if (this.dom.maxDate) this.dom.maxDate.textContent = '-';
+      if (this.dom.minValue) this.dom.minValue.textContent = '-';
+      if (this.dom.minDate) this.dom.minDate.textContent = '-';
+      if (this.dom.kpiChangeIconWrapper) this.dom.kpiChangeIconWrapper.className = 'kpi-icon-wrapper change-color';
+      if (this.dom.kpiChangeIcon) this.dom.kpiChangeIcon.className = 'fa-solid fa-minus';
+
+      if (appState.bcra.chart) {
+        appState.bcra.chart.data.labels = [];
+        const ds = appState.bcra.chart.data.datasets[0];
+        if (ds) {
+          ds.data = [];
+          ds.maxIdx = -1;
+          ds.minIdx = -1;
+        }
+        appState.bcra.chart.update('none');
+      }
+      appState.bcra.tablePage = 1;
+      this.renderTable();
+      this.renderMethodology();
+      return;
+    }
     this.calculateKPIs();
     this.renderChart();
     appState.bcra.tablePage = 1;
@@ -416,10 +515,7 @@ export const tabBcra = {
     let changePct = 0;
 
     if (len > 1) {
-      const latestDateObj = new Date(data[len - 1].date);
-      const targetDateObj = new Date(latestDateObj);
-      targetDateObj.setDate(targetDateObj.getDate() - appState.bcra.kpiPeriodDays);
-      const targetDateStr = targetDateObj.toISOString().split('T')[0];
+      const targetDateStr = shiftIsoDateDays(data[len - 1].date, -appState.bcra.kpiPeriodDays);
 
       let prevData = data[0];
       for (let i = len - 1; i >= 0; i--) {
@@ -460,24 +556,36 @@ export const tabBcra = {
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
 
-    const labels = appState.bcra.filteredData.map(d => formatDate(d.date));
-    const datasetValues = appState.bcra.filteredData.map(d => d.value);
-
+    const filtered = appState.bcra.filteredData;
+    const len = filtered.length;
+    const labels = new Array(len);
+    const datasetValues = new Array(len);
     let maxIdx = -1;
     let minIdx = -1;
     let maxVal = -Infinity;
     let minVal = Infinity;
 
-    appState.bcra.filteredData.forEach((d, idx) => {
-      if (d.value > maxVal) { maxVal = d.value; maxIdx = idx; }
-      if (d.value < minVal) { minVal = d.value; minIdx = idx; }
-    });
+    for (let i = 0; i < len; i++) {
+      const item = filtered[i];
+      labels[i] = formatDate(item.date);
+      datasetValues[i] = item.value;
+      if (item.value > maxVal) { maxVal = item.value; maxIdx = i; }
+      if (item.value < minVal) { minVal = item.value; minIdx = i; }
+    }
 
-    const pointRadii = datasetValues.map((val, idx) => (idx === maxIdx || idx === minIdx) ? 7 : (datasetValues.length > 80 ? 0 : 3.5));
-    const pointBgColors = datasetValues.map((val, idx) => (idx === maxIdx || idx === minIdx) ? '#ffd60a' : primaryColor);
-    const pointBorderColors = datasetValues.map(() => '#ffffff');
-    const pointHoverRadii = datasetValues.map((val, idx) => (idx === maxIdx || idx === minIdx) ? 9 : 6);
-    const pointBorderWidths = datasetValues.map((val, idx) => (idx === maxIdx || idx === minIdx) ? 2.5 : 1);
+    const defaultRadius = len > 80 ? 0 : 3.5;
+    const pointRadii = new Array(len);
+    const pointBgColors = new Array(len);
+    const pointHoverRadii = new Array(len);
+    const pointBorderWidths = new Array(len);
+
+    for (let i = 0; i < len; i++) {
+      const isExtremum = (i === maxIdx || i === minIdx);
+      pointRadii[i] = isExtremum ? 7 : defaultRadius;
+      pointBgColors[i] = isExtremum ? '#ffd60a' : primaryColor;
+      pointHoverRadii[i] = isExtremum ? 9 : 6;
+      pointBorderWidths[i] = isExtremum ? 2.5 : 1;
+    }
 
     let bgGradient = primaryColor;
     if (appState.bcra.chartType === 'line') {
@@ -486,6 +594,8 @@ export const tabBcra = {
       gradient.addColorStop(1, isDark ? 'rgba(244, 63, 94, 0.0)' : 'rgba(227, 23, 117, 0.0)');
       bgGradient = gradient;
     }
+
+    const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
 
     if (appState.bcra.chart && appState.bcra.chart.config.type === appState.bcra.chartType) {
       appState.bcra.chart.data.labels = labels;
@@ -499,12 +609,13 @@ export const tabBcra = {
       ds.pointRadius = pointRadii;
       ds.pointHoverRadius = pointHoverRadii;
       ds.pointBackgroundColor = pointBgColors;
-      ds.pointBorderColor = pointBorderColors;
+      ds.pointBorderColor = '#ffffff';
       ds.pointBorderWidth = pointBorderWidths;
       ds.maxIdx = maxIdx;
       ds.minIdx = minIdx;
       ds.formatLabel = val => formatValue(val);
-      appState.bcra.chart.update('active');
+      appState.bcra.chart.options.animation = isLargeDataset ? false : undefined;
+      appState.bcra.chart.update(isLargeDataset ? 'none' : 'active');
       return;
     }
 
@@ -527,7 +638,7 @@ export const tabBcra = {
           pointRadius: pointRadii,
           pointHoverRadius: pointHoverRadii,
           pointBackgroundColor: pointBgColors,
-          pointBorderColor: pointBorderColors,
+          pointBorderColor: '#ffffff',
           pointBorderWidth: pointBorderWidths,
           tension: 0.15,
           maxIdx: maxIdx,
@@ -538,6 +649,7 @@ export const tabBcra = {
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        animation: isLargeDataset ? false : undefined,
         plugins: {
           legend: { display: false },
           tooltip: {
@@ -552,8 +664,10 @@ export const tabBcra = {
             callbacks: {
               label: function(context) {
                 let valText = ' Valor: ' + formatValue(context.raw);
-                if (context.dataIndex === maxIdx) valText += ' 📈 (MÁX)';
-                if (context.dataIndex === minIdx) valText += ' 📉 (MÍN)';
+                const dsMaxIdx = context.dataset?.maxIdx;
+                const dsMinIdx = context.dataset?.minIdx;
+                if (context.dataIndex === dsMaxIdx) valText += ' 📈 (MÁX)';
+                if (context.dataIndex === dsMinIdx) valText += ' 📉 (MÍN)';
                 return valText;
               }
             }
@@ -635,17 +749,18 @@ export const tabBcra = {
 
     if (method) {
       this.dom.variableDescriptionBody.innerHTML = `
-        <p><strong>Descripción Técnica:</strong> ${method.descripcion || 'Sin descripción metodológica cargada.'}</p>
-        <p><strong>Periodicidad:</strong> ${method.periodicidad || 'Diaria/Mensual según variable.'}</p>
-        ${method.observaciones ? `<p><strong>Observaciones:</strong> ${method.observaciones}</p>` : ''}
+        <p><strong>Descripción Técnica:</strong> ${escapeHtml(method.descripcion || 'Sin descripción metodológica cargada.')}</p>
+        <p><strong>Periodicidad:</strong> ${escapeHtml(method.periodicidad || 'Diaria/Mensual según variable.')}</p>
+        ${method.observaciones ? `<p><strong>Observaciones:</strong> ${escapeHtml(method.observaciones)}</p>` : ''}
       `;
     } else {
+      const desc = appState.bcra.selectedVariable.descripcion || 'No especificado';
       this.dom.variableDescriptionBody.innerHTML = `
-        <p>Esta variable monetaria corresponde al código identificador <strong>${idVar}</strong> dentro del sistema del Banco Central de la República Argentina (BCRA).</p>
+        <p>Esta variable monetaria corresponde al código identificador <strong>${escapeHtml(idVar)}</strong> dentro del sistema del Banco Central de la República Argentina (BCRA).</p>
         <ul>
-          <li><strong>Identificador:</strong> Variable ${idVar}</li>
-          <li><strong>Nombre Oficial:</strong> ${appState.bcra.selectedVariable.descripcion || 'No especificado'}</li>
-          <li><strong>Frecuencia de actualización estimada:</strong> ${this.detectPeriodicidad(appState.bcra.selectedVariable.descripcion || '')}</li>
+          <li><strong>Identificador:</strong> Variable ${escapeHtml(idVar)}</li>
+          <li><strong>Nombre Oficial:</strong> ${escapeHtml(desc)}</li>
+          <li><strong>Frecuencia de actualización estimada:</strong> ${escapeHtml(this.detectPeriodicidad(desc))}</li>
           <li><strong>Origen de datos:</strong> Base de datos de Estadísticas Monetarias del BCRA (API v4.0).</li>
         </ul>
       `;
@@ -676,12 +791,8 @@ export const tabBcra = {
       this.dom.endDate.value = appState.bcra.historicalData[len - 1].date;
     } else {
       const numDays = parseInt(days, 10);
-      const endDateObj = new Date(appState.bcra.historicalData[len - 1].date);
-      const startDateObj = new Date(endDateObj);
-      startDateObj.setDate(startDateObj.getDate() - numDays);
-
-      const startStr = startDateObj.toISOString().split('T')[0];
-      const endStr = endDateObj.toISOString().split('T')[0];
+      const endStr = appState.bcra.historicalData[len - 1].date;
+      const startStr = shiftIsoDateDays(endStr, -numDays);
       this.dom.startDate.value = startStr;
       this.dom.endDate.value = endStr;
       appState.bcra.filteredData = appState.bcra.historicalData.filter(d => d.date >= startStr && d.date <= endStr);
@@ -700,7 +811,7 @@ export const tabBcra = {
       showToast('Selecciona ambas fechas.', 'warning');
       return;
     }
-    if (new Date(startStr) > new Date(endStr)) {
+    if (startStr > endStr) {
       showToast('Fecha de inicio posterior a la fecha de fin.', 'warning');
       return;
     }
@@ -733,7 +844,7 @@ export const tabBcra = {
       ? (appState.bcra.selectedVariable.idVariable || appState.bcra.selectedVariable.id)
       : 'variable';
     const varDesc = appState.bcra.selectedVariable ? appState.bcra.selectedVariable.descripcion : 'Estadística';
-    let csvContent = `ID Variable: ${varId}\nDescripcion: ${varDesc}\nFecha;Valor\n`;
+    let csvContent = `ID Variable: ${varId}\nDescripción: ${varDesc}\nFecha;Valor\n`;
     appState.bcra.filteredData.forEach(d => {
       csvContent += `${d.date};${String(d.value).replace('.', ',')}\n`;
     });

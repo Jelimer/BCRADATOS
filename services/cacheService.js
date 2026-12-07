@@ -17,6 +17,8 @@ class CacheService {
 
     /** @type {Map<string, { value: any, expiresAt: number, createdAt: number, hits: number }>} */
     this.store = new Map();
+    /** @type {Set<Function>} */
+    this._clearListeners = new Set();
 
     this.stats = {
       hits: 0,
@@ -188,10 +190,27 @@ class CacheService {
   }
 
   /**
+   * Registra un listener a invocar cuando se ejecuta clear().
+   * @param {Function} listener
+   * @returns {Function} Función para desuscribir el listener
+   */
+  onClear(listener) {
+    if (typeof listener === 'function') {
+      this._clearListeners.add(listener);
+    }
+    return () => this._clearListeners.delete(listener);
+  }
+
+  /**
    * Limpia toda la caché y resetea las entradas.
    */
   clear() {
     this.store.clear();
+    for (const listener of this._clearListeners) {
+      try {
+        listener();
+      } catch (_) {}
+    }
   }
 
   /**
@@ -213,21 +232,28 @@ class CacheService {
 
   /**
    * Retorna métricas de rendimiento y estado de la caché.
+   * @param {Object} [options]
+   * @param {boolean} [options.includeKeys=true] Incluir el listado completo de claves
    * @returns {Object}
    */
-  getStats() {
+  getStats({ includeKeys = true } = {}) {
     const totalRequests = this.stats.hits + this.stats.misses;
     const hitRate = totalRequests > 0
       ? Number(((this.stats.hits / totalRequests) * 100).toFixed(2))
       : 0;
 
-    return {
+    const result = {
       ...this.stats,
       size: this.store.size,
       maxEntries: this.maxEntries,
-      hitRate: `${hitRate}%`,
-      keys: Array.from(this.store.keys())
+      hitRate: `${hitRate}%`
     };
+
+    if (includeKeys) {
+      result.keys = Array.from(this.store.keys());
+    }
+
+    return result;
   }
 
   /**

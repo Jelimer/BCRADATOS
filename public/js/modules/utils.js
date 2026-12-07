@@ -117,3 +117,62 @@ export function downloadBlob(content, filename, mimeType = 'text/plain;charset=u
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+/**
+ * Escapa caracteres HTML peligrosos para prevenir inyección XSS en templates.
+ * @param {*} value
+ * @returns {string}
+ */
+export function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Valida y sanitiza una URL externa permitiendo solo esquemas http/https.
+ * @param {string} url
+ * @returns {string}
+ */
+export function sanitizeUrl(url) {
+  if (!url || typeof url !== 'string') return '#';
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return '#';
+}
+
+/**
+ * Desplaza una fecha ISO (YYYY-MM-DD) una cantidad de días en UTC sin corrimiento por zona horaria.
+ * @param {string} isoDate
+ * @param {number} deltaDays
+ * @returns {string}
+ */
+export function shiftIsoDateDays(isoDate, deltaDays) {
+  if (!isoDate || typeof isoDate !== 'string') return '';
+  const clean = isoDate.split('T')[0];
+  const parts = clean.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return clean;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + Number(deltaDays || 0)));
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Retorna la fecha local actual en formato ISO YYYY-MM-DD.
+ * @returns {string}
+ */
+export function getTodayIsoLocal() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
