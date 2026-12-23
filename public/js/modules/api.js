@@ -88,6 +88,18 @@ export async function fetchBcraMethodology() {
   return Array.isArray(data) ? data : (data.results || data.data || []);
 }
 
+export async function fetchMethodologyById(idVariable, { signal } = {}) {
+  const safeId = encodeURIComponent(String(idVariable || '').trim());
+  const res = await fetchWithTimeout(`/api/metodologia/${safeId}`, { timeout: 15000, signal });
+  if (res.status === 404) {
+    return null;
+  }
+  const data = await parseJsonResponse(res, `Error al obtener metodología de variable ${idVariable}`);
+  if (!data || data.found === false) return null;
+  const list = Array.isArray(data) ? data : (data.results || data.data || []);
+  return Array.isArray(list) ? (list[0] || null) : list;
+}
+
 export async function fetchBcraHistorical(idVariable, { signal } = {}) {
   const res = await fetchWithTimeout(`/api/monetarias/${idVariable}`, { timeout: 32000, signal });
   const result = await parseJsonResponse(res, 'Error al obtener datos históricos del BCRA');
@@ -142,6 +154,19 @@ export async function fetchDolarBlueLive({ forceRefresh = false } = {}) {
 export async function fetchDivisasCambiarias({ forceRefresh = false } = {}) {
   const res = await fetchWithTimeout(withNoCache('/api/bcra-cambiarias/Cotizaciones', forceRefresh), { timeout: 15000 });
   return await parseJsonResponse(res, 'Error al consultar cotizaciones cambiarias del BCRA');
+}
+
+export async function fetchBcraDivisas({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/bcra-cambiarias/Maestros/Divisas', forceRefresh), { timeout: 15000 });
+  const data = await parseJsonResponse(res, 'Error al consultar maestro de divisas del BCRA');
+  return Array.isArray(data) ? data : (data.results || data.data || []);
+}
+
+export async function fetchBcraDivisaHistorico(codMoneda, limit = 30) {
+  const safeMoneda = encodeURIComponent(String(codMoneda || '').trim().toUpperCase());
+  const safeLimit = Math.max(10, Math.min(1000, Number(limit) || 30));
+  const res = await fetchWithTimeout(`/api/bcra-cambiarias/Cotizaciones/${safeMoneda}?limit=${safeLimit}`, { timeout: 15000 });
+  return await parseJsonResponse(res, `Error al consultar histórico cambiario de ${codMoneda}`);
 }
 
 export async function fetchDolarBlueHistorical() {
@@ -218,6 +243,21 @@ export async function fetchPrestamos({ forceRefresh = false } = {}) {
 export async function fetchHipotecarios({ forceRefresh = false } = {}) {
   const res = await fetchWithTimeout(withNoCache('/api/transparencia/hipotecarios', forceRefresh), { timeout: 13000 });
   return await parseJsonResponse(res, 'Error al consultar préstamos hipotecarios UVA');
+}
+
+export async function fetchTarjetasCredito({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/transparencia/tarjetas', forceRefresh), { timeout: 22000 });
+  return await parseJsonResponse(res, 'Error al consultar tarjetas de crédito en BCRA');
+}
+
+export async function fetchPrestamosPrendarios({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/transparencia/prendarios', forceRefresh), { timeout: 22000 });
+  return await parseJsonResponse(res, 'Error al consultar préstamos prendarios en BCRA');
+}
+
+export async function fetchCajasAhorro({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/transparencia/cajas-ahorro', forceRefresh), { timeout: 22000 });
+  return await parseJsonResponse(res, 'Error al consultar cajas de ahorro en BCRA');
 }
 
 // ==========================================

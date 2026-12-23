@@ -14,6 +14,7 @@ const { cacheService } = require('./services/cacheService');
 const { cacheMiddleware } = require('./middleware/cacheMiddleware');
 const { errorHandler, formatUpstreamError } = require('./middleware/errorHandler');
 const schemaValidator = require('./services/schemaValidator');
+const bcraCatalogService = require('./services/bcraCatalogService');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -107,11 +108,15 @@ const CRIPTOYA_BASE = 'https://criptoya.com/api';
 
 // Claves para persistencia de fallback de paneles y contingencias fuera de horario
 const BYMA_FALLBACK_CACHE_KEY = 'byma:last_valid_panel';
+const BYMA_FALLBACK_RIESGO_PAIS_KEY = 'byma:last_valid_riesgo_pais';
 const INDEC_FALLBACK_CACHE_KEY = 'indec:last_valid_series';
 const CRIPTOYA_FALLBACK_DOLAR_KEY = 'criptoya:last_valid_dolar';
 const CRIPTOYA_FALLBACK_BANCOS_KEY = 'criptoya:last_valid_bancos';
 const CRIPTOYA_FALLBACK_INDICADORES_KEY = 'criptoya:last_valid_indicadores';
 const FINANZAS_FALLBACK_RENDIMIENTOS_KEY = 'finanzas:last_valid_rendimientos';
+const TRANSPARENCIA_TARJETAS_FALLBACK_KEY = 'transparencia:last_valid_tarjetas';
+const TRANSPARENCIA_PRENDARIOS_FALLBACK_KEY = 'transparencia:last_valid_prendarios';
+const TRANSPARENCIA_CAJAS_FALLBACK_KEY = 'transparencia:last_valid_cajas_ahorro';
 
 // Carga perezosa del snapshot persistente oficial de bonos de BYMA para contingencia 24/7
 let persistentBondsSnapshot = null;
@@ -156,16 +161,74 @@ function projectSlimBondsPanel(panel) {
   };
 }
 
+function normalizeBymaCandidateSymbols(symbols) {
+  const ordered = [];
+  const seen = new Set();
+  const addCand = (s) => {
+    const key = String(s || '').trim().toUpperCase();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      ordered.push(key);
+    }
+  };
+  for (const sym of symbols) {
+    if (!sym) continue;
+    addCand(sym);
+    const noSettle = String(sym).trim().replace(/\s+(24HS|CI|48HS|72HS)$/i, '').trim();
+    if (noSettle) addCand(noSettle);
+  }
+  return ordered;
+}
+
+function hasValidHistoricalSeries(bond) {
+  return Boolean(
+    bond &&
+    bond.historicalSeries &&
+    bond.historicalSeries.s === 'ok' &&
+    Array.isArray(bond.historicalSeries.c) &&
+    bond.historicalSeries.c.length > 0
+  );
+}
+
 /**
- * Busca un bono en el panel de fallback o snapshot por sus posibles símbolos.
+ * Busca un bono en el panel de fallback y en el snapshot persistente de disco,
+ * asegurando que el caché vivo del panel nunca oculte technicalSheet ni historicalSeries.
  * @param {...string} symbols Símbolos candidatos a buscar
  * @returns {object|null}
  */
 function findFallbackBond(...symbols) {
-  const panel = getFallbackBondsPanel();
-  if (!panel || !Array.isArray(panel.data)) return null;
-  const candidates = symbols.filter(Boolean);
-  return panel.data.find(b => candidates.includes(b.symbol)) || null;
+  const candidates = normalizeBymaCandidateSymbols(symbols);
+  if (candidates.length === 0) return null;
+
+  const findInList = (list) => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    for (const cand of candidates) {
+      const match = list.find((b) => b && b.symbol && String(b.symbol).trim().toUpperCase() === cand);
+      if (match) return match;
+    }
+    return null;
+  };
+
+  const cachedPanel = cacheService.get(BYMA_FALLBACK_CACHE_KEY);
+  const cachedMatch = findInList(cachedPanel?.data);
+  const diskSnapshot = getPersistentBondsSnapshot();
+  const snapshotMatch = findInList(diskSnapshot?.data);
+
+  if (cachedMatch && snapshotMatch) {
+    return {
+      ...cachedMatch,
+      technicalSheet: cachedMatch.technicalSheet || snapshotMatch.technicalSheet || null,
+      historicalSeries: hasValidHistoricalSeries(cachedMatch)
+        ? cachedMatch.historicalSeries
+        : (snapshotMatch.historicalSeries || null)
+    };
+  }
+
+  if (cachedMatch && (cachedMatch.technicalSheet || hasValidHistoricalSeries(cachedMatch))) {
+    return cachedMatch;
+  }
+
+  return snapshotMatch || cachedMatch || null;
 }
 
 // Carga perezosa del snapshot persistente oficial de series de INDEC para contingencia
@@ -345,24 +408,12 @@ function getFallbackIndecData(query = {}) {
 // 1. ENDPOINTS PROXY - BCRA ESTADÍSTICAS MONETARIAS
 // ==========================================
 
-// Catálogo de todas las variables monetarias (TTL: 24h)
+// Catálogo completo de todas las variables monetarias (TTL: 24h)
 app.get('/api/monetarias', cacheMiddleware('CATALOG'), async (req, res, next) => {
   try {
-    const response = await httpClient.get(`${BCRA_MONETARIAS_BASE}/monetarias`, {
-      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
-    });
-
-    const data = response.data;
-    if (data && Array.isArray(data.results)) {
-      data.results = data.results.map(v => ({
-        ...v,
-        fecha: v.fecha || v.ultFechaInformada || '',
-        valor: v.valor !== undefined
-          ? v.valor
-          : (typeof v.ultValorInformado === 'number' ? v.ultValorInformado : (Number(v.ultValorInformado) || 0))
-      }));
-    }
-
+    const categoria = req.query.categoria ? String(req.query.categoria) : undefined;
+    const slim = req.query.slim === 'true';
+    const data = await bcraCatalogService.getFullMonetariasCatalog({ categoria, slim });
     res.json(data);
   } catch (error) {
     console.error('[BCRA Monetarias] Error en catálogo:', error.message);
@@ -387,8 +438,13 @@ app.get('/api/monetarias/:id', (req, res, next) => {
 }, cacheMiddleware('HISTORICAL_SERIES'), async (req, res, next) => {
   const { id } = req.params;
   try {
+    const upstreamParams = { ...req.query };
+    if (upstreamParams.limit === undefined || upstreamParams.limit === '') {
+      upstreamParams.limit = 3000;
+    }
+
     const response = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/${id}`, {
-      params: req.query,
+      params: upstreamParams,
       timeout: httpClient.TIMEOUTS.HEAVY_SERIES
     });
 
@@ -414,16 +470,59 @@ app.get('/api/monetarias/:id', (req, res, next) => {
   }
 });
 
-// Diccionario metodológico del BCRA (TTL: 24h)
+// Diccionario metodológico completo del BCRA (TTL: 24h)
 app.get('/api/metodologia', cacheMiddleware('CATALOG'), async (req, res, next) => {
   try {
-    const response = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Metodologia`, {
-      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
-    });
-    res.json(response.data);
+    const data = await bcraCatalogService.getFullMetodologiaCatalog();
+    res.json(data);
   } catch (error) {
     console.error('[BCRA Monetarias] Error en metodología:', error.message);
     const { status, body } = formatUpstreamError(error, 'Error al obtener la metodología del BCRA');
+    res.status(status).json(body);
+  }
+});
+
+// Nota metodológica individual bajo demanda (TTL: 24h, 404 normalizado a 200 found: false)
+app.get('/api/metodologia/:id', (req, res, next) => {
+  const rawSubpath = (req.originalUrl || req.url || '').split('?')[0];
+  const rawId = String(req.params.id || '');
+  if (hasDangerousPathTokens(rawSubpath) || hasDangerousPathTokens(rawId) || !/^\d{1,10}$/.test(rawId)) {
+    return res.status(400).json({
+      error: true,
+      status: 400,
+      message: 'Identificador de metodología inválido.',
+      path: req.originalUrl
+    });
+  }
+  next();
+}, cacheMiddleware('CATALOG'), async (req, res) => {
+  const { id } = req.params;
+  try {
+    const response = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Metodologia/${id}`, {
+      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
+    });
+    const results = Array.isArray(response.data?.results) ? response.data.results : [];
+    res.json({
+      status: 200,
+      results: results.map((item) => ({
+        ...item,
+        detalle: bcraCatalogService.fixMojibake(item?.detalle || item?.descripcion || '')
+      })),
+      found: results.length > 0
+    });
+  } catch (error) {
+    const httpStatus = error.response?.status;
+    const bodyStatus = error.response?.data?.status;
+    const msgStr = JSON.stringify(error.response?.data || '');
+    if (httpStatus === 404 || bodyStatus === 404 || (httpStatus === 400 && /no se encontr/i.test(msgStr))) {
+      return res.status(200).json({
+        status: 200,
+        results: [],
+        found: false
+      });
+    }
+    console.error(`[BCRA Monetarias] Error en metodología ${id}:`, error.message);
+    const { status, body } = formatUpstreamError(error, `Error al obtener la metodología de la variable ${id} del BCRA`);
     res.status(status).json(body);
   }
 });
@@ -523,7 +622,7 @@ app.get('/api/mercado/live/:tipo', (req, res, next) => {
   }
   req.params.tipo = cleanTipo;
   next();
-}, cacheMiddleware('LIVE_MARKET'), async (req, res, next) => {
+}, cacheMiddleware('LIVE_MARKET', { staleWhileRevalidate: true, staleTtlSeconds: 120 }), async (req, res, next) => {
   const { tipo } = req.params;
   try {
     const response = await httpClient.get(`${DATA912_BASE}/${tipo}`, {
@@ -555,8 +654,8 @@ function isHealthyBymaBondsPanel(bymaData) {
   );
 }
 
-// Panel de bonos públicos con fallback persistente fuera de horario bursátil (TTL: 60s)
-app.get('/api/byma/panel/public-bonds', cacheMiddleware(60), async (req, res, next) => {
+// Panel de bonos públicos con fallback persistente fuera de horario bursátil (TTL: 60s, SWR: 300s)
+app.get('/api/byma/panel/public-bonds', cacheMiddleware(60, { staleWhileRevalidate: true, staleTtlSeconds: 300 }), async (req, res, next) => {
   try {
     const response = await httpClient.post(
       `${BYMA_BASE}/public-bonds`,
@@ -776,16 +875,18 @@ app.get('/api/byma/historico/:symbol', validateBymaSymbol, cacheMiddleware(60), 
   }
 });
 
-// Indicadores macro y de mercado de bonos (Riesgo País, Dólar MEP implícito y spreads) (TTL: 60s)
-app.get('/api/byma/indicadores', cacheMiddleware(60), async (req, res, next) => {
+// Indicadores macro y de mercado de bonos (Riesgo País, Dólar MEP implícito y spreads) (TTL: 60s, SWR: 300s)
+app.get('/api/byma/indicadores', cacheMiddleware(60, { staleWhileRevalidate: true, staleTtlSeconds: 300 }), async (req, res, next) => {
   try {
-    let riesgoPais = { valor: 490, fecha: new Date().toISOString().split('T')[0], var: 0 };
+    const cachedRiesgoPais = cacheService.get(BYMA_FALLBACK_RIESGO_PAIS_KEY);
+    let riesgoPais = cachedRiesgoPais || { valor: 490, fecha: new Date().toISOString().split('T')[0], var: 0 };
     try {
       const rpRes = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/ultimo`, {
         timeout: httpClient.TIMEOUTS.LIVE_MARKET
       });
       if (rpRes.data && rpRes.data.valor) {
         riesgoPais = rpRes.data;
+        cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, rpRes.data, cacheService.TTL.FALLBACK_PERSISTENT);
       }
     } catch (e) {
       console.warn('[Indicadores Bonos] Error consultando Riesgo País:', e.message);
@@ -793,10 +894,10 @@ app.get('/api/byma/indicadores', cacheMiddleware(60), async (req, res, next) => 
 
     const panel = getFallbackBondsPanel();
     const bonds = panel?.data || [];
-    const al30 = bonds.find(b => b.symbol === 'AL30');
-    const al30d = bonds.find(b => b.symbol === 'AL30D');
-    const gd30 = bonds.find(b => b.symbol === 'GD30');
-    const gd30d = bonds.find(b => b.symbol === 'GD30D');
+    const al30 = bonds.find(b => b.symbol === 'AL30') || findFallbackBond('AL30');
+    const al30d = bonds.find(b => b.symbol === 'AL30D') || findFallbackBond('AL30D');
+    const gd30 = bonds.find(b => b.symbol === 'GD30') || findFallbackBond('GD30');
+    const gd30d = bonds.find(b => b.symbol === 'GD30D') || findFallbackBond('GD30D');
 
     const mepAl30 = (al30 && al30d && al30d.trade > 0) ? (al30.trade / al30d.trade) : 1525.39;
     const mepGd30 = (gd30 && gd30d && gd30d.trade > 0) ? (gd30.trade / gd30d.trade) : 1523.41;
@@ -811,8 +912,9 @@ app.get('/api/byma/indicadores', cacheMiddleware(60), async (req, res, next) => 
     });
   } catch (error) {
     console.warn('[Indicadores Bonos] Error general:', error.message);
+    const cachedRiesgoPais = cacheService.get(BYMA_FALLBACK_RIESGO_PAIS_KEY);
     res.json({
-      riesgoPais: { valor: 490, fecha: new Date().toISOString().split('T')[0] },
+      riesgoPais: cachedRiesgoPais || { valor: 490, fecha: new Date().toISOString().split('T')[0] },
       mepAl30: 1525.39,
       mepGd30: 1523.41,
       spreadCanje: 0.13,
@@ -1289,6 +1391,118 @@ app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY'), asyn
   });
 });
 
+// Tarjetas de Crédito normalizadas desde BCRA Transparencia v1.0 (TTL: 30m, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/transparencia/tarjetas', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+  try {
+    const response = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/TarjetasCredito`, {
+      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
+    }, { retries: 0 });
+    const rows = Array.isArray(response.data?.results) ? response.data.results : (Array.isArray(response.data) ? response.data : []);
+    if (rows.length > 0) {
+      const normalized = schemaValidator.normalizeBcraTarjetas(rows);
+      const payload = {
+        status: 200,
+        totalEntidades: normalized.totalEntidades,
+        totalProductos: normalized.totalProductos,
+        results: normalized.results,
+        isFallback: false,
+        timestamp: new Date().toISOString()
+      };
+      cacheService.set(TRANSPARENCIA_TARJETAS_FALLBACK_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+      return res.json(payload);
+    }
+  } catch (error) {
+    console.warn('[Transparencia Tarjetas] Error consultando BCRA:', error.message);
+  }
+
+  const snap = cacheService.get(TRANSPARENCIA_TARJETAS_FALLBACK_KEY);
+  if (snap) {
+    return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+  }
+  return res.json({
+    status: 200,
+    totalEntidades: 0,
+    totalProductos: 0,
+    results: [],
+    isFallback: true,
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Préstamos Prendarios normalizados desde BCRA Transparencia v1.0 (TTL: 30m, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/transparencia/prendarios', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+  try {
+    const response = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/Prestamos/Prendarios`, {
+      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
+    }, { retries: 0 });
+    const rows = Array.isArray(response.data?.results) ? response.data.results : (Array.isArray(response.data) ? response.data : []);
+    if (rows.length > 0) {
+      const normalized = schemaValidator.normalizeBcraPrendarios(rows);
+      const payload = {
+        status: 200,
+        totalEntidades: normalized.totalEntidades,
+        totalLineas: normalized.totalLineas,
+        results: normalized.results,
+        isFallback: false,
+        timestamp: new Date().toISOString()
+      };
+      cacheService.set(TRANSPARENCIA_PRENDARIOS_FALLBACK_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+      return res.json(payload);
+    }
+  } catch (error) {
+    console.warn('[Transparencia Prendarios] Error consultando BCRA:', error.message);
+  }
+
+  const snap = cacheService.get(TRANSPARENCIA_PRENDARIOS_FALLBACK_KEY);
+  if (snap) {
+    return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+  }
+  return res.json({
+    status: 200,
+    totalEntidades: 0,
+    totalLineas: 0,
+    results: [],
+    isFallback: true,
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Cajas de Ahorro normalizadas desde BCRA Transparencia v1.0 (TTL: 30m, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/transparencia/cajas-ahorro', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+  try {
+    const response = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/CajasAhorros`, {
+      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
+    }, { retries: 0 });
+    const rows = Array.isArray(response.data?.results) ? response.data.results : (Array.isArray(response.data) ? response.data : []);
+    if (rows.length > 0) {
+      const normalized = schemaValidator.normalizeBcraCajasAhorro(rows);
+      const payload = {
+        status: 200,
+        totalEntidades: normalized.totalEntidades,
+        results: normalized.results,
+        isFallback: false,
+        timestamp: new Date().toISOString()
+      };
+      cacheService.set(TRANSPARENCIA_CAJAS_FALLBACK_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+      return res.json(payload);
+    }
+  } catch (error) {
+    console.warn('[Transparencia Cajas de Ahorro] Error consultando BCRA:', error.message);
+  }
+
+  const snap = cacheService.get(TRANSPARENCIA_CAJAS_FALLBACK_KEY);
+  if (snap) {
+    return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+  }
+  return res.json({
+    status: 200,
+    totalEntidades: 0,
+    results: [],
+    isFallback: true,
+    timestamp: new Date().toISOString()
+  });
+});
+
 function validateBcraDeudoresIdentifier(req, res, next) {
   const pathParts = req.path.split('/').filter(Boolean);
   const rawIdentifier = pathParts[pathParts.length - 1] || '';
@@ -1556,8 +1770,8 @@ function computeLiquidMedianFromData912(rows) {
   return Number(med.toFixed(2));
 }
 
-// Snapshot consolidado de cotizaciones en tiempo real (TTL: 15s, bypass con ?nocache=true)
-app.get('/api/mercado/cotizaciones-live', cacheMiddleware(15), async (req, res) => {
+// Snapshot consolidado de cotizaciones en tiempo real (TTL: 15s, SWR: 120s, bypass con ?nocache=true)
+app.get('/api/mercado/cotizaciones-live', cacheMiddleware(15, { staleWhileRevalidate: true, staleTtlSeconds: 120 }), async (req, res) => {
   try {
     const [
       dolarApiDolaresRes,
@@ -1705,7 +1919,7 @@ app.get('/api/mercado/cotizaciones-live', cacheMiddleware(15), async (req, res) 
 });
 
 // Panel consolidado de Plazos Fijos actuales (33 bancos TNA Clientes/No Clientes + UVA Precancelable + Referencias BCRA)
-app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 1800 }), async (req, res) => {
   try {
     const [argPfRes, argPrecRes, bcra12Res, bcra7Res, bcra44Res] = await Promise.allSettled([
       httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/plazoFijo`, { timeout: 6000 }, { retries: 0 }),

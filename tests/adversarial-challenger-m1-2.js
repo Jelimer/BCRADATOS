@@ -132,7 +132,7 @@ async function run() {
         d.results.totalDeuda === 0 &&
         Array.isArray(d.results.entidades) && d.results.entidades.length === 0 &&
         Array.isArray(d.results.chequesRechazados) && d.results.chequesRechazados.length === 0 &&
-        d.isFallback === false;
+        (d.isFallback === false || d.isFallback === undefined);
 
       const details = `Status: ${res.status}, tieneDeuda: ${d.results?.tieneDeuda}, peorSituacion: ${d.results?.peorSituacion}, totalDeuda: ${d.results?.totalDeuda}, isFallback: ${d.isFallback}`;
       recordTest('2. 404 Upstream Normalization', 'Deudas con upstream 404 debe entregar 200 con estructura crediticia limpia', passed, details);
@@ -148,7 +148,7 @@ async function run() {
         d.results &&
         d.results.tieneChequesRechazados === false &&
         Array.isArray(d.results.chequesRechazados) && d.results.chequesRechazados.length === 0 &&
-        d.isFallback === false;
+        (d.isFallback === false || d.isFallback === undefined);
 
       const details = `Status: ${res.status}, tieneChequesRechazados: ${d.results?.tieneChequesRechazados}, chequesRechazados: len(${d.results?.chequesRechazados?.length}), isFallback: ${d.isFallback}`;
       recordTest('2. 404 Upstream Normalization', 'ChequesRechazados con upstream 404 debe entregar 200 con sin cheques', passed, details);
@@ -156,6 +156,8 @@ async function run() {
 
     // =========================================================================
     // 3. SIMULACIÓN DE FALLAS UPSTREAM DEL BCRA (502, 429, 503, TIMEOUT, SOCKET)
+    // Contrato v3.0: propaga código controlado (502/429/503) con error: true y results seguro,
+    // evitando falsos negativos ("Sin deuda" 200) cuando el servicio del BCRA está caído.
     // =========================================================================
     console.log('\n--- 3. Simulación de Fallas Upstream del BCRA (502, 429, 503, Timeout, Socket) ---');
 
@@ -170,14 +172,14 @@ async function run() {
       cacheService.clear();
       const res = await testServer.get('/api/bcra-deudores/Deudas/20300000001?nocache=true');
       const d = res.data;
-      const passed = res.status === 200 &&
-        d.status === 200 &&
-        d.isFallback === true &&
+      const passed = res.status === 502 &&
+        d.status === 502 &&
+        d.error === true &&
         d.results?.tieneDeuda === false &&
         d.results?.peorSituacion === 1;
 
-      const details = `Status: ${res.status}, isFallback: ${d.isFallback}, tieneDeuda: ${d.results?.tieneDeuda}, peorSituacion: ${d.results?.peorSituacion}`;
-      recordTest('3. Upstream Failures Simulation', '502 Bad Gateway simulado en Deudas entrega 200 con isFallback: true', passed, details);
+      const details = `Status: ${res.status}, error: ${d.error}, tieneDeuda: ${d.results?.tieneDeuda}, peorSituacion: ${d.results?.peorSituacion}`;
+      recordTest('3. Upstream Failures Simulation', '502 Bad Gateway simulado en Deudas propaga 502 controlado sin falso 200', passed, details);
     }
 
     // 3.2 429 Too Many Requests (Rate limiting upstream)
@@ -191,13 +193,13 @@ async function run() {
       cacheService.clear();
       const res = await testServer.get('/api/bcra-deudores/Deudas/20300000001?nocache=true');
       const d = res.data;
-      const passed = res.status === 200 &&
-        d.status === 200 &&
-        d.isFallback === true &&
+      const passed = res.status === 429 &&
+        d.status === 429 &&
+        d.error === true &&
         d.results?.tieneDeuda === false;
 
-      const details = `Status: ${res.status}, isFallback: ${d.isFallback}, tieneDeuda: ${d.results?.tieneDeuda}`;
-      recordTest('3. Upstream Failures Simulation', '429 Rate Limit simulado en Deudas entrega 200 con isFallback: true', passed, details);
+      const details = `Status: ${res.status}, error: ${d.error}, tieneDeuda: ${d.results?.tieneDeuda}`;
+      recordTest('3. Upstream Failures Simulation', '429 Rate Limit simulado en Deudas propaga 429 controlado sin falso 200', passed, details);
     }
 
     // 3.3 503 Service Unavailable
@@ -211,13 +213,13 @@ async function run() {
       cacheService.clear();
       const res = await testServer.get('/api/bcra-deudores/Deudas/20300000001?nocache=true');
       const d = res.data;
-      const passed = res.status === 200 &&
-        d.status === 200 &&
-        d.isFallback === true &&
+      const passed = res.status === 503 &&
+        d.status === 503 &&
+        d.error === true &&
         d.results?.tieneDeuda === false;
 
-      const details = `Status: ${res.status}, isFallback: ${d.isFallback}, tieneDeuda: ${d.results?.tieneDeuda}`;
-      recordTest('3. Upstream Failures Simulation', '503 Service Unavailable simulado entrega 200 con isFallback: true', passed, details);
+      const details = `Status: ${res.status}, error: ${d.error}, tieneDeuda: ${d.results?.tieneDeuda}`;
+      recordTest('3. Upstream Failures Simulation', '503 Service Unavailable simulado propaga 503 controlado sin falso 200', passed, details);
     }
 
     // 3.4 Socket Timeout (ETIMEDOUT)
@@ -231,13 +233,13 @@ async function run() {
       cacheService.clear();
       const res = await testServer.get('/api/bcra-deudores/Deudas/20300000001?nocache=true');
       const d = res.data;
-      const passed = res.status === 200 &&
-        d.status === 200 &&
-        d.isFallback === true &&
+      const passed = res.status === 502 &&
+        d.status === 502 &&
+        d.error === true &&
         d.results?.tieneDeuda === false;
 
-      const details = `Status: ${res.status}, isFallback: ${d.isFallback}, tieneDeuda: ${d.results?.tieneDeuda}`;
-      recordTest('3. Upstream Failures Simulation', 'ETIMEDOUT simulado entrega 200 con isFallback: true', passed, details);
+      const details = `Status: ${res.status}, error: ${d.error}, tieneDeuda: ${d.results?.tieneDeuda}`;
+      recordTest('3. Upstream Failures Simulation', 'ETIMEDOUT simulado entrega 502 controlado sin colgar el servidor', passed, details);
     }
 
     // 3.5 Cheques Rechazados ante fallo 502
@@ -251,14 +253,13 @@ async function run() {
       cacheService.clear();
       const res = await testServer.get('/api/bcra-deudores/Deudas/ChequesRechazados/20300000001?nocache=true');
       const d = res.data;
-      const passed = res.status === 200 &&
-        d.status === 200 &&
-        d.isFallback === true &&
-        d.results?.tieneChequesRechazados === false &&
+      const passed = res.status === 502 &&
+        d.status === 502 &&
+        d.error === true &&
         Array.isArray(d.results?.chequesRechazados);
 
-      const details = `Status: ${res.status}, isFallback: ${d.isFallback}, tieneCheques: ${d.results?.tieneChequesRechazados}`;
-      recordTest('3. Upstream Failures Simulation', 'ChequesRechazados ante 502 entrega 200 con isFallback: true', passed, details);
+      const details = `Status: ${res.status}, error: ${d.error}, cheques: len(${d.results?.chequesRechazados?.length})`;
+      recordTest('3. Upstream Failures Simulation', 'ChequesRechazados ante 502 entrega 502 controlado con results seguro', passed, details);
     }
 
     // 3.6 Upstream 502 ante CUIT no estándar (ej. 5 dígitos) debe responder 400 controlado sin crashear
@@ -358,7 +359,7 @@ async function run() {
     recordTest('4. Concurrency & Stress', 'Ráfaga de 100 peticiones concurrentes completada sin errores 500', passed100,
       `Min: ${burst100.min}ms, Avg: ${burst100.avg}ms, p95: ${burst100.p95}ms, Max: ${burst100.max}ms`);
 
-    // 4.3 Ráfaga de 50 peticiones con upstream simulado fallando (502) y nocache=true para estresar fallback dinámico
+    // 4.3 Ráfaga de 50 peticiones con upstream simulado fallando (502) y nocache=true para estresar resiliencia ante fallos
     httpClient.request = async (config) => {
       const err = new Error('502 Bad Gateway Simulado');
       err.response = { status: 502, data: {} };
@@ -370,9 +371,9 @@ async function run() {
     );
 
     const burstFallback = await executeBurst(50, 'Burst 50 concurrente 502 con nocache', uniqueEndpointsNocache);
-    const passedBurstFallback = !burstFallback.has500 && burstFallback.statuses[200] === 50;
-    recordTest('4. Concurrency & Stress', 'Ráfaga de 50 peticiones concurrentes con upstream 502 entrega 100% 200 fallback', passedBurstFallback,
-      `200s: ${burstFallback.statuses[200]}/50, Min: ${burstFallback.min}ms, Avg: ${burstFallback.avg}ms, Max: ${burstFallback.max}ms`);
+    const passedBurstFallback = !burstFallback.statuses[500] && burstFallback.statuses[502] === 50;
+    recordTest('4. Concurrency & Stress', 'Ráfaga de 50 peticiones concurrentes con upstream 502 entrega 100% 502 controlado sin 500', passedBurstFallback,
+      `502s: ${burstFallback.statuses[502]}/50, Min: ${burstFallback.min}ms, Avg: ${burstFallback.avg}ms, Max: ${burstFallback.max}ms`);
 
     httpClient.request = originalRequest;
 

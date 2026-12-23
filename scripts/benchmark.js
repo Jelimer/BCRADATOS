@@ -850,7 +850,11 @@ function printComparison(baseline, current) {
     ['browserCDP.initialLoad.loadMs', b.browserCDP?.initialLoad?.loadEventMs, c.browserCDP?.initialLoad?.loadEventMs, 'ms'],
     ['browserCDP.reload.localBytes', b.browserCDP?.reload?.localTransferredBytes, c.browserCDP?.reload?.localTransferredBytes, 'B'],
     ['browserCDP.reload.status304Count', b.browserCDP?.reload?.status304Count, c.browserCDP?.reload?.status304Count, 'count'],
-    ['browserCDP.tabSwitch.avgMs', b.browserCDP?.tabSwitchLatencyMs?.avgMs, c.browserCDP?.tabSwitchLatencyMs?.avgMs, 'ms']
+    ['browserCDP.tabSwitch.avgMs', b.browserCDP?.tabSwitchLatencyMs?.avgMs, c.browserCDP?.tabSwitchLatencyMs?.avgMs, 'ms'],
+    ['browserCDP.tabSwitch.hipotecariosMs', b.browserCDP?.tabSwitchLatencyMs?.hipotecarios, c.browserCDP?.tabSwitchLatencyMs?.hipotecarios, 'ms'],
+    ['phaseF.catalog4037.warmP95Ms', b.phaseF?.catalog4037?.warmP95Ms ?? 'N/A', c.phaseF?.catalog4037?.warmP95Ms ?? 'N/A', 'ms'],
+    ['phaseF.swrStale.p95Ms', b.phaseF?.swrStaleResponse?.p95Ms ?? 'N/A', c.phaseF?.swrStaleResponse?.p95Ms ?? 'N/A', 'ms'],
+    ['phaseF.heavyPayload.warmP95Ms', b.phaseF?.heavyPayloadWarmHit?.warmP95Ms ?? 'N/A', c.phaseF?.heavyPayloadWarmHit?.warmP95Ms ?? 'N/A', 'ms']
   ];
 
   console.log('\n=== BENCHMARK COMPARISON (BASELINE vs CURRENT) ===');
@@ -864,6 +868,165 @@ function printComparison(baseline, current) {
   }
 }
 
+// ============================================================================
+// Phase F: Catalog 4,037, SWR Stale Response, Heavy Payload Warm HIT & Comparador Filter
+// ============================================================================
+async function measurePhaseF(baseUrl, cacheService) {
+  const httpClient = require(path.join(ROOT_DIR, 'services', 'httpClient'));
+  const origGet = httpClient.get;
+  const origRequest = httpClient.request;
+
+  try {
+    // F1: 4,037-variable catalog cold + warm HIT
+    cacheService.clear();
+    const mockCatalog4037 = Array.from({ length: 4037 }, (_, i) => ({
+      idVariable: i + 1,
+      descripcion: `Variable Monetaria ${i + 1}`,
+      categoria: `Categoria ${(i % 13) + 1}`,
+      tipoSerie: 'Diaria',
+      periodicidad: 'D',
+      unidadExpresion: 'En millones de pesos',
+      moneda: 'ARS',
+      primerFechaInformada: '2010-01-01',
+      ultFechaInformada: '2026-12-22',
+      ultValorInformado: 1000 + i
+    }));
+
+    httpClient.get = async (url) => {
+      if (String(url).includes('/estadisticas/v4.0/monetarias')) {
+        return {
+          status: 200,
+          data: {
+            status: 200,
+            metadata: { resultset: { count: 4037, offset: 0, limit: 5000 } },
+            results: mockCatalog4037
+          }
+        };
+      }
+      if (String(url).includes('dolarapi.com/v1/dolares')) {
+        await new Promise((r) => setTimeout(r, 150));
+        return { status: 200, data: [{ casa: 'oficial', compra: 1500, venta: 1550 }] };
+      }
+      throw new Error('Mock skip');
+    };
+
+    const catCold = await httpGetRaw(`${baseUrl}/api/monetarias`, { 'Accept-Encoding': 'gzip' });
+    const catWarmLatencies = [];
+    for (let i = 0; i < 10; i++) {
+      const r = await httpGetRaw(`${baseUrl}/api/monetarias`, { 'Accept-Encoding': 'gzip' });
+      catWarmLatencies.push(r.latencyMs);
+    }
+    const catStats = summarizeMs(catWarmLatencies);
+
+    // F2: SWR Stale Response latency
+    const liveWarm = await httpGetRaw(`${baseUrl}/api/mercado/cotizaciones-live`, { 'Accept-Encoding': 'gzip' });
+    const swrLatencies = [];
+    const liveKey = 'GET:/api/mercado/cotizaciones-live';
+    for (let i = 0; i < 5; i++) {
+      const entry = cacheService.store.get(liveKey);
+      if (entry) entry.expiresAt = Date.now() - 1000;
+      const rStale = await httpGetRaw(`${baseUrl}/api/mercado/cotizaciones-live`, { 'Accept-Encoding': 'gzip' });
+      swrLatencies.push(rStale.latencyMs);
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    const swrStats = summarizeMs(swrLatencies);
+
+    // F3: Heavy payload (~1.5MB Prestamos/Personales) warm HIT p95
+    const heavyRows = Array.from({ length: 1800 }, (_, i) => ({
+      codigoEntidad: (i % 60) + 1,
+      descripcionEntidad: `Banco Entidad Financiera S.A. ${i + 1}`,
+      denominacion: `Préstamo Personal Línea ${i + 1} con tasa fija y destino libre`,
+      tasaEfectivaAnualMaxima: 65.5,
+      costoFinancieroEfectivoTotalMaximo: 88.2,
+      plazoMaximoOtorgable: 72,
+      montoMaximoOtorgable: 50000000,
+      beneficiario: 'Clientes con acreditación de haberes',
+      fechaInformacion: '2026-12-20'
+    }));
+    httpClient.request = async (config) => {
+      if (String(config?.url || '').includes('/Prestamos/Personales')) {
+        return { status: 200, data: { status: 200, results: heavyRows } };
+      }
+      return origRequest.call(httpClient, config);
+    };
+
+    const heavyCold = await httpGetRaw(`${baseUrl}/api/bcra-transparencia/Prestamos/Personales`, { 'Accept-Encoding': 'gzip' });
+    const heavyWarmLatencies = [];
+    for (let i = 0; i < 10; i++) {
+      const r = await httpGetRaw(`${baseUrl}/api/bcra-transparencia/Prestamos/Personales`, { 'Accept-Encoding': 'gzip' });
+      heavyWarmLatencies.push(r.latencyMs);
+    }
+    const heavyStats = summarizeMs(heavyWarmLatencies);
+
+    // F4: Comparador table-filter + Intl.NumberFormat microbenchmark (500 rows)
+    const rows500 = Array.from({ length: 500 }, (_, i) => ({
+      entidad: `Banco ${i % 40}`,
+      nombre: `Tarjeta Gold ${i}`,
+      comisionMantenimiento: 1000 + (i * 37) % 15000,
+      teaFinanciacion: 60 + (i % 35)
+    }));
+    const cachedFmt = new Intl.NumberFormat('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const uncachedSamples = [];
+    const cachedSamples = [];
+    for (let it = 0; it < 20; it++) {
+      const t0 = performance.now();
+      rows500
+        .filter((r) => r.entidad.includes('1'))
+        .sort((a, b) => a.comisionMantenimiento - b.comisionMantenimiento)
+        .map((r) => new Intl.NumberFormat('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(r.comisionMantenimiento));
+      uncachedSamples.push(performance.now() - t0);
+
+      const t1 = performance.now();
+      rows500
+        .filter((r) => r.entidad.includes('1'))
+        .sort((a, b) => a.comisionMantenimiento - b.comisionMantenimiento)
+        .map((r) => cachedFmt.format(r.comisionMantenimiento));
+      cachedSamples.push(performance.now() - t1);
+    }
+    const uncachedStats = summarizeMs(uncachedSamples);
+    const cachedStats = summarizeMs(cachedSamples);
+
+    return {
+      catalog4037: {
+        status: catCold.status,
+        coldMs: catCold.latencyMs,
+        rawBytes: catCold.rawBytes,
+        gzipBytes: catCold.wireBytes,
+        warmAvgMs: catStats.avgMs,
+        warmP50Ms: catStats.p50Ms,
+        warmP95Ms: catStats.p95Ms
+      },
+      swrStaleResponse: {
+        initialStatus: liveWarm.status,
+        samples: swrLatencies.length,
+        avgMs: swrStats.avgMs,
+        p50Ms: swrStats.p50Ms,
+        p95Ms: swrStats.p95Ms
+      },
+      heavyPayloadWarmHit: {
+        status: heavyCold.status,
+        coldMs: heavyCold.latencyMs,
+        rawBytes: heavyCold.rawBytes,
+        gzipBytes: heavyCold.wireBytes,
+        warmAvgMs: heavyStats.avgMs,
+        warmP50Ms: heavyStats.p50Ms,
+        warmP95Ms: heavyStats.p95Ms
+      },
+      comparadorFilterMicrobench: {
+        rows: 500,
+        iterations: 20,
+        uncachedIntlAvgMs: uncachedStats.avgMs,
+        cachedIntlAvgMs: cachedStats.avgMs,
+        cachedIntlP95Ms: cachedStats.p95Ms
+      }
+    };
+  } finally {
+    httpClient.get = origGet;
+    httpClient.request = origRequest;
+    cacheService.clear();
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
@@ -873,7 +1036,7 @@ async function main() {
   console.log('[Benchmark] Phase B: Measuring concurrent burst (10 parallel GETs)...');
   const concurrentBurst = await measureConcurrentBurst(10, 120);
 
-  // Boot ephemeral server for Phases C, D, E2
+  // Boot ephemeral server for Phases C, D, E2, F
   const app = require(path.join(ROOT_DIR, 'server'));
   const { cacheService } = require(path.join(ROOT_DIR, 'services', 'cacheService'));
   const server = http.createServer(app);
@@ -885,6 +1048,7 @@ async function main() {
   let staticRevalidation;
   let frontendMicrobenchmarks;
   let browserCDP;
+  let phaseF;
 
   try {
     console.log('[Benchmark] Phase C: Measuring BYMA degraded flow...');
@@ -898,6 +1062,9 @@ async function main() {
 
     console.log('[Benchmark] Phase E2: Running Chrome Headless CDP measurements...');
     browserCDP = await measureBrowserCDP(baseUrl);
+
+    console.log('[Benchmark] Phase F: Measuring 4,037 catalog, SWR, heavy payload HIT & comparador filter...');
+    phaseF = await measurePhaseF(baseUrl, cacheService);
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
@@ -920,7 +1087,8 @@ async function main() {
       bymaDegradedFlow,
       staticRevalidation,
       frontendMicrobenchmarks,
-      browserCDP
+      browserCDP,
+      phaseF
     }
   };
 

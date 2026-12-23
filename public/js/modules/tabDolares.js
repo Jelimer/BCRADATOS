@@ -6,9 +6,9 @@
  * gráfico reactivo multivariable, tabla paginada y exportación a CSV.
  */
 
-import { fetchCotizacionesLive, fetchMercadoLive, fetchDolarBlueLive, fetchDivisasCambiarias, fetchBcraHistorical, fetchBymaHistorical, fetchDolarBlueHistorical, fetchDolarMepHistorical, fetchDolarOficialHistorical, fetchCriptoYaDolar } from './api.js';
+import { fetchCotizacionesLive, fetchMercadoLive, fetchDolarBlueLive, fetchDivisasCambiarias, fetchBcraDivisas, fetchBcraDivisaHistorico, fetchBcraHistorical, fetchBymaHistorical, fetchDolarBlueHistorical, fetchDolarMepHistorical, fetchDolarOficialHistorical, fetchCriptoYaDolar } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatDate, downloadBlob, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { formatValue, formatDate, downloadBlob, escapeHtml, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
 import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 import { tabCripto } from './tabCripto.js';
@@ -168,6 +168,19 @@ export const tabDolares = {
         const btnNext = document.getElementById('btnNextDolaresPage');
         if (btnPrev) btnPrev.addEventListener('click', () => this.changeTablePage(-1));
         if (btnNext) btnNext.addEventListener('click', () => this.changeTablePage(1));
+
+        // Panel bajo demanda de Divisas Internacionales BCRA (Cambiarias v1.0)
+        const btnLoadDivisas = document.getElementById('btnLoadBcraDivisas');
+        const selDivisa = document.getElementById('bcraDivisaSelect');
+        if (btnLoadDivisas) {
+          btnLoadDivisas.addEventListener('click', () => this.loadBcraDivisasCatalog());
+        }
+        if (selDivisa) {
+          selDivisa.addEventListener('change', (e) => {
+            const code = e?.target?.value || '';
+            if (code) this.loadBcraDivisaHistory(code);
+          });
+        }
 
         this._listenersBound = true;
       }
@@ -1229,5 +1242,139 @@ export const tabDolares = {
     });
 
     downloadBlob(csvContent, `mercado_cambios_${dates[0]}_a_${dates[dates.length - 1]}.csv`, 'text/csv;charset=utf-8;');
+  },
+
+  async loadBcraDivisasCatalog() {
+    const btnLoad = document.getElementById('btnLoadBcraDivisas');
+    const selectEl = document.getElementById('bcraDivisaSelect');
+    const statusEl = document.getElementById('bcraDivisaStatus');
+    if (btnLoad) btnLoad.disabled = true;
+    if (statusEl) statusEl.textContent = 'Consultando catálogo oficial de divisas en BCRA...';
+
+    try {
+      let catalog = clientCache.get('bcra_divisas_maestro');
+      if (!catalog) {
+        const list = await fetchBcraDivisas();
+        catalog = Array.isArray(list) ? list : [];
+        if (catalog.length > 0) {
+          clientCache.set('bcra_divisas_maestro', catalog, 30 * 60 * 1000);
+        }
+      }
+
+      const filtered = catalog
+        .filter(item => item && (item.codigo || item.codigoMoneda) && String(item.codigo || item.codigoMoneda).toUpperCase() !== 'ARS')
+        .map(item => ({
+          codigo: String(item.codigo || item.codigoMoneda).toUpperCase(),
+          denominacion: String(item.denominacion || item.descripcion || item.codigo || item.codigoMoneda)
+        }))
+        .sort((a, b) => a.codigo.localeCompare(b.codigo, 'es'));
+
+      appState.dolares.divisasCatalog = filtered;
+
+      if (selectEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const frag = document.createDocumentFragment();
+        const defaultOpt = document.createElement('option');
+        defaultOpt.value = '';
+        defaultOpt.textContent = 'Seleccionar moneda...';
+        frag.appendChild(defaultOpt);
+        filtered.forEach(d => {
+          const opt = document.createElement('option');
+          opt.value = d.codigo;
+          opt.textContent = `${d.codigo} — ${d.denominacion}`;
+          frag.appendChild(opt);
+        });
+        selectEl.innerHTML = '';
+        selectEl.appendChild(frag);
+        selectEl.classList.remove('hidden');
+
+        const preferred = filtered.find(d => d.codigo === 'EUR') || filtered.find(d => d.codigo === 'USD') || filtered[0];
+        if (preferred) {
+          selectEl.value = preferred.codigo;
+          await this.loadBcraDivisaHistory(preferred.codigo);
+        } else if (statusEl) {
+          statusEl.textContent = 'No se encontraron divisas disponibles en el maestro del BCRA.';
+        }
+      }
+      if (btnLoad && filtered.length > 0) btnLoad.classList.add('hidden');
+    } catch (err) {
+      console.warn('[BCRA Divisas] Error cargando maestro de divisas:', err.message);
+      if (statusEl) statusEl.textContent = 'No se pudo cargar el maestro de divisas del BCRA en este momento.';
+      showToast('Error al consultar divisas del BCRA.', 'warning');
+    } finally {
+      if (btnLoad) btnLoad.disabled = false;
+    }
+  },
+
+  async loadBcraDivisaHistory(codMoneda) {
+    const code = String(codMoneda || '').trim().toUpperCase();
+    if (!code) return;
+    appState.dolares.selectedDivisa = code;
+
+    const statusEl = document.getElementById('bcraDivisaStatus');
+    const bodyEl = document.getElementById('bcraDivisaPanelBody');
+    const tbody = document.getElementById('bcraDivisaTableBody');
+    if (statusEl) statusEl.textContent = `Consultando últimos 30 registros de ${code}...`;
+
+    try {
+      const cacheKey = `bcra_divisa_hist_${code}`;
+      let rows = clientCache.get(cacheKey);
+      if (!rows) {
+        const res = await fetchBcraDivisaHistorico(code, 30);
+        const rawResults = res?.results;
+        const parsed = [];
+        const list = Array.isArray(rawResults) ? rawResults : (rawResults ? [rawResults] : []);
+        list.forEach(entry => {
+          const fecha = entry?.fecha || '';
+          const detalles = Array.isArray(entry?.detalle) ? entry.detalle : [];
+          const match = detalles.find(d => String(d?.codigoMoneda || '').toUpperCase() === code) || detalles[0];
+          if (fecha && match) {
+            parsed.push({
+              fecha,
+              moneda: match.descripcion || code,
+              codigo: match.codigoMoneda || code,
+              tipoPase: Number(match.tipoPase || 0),
+              tipoCotizacion: Number(match.tipoCotizacion || 0)
+            });
+          }
+        });
+        parsed.sort((a, b) => (a.fecha > b.fecha ? -1 : (a.fecha < b.fecha ? 1 : 0)));
+        rows = parsed;
+        if (rows.length > 0) {
+          clientCache.set(cacheKey, rows, 5 * 60 * 1000);
+        }
+      }
+
+      appState.dolares.divisaHistorico = rows;
+      if (bodyEl) bodyEl.classList.remove('hidden');
+
+      const latestEl = document.getElementById('bcraDivisaLatestVal');
+      const latestDateEl = document.getElementById('bcraDivisaLatestDate');
+
+      if (rows.length === 0) {
+        if (latestEl) latestEl.textContent = '-';
+        if (latestDateEl) latestDateEl.textContent = 'Sin datos disponibles';
+        if (tbody) tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">Sin cotizaciones históricas disponibles para esta moneda.</td></tr>';
+        if (statusEl) statusEl.textContent = `Sin registros recientes para ${code}.`;
+        return;
+      }
+
+      const latest = rows[0];
+      if (latestEl) latestEl.textContent = `$${formatValue(latest.tipoCotizacion)}`;
+      if (latestDateEl) latestDateEl.textContent = `${latest.codigo} • Al ${formatDate(latest.fecha)}`;
+      if (statusEl) statusEl.textContent = `Mostrando últimos ${rows.length} días hábiles para ${latest.moneda} (${latest.codigo}).`;
+
+      if (tbody) {
+        tbody.innerHTML = rows.map(r => `<tr>
+          <td>${escapeHtml(formatDate(r.fecha))}</td>
+          <td>${escapeHtml(r.moneda)} (${escapeHtml(r.codigo)})</td>
+          <td class="text-right text-muted">${r.tipoPase > 0 ? r.tipoPase.toFixed(4) : '-'}</td>
+          <td class="text-right font-semibold">$${formatValue(r.tipoCotizacion)}</td>
+        </tr>`).join('');
+      }
+    } catch (err) {
+      console.warn(`[BCRA Divisas] Error cargando histórico de ${code}:`, err.message);
+      if (statusEl) statusEl.textContent = `No se pudieron obtener cotizaciones históricas para ${code}.`;
+      showToast(`Error al consultar histórico de ${code}.`, 'warning');
+    }
   }
 };

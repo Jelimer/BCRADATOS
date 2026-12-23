@@ -45,10 +45,14 @@ export const tabIndec = {
         const btnIpc = document.getElementById('btnShowIpc');
         const btnEmae = document.getElementById('btnShowEmae');
         const btnSalarios = document.getElementById('btnShowSalarios');
+        const btnComercio = document.getElementById('btnShowComercio');
+        const btnCanastas = document.getElementById('btnShowCanastas');
 
         if (btnIpc) btnIpc.addEventListener('click', () => this.switchMetric('ipc'));
         if (btnEmae) btnEmae.addEventListener('click', () => this.switchMetric('emae'));
         if (btnSalarios) btnSalarios.addEventListener('click', () => this.switchMetric('salarios'));
+        if (btnComercio) btnComercio.addEventListener('click', () => this.switchMetric('comercio'));
+        if (btnCanastas) btnCanastas.addEventListener('click', () => this.switchMetric('canastas'));
 
         const btnDownload = document.getElementById('btnDownloadIndecChart');
         if (btnDownload) {
@@ -263,52 +267,112 @@ export const tabIndec = {
     }
 
     // 2. Filtrar por rango (UTC-safe)
-    let filtered = [...data];
+    const activeMetric = appState.indec.activeMetric;
+    const sourceSeries = activeMetric === 'comercio'
+      ? (appState.indec.comercioData || [])
+      : (activeMetric === 'canastas' ? (appState.indec.canastasData || []) : data);
+
+    let filtered = [...sourceSeries];
     if (appState.indec.days !== 'all' && appState.indec.days !== 'manual') {
       const targetStr = shiftIsoDateDays(getTodayIsoLocal(), -appState.indec.days);
-      filtered = data.filter(d => d.date >= targetStr);
-      if (filtered.length > 0) {
+      filtered = sourceSeries.filter(d => d.date >= targetStr);
+      if (filtered.length === 0 && sourceSeries.length > 0 && activeMetric !== 'ipc' && activeMetric !== 'emae' && activeMetric !== 'salarios') {
+        filtered = sourceSeries.slice(-24);
+      }
+      if (activeMetric !== 'comercio' && activeMetric !== 'canastas' && filtered.length > 0) {
         document.getElementById('indecStartDate').value = filtered[0].date;
         document.getElementById('indecEndDate').value = filtered[filtered.length - 1].date;
       }
     } else if (appState.indec.days === 'all') {
-      if (data.length > 0) {
+      if (activeMetric !== 'comercio' && activeMetric !== 'canastas' && data.length > 0) {
         document.getElementById('indecStartDate').value = data[0].date;
         document.getElementById('indecEndDate').value = data[data.length - 1].date;
       }
     } else if (appState.indec.days === 'manual') {
       const startStr = document.getElementById('indecStartDate').value;
       const endStr = document.getElementById('indecEndDate').value;
-      filtered = data.filter(d => d.date >= startStr && d.date <= endStr);
+      filtered = sourceSeries.filter(d => d.date >= startStr && d.date <= endStr);
     }
 
     // 3. Renderizar gráfico
     this.renderChart(filtered);
   },
 
+  async fetchExtraSeries(metricKey, ids) {
+    const cacheKey = `indec_extra_${metricKey}`;
+    const stateProp = metricKey === 'comercio' ? 'comercioData' : 'canastasData';
+    const cached = clientCache.get(cacheKey);
+    if (cached && cached.length > 0) {
+      appState.indec[stateProp] = cached;
+      if (appState.indec.activeMetric === metricKey) {
+        this.processAndRender();
+      }
+      return;
+    }
+
+    const loader = document.getElementById('loadingIndecOverlay');
+    if (loader) loader.classList.remove('hidden');
+
+    try {
+      const raw = await fetchIndecSeries(ids, 1000);
+      const fields = Array.isArray(raw?.meta) ? raw.meta.slice(1).map(m => m.field.id) : [];
+      const parsed = (Array.isArray(raw?.data) ? raw.data : [])
+        .map(row => {
+          const entry = { date: row[0] };
+          fields.forEach((fid, index) => {
+            const rawCell = row[index + 1];
+            let val = (rawCell === null || rawCell === undefined || rawCell === '') ? null : parseFloat(rawCell);
+            if (val !== null && isNaN(val)) val = null;
+            entry[fid] = val;
+          });
+          return entry;
+        })
+        .filter(e => e.date)
+        .sort((a, b) => (a.date < b.date ? -1 : (a.date > b.date ? 1 : 0)));
+
+      appState.indec[stateProp] = parsed;
+      if (parsed.length > 0) {
+        clientCache.set(cacheKey, parsed, 10 * 60 * 1000);
+      }
+      if (appState.indec.activeMetric === metricKey) {
+        this.processAndRender();
+      }
+    } catch (error) {
+      console.warn(`[INDEC] Error cargando serie ${metricKey}:`, error.message);
+      showToast(`No se pudieron cargar los datos de ${metricKey === 'comercio' ? 'Balanza Comercial' : 'SMVM y Canastas'}.`, 'warning');
+    } finally {
+      if (loader) loader.classList.add('hidden');
+    }
+  },
+
   switchMetric(metric) {
     appState.indec.activeMetric = metric;
 
-    const btnIpc = document.getElementById('btnShowIpc');
-    const btnEmae = document.getElementById('btnShowEmae');
-    const btnSalarios = document.getElementById('btnShowSalarios');
+    const btnMap = {
+      ipc: document.getElementById('btnShowIpc'),
+      emae: document.getElementById('btnShowEmae'),
+      salarios: document.getElementById('btnShowSalarios'),
+      comercio: document.getElementById('btnShowComercio'),
+      canastas: document.getElementById('btnShowCanastas')
+    };
 
-    btnIpc.className = 'btn btn-secondary btn-sm';
-    btnIpc.style.backgroundColor = '';
-    btnEmae.className = 'btn btn-secondary btn-sm';
-    btnEmae.style.backgroundColor = '';
-    btnSalarios.className = 'btn btn-secondary btn-sm';
-    btnSalarios.style.backgroundColor = '';
+    Object.entries(btnMap).forEach(([key, btn]) => {
+      if (!btn) return;
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.style.backgroundColor = '';
+      if (key === metric) {
+        btn.classList.add('active', 'btn-primary');
+        btn.style.backgroundColor = 'var(--theme-indec)';
+      }
+    });
 
-    if (metric === 'ipc') {
-      btnIpc.classList.add('active', 'btn-primary');
-      btnIpc.style.backgroundColor = 'var(--theme-indec)';
-    } else if (metric === 'emae') {
-      btnEmae.classList.add('active', 'btn-primary');
-      btnEmae.style.backgroundColor = 'var(--theme-indec)';
-    } else {
-      btnSalarios.classList.add('active', 'btn-primary');
-      btnSalarios.style.backgroundColor = 'var(--theme-indec)';
+    if (metric === 'comercio') {
+      this.fetchExtraSeries('comercio', '77.3_IET_0_A_25,78.3_IIT_0_A_25,79.3_ISCT_0_A_27');
+      return;
+    }
+    if (metric === 'canastas') {
+      this.fetchExtraSeries('canastas', '57.1_SMVMM_0_M_34,58.1_MP_0_M_13,444.1_CANASTA_BATAL_0_0_20_94,444.1_CANASTA_BARIA_0_0_26_47');
+      return;
     }
 
     this.processAndRender();
@@ -539,6 +603,105 @@ export const tabIndec = {
           maxIdx: maxIdxI,
           minIdx: minIdxI,
           formatLabel: val => (val !== null && val !== undefined && !isNaN(val)) ? val.toFixed(1) : '-'
+        }
+      ];
+    } else if (appState.indec.activeMetric === 'comercio') {
+      const expData = new Array(len);
+      const impData = new Array(len);
+      const saldoData = new Array(len);
+
+      for (let i = 0; i < len; i++) {
+        const d = chartData[i];
+        labels[i] = formatDate(d.date).slice(3);
+        expData[i] = d['77.3_IET_0_A_25'] ?? null;
+        impData[i] = d['78.3_IIT_0_A_25'] ?? null;
+        saldoData[i] = d['79.3_ISCT_0_A_27'] ?? null;
+      }
+
+      datasets = [
+        {
+          label: 'Exportaciones FOB (Mill. USD)',
+          data: expData,
+          borderColor: '#30d158',
+          backgroundColor: 'transparent',
+          tension: 0.15,
+          borderWidth: 2.5,
+          pointRadius: len > 80 ? 0 : 3
+        },
+        {
+          label: 'Importaciones CIF (Mill. USD)',
+          data: impData,
+          borderColor: '#f43f5e',
+          backgroundColor: 'transparent',
+          tension: 0.15,
+          borderWidth: 2.5,
+          pointRadius: len > 80 ? 0 : 3
+        },
+        {
+          label: 'Saldo Comercial (Mill. USD)',
+          data: saldoData,
+          type: 'bar',
+          borderColor: isDark ? '#ffd60a' : '#d97706',
+          backgroundColor: isDark ? 'rgba(255, 214, 10, 0.25)' : 'rgba(217, 119, 6, 0.25)',
+          borderWidth: 1.5
+        }
+      ];
+    } else if (appState.indec.activeMetric === 'canastas') {
+      const smvmData = new Array(len);
+      const haberData = new Array(len);
+      const cbtData = new Array(len);
+      const cbaData = new Array(len);
+
+      for (let i = 0; i < len; i++) {
+        const d = chartData[i];
+        labels[i] = formatDate(d.date).slice(3);
+        smvmData[i] = d['57.1_SMVMM_0_M_34'] ?? null;
+        haberData[i] = d['58.1_MP_0_M_13'] ?? null;
+        cbtData[i] = d['444.1_CANASTA_BATAL_0_0_20_94'] ?? null;
+        cbaData[i] = d['444.1_CANASTA_BARIA_0_0_26_47'] ?? null;
+      }
+
+      datasets = [
+        {
+          label: 'Salario Mínimo Vital y Móvil ($)',
+          data: smvmData,
+          borderColor: isDark ? '#00f0ff' : '#0284c7',
+          backgroundColor: 'transparent',
+          tension: 0.15,
+          borderWidth: 2.5,
+          spanGaps: true,
+          pointRadius: len > 80 ? 0 : 3
+        },
+        {
+          label: 'Haber Mínimo Jubilatorio ($)',
+          data: haberData,
+          borderColor: '#30d158',
+          backgroundColor: 'transparent',
+          tension: 0.15,
+          borderWidth: 2,
+          spanGaps: true,
+          pointRadius: len > 80 ? 0 : 2.5
+        },
+        {
+          label: 'Canasta Básica Total Adulto ($)',
+          data: cbtData,
+          borderColor: '#bf5af2',
+          backgroundColor: 'transparent',
+          tension: 0.15,
+          borderWidth: 2.5,
+          spanGaps: true,
+          pointRadius: len > 80 ? 0 : 3
+        },
+        {
+          label: 'Canasta Básica Alimentaria Adulto ($)',
+          data: cbaData,
+          borderColor: '#f43f5e',
+          borderDash: [5, 4],
+          backgroundColor: 'transparent',
+          tension: 0.15,
+          borderWidth: 2,
+          spanGaps: true,
+          pointRadius: len > 80 ? 0 : 2.5
         }
       ];
     }

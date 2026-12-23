@@ -208,15 +208,15 @@ const BOND_METADATA = [
     maturityDate: '2046-07-09'
   },
   {
-    symbol: 'TX26',
-    cleanSymbol: 'TX26',
-    description: 'Bonos del Tesoro Nacional en Pesos Ajustados por CER 2% 2026',
+    symbol: 'TZX28',
+    cleanSymbol: 'TZX28',
+    description: 'Bono del Tesoro Nacional en Pesos Cero Cupón con Ajuste por CER 2028',
     currency: 'ARS',
     settlementType: '2',
     category: 'soberano_cer',
-    isin: 'ARARGE3208E8',
+    isin: 'ARARGE320E47',
     ley: 'Nacional',
-    maturityDate: '2026-11-09'
+    maturityDate: '2028-06-30'
   },
   {
     symbol: 'TX28',
@@ -252,48 +252,48 @@ const BOND_METADATA = [
     maturityDate: '2038-09-30'
   },
   {
-    symbol: 'TO26',
-    cleanSymbol: 'TO26',
-    description: 'Bonos del Tesoro Nacional a Tasa Fija 15.5% 2026',
+    symbol: 'TZXM7',
+    cleanSymbol: 'TZXM7',
+    description: 'Bono del Tesoro Nacional en Pesos Cero Cupón con Ajuste por CER Mar-27',
     currency: 'ARS',
     settlementType: '2',
     category: 'soberano_cer',
-    isin: 'ARARGE3205J3',
+    isin: 'ARARGE320E21',
     ley: 'Nacional',
-    maturityDate: '2026-10-17'
+    maturityDate: '2027-03-31'
   },
   {
-    symbol: 'S31O4',
-    cleanSymbol: 'S31O4',
-    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Oct-24',
+    symbol: 'T15E7',
+    cleanSymbol: 'T15E7',
+    description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Ene-27',
     currency: 'ARS',
     settlementType: '2',
     category: 'lecap',
-    isin: 'ARARGE3209X6',
+    isin: 'ARARGE320G11',
     ley: 'Nacional',
-    maturityDate: '2024-10-31'
+    maturityDate: '2027-01-15'
   },
   {
-    symbol: 'S29N4',
-    cleanSymbol: 'S29N4',
-    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Nov-24',
+    symbol: 'T30A7',
+    cleanSymbol: 'T30A7',
+    description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Abr-27',
     currency: 'ARS',
     settlementType: '2',
     category: 'lecap',
-    isin: 'ARARGE3209Y4',
+    isin: 'ARARGE320G29',
     ley: 'Nacional',
-    maturityDate: '2024-11-29'
+    maturityDate: '2027-04-30'
   },
   {
-    symbol: 'S13D4',
-    cleanSymbol: 'S13D4',
-    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Dic-24',
+    symbol: 'T31Y7',
+    cleanSymbol: 'T31Y7',
+    description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto May-27',
     currency: 'ARS',
     settlementType: '2',
     category: 'lecap',
-    isin: 'ARARGE3209Z1',
+    isin: 'ARARGE320G37',
     ley: 'Nacional',
-    maturityDate: '2024-12-13'
+    maturityDate: '2027-05-31'
   }
 ];
 
@@ -312,11 +312,11 @@ function fetchJson(url, options = {}) {
       },
       rejectUnauthorized: false
     }, res => {
-      let body = '';
-      res.on('data', d => body += d);
+      const chunks = [];
+      res.on('data', d => chunks.push(d));
       res.on('end', () => {
         try {
-          resolve(JSON.parse(body));
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
         } catch (e) {
           resolve(null);
         }
@@ -363,10 +363,9 @@ async function buildSnapshot() {
       imbalance = prevTrade > 0 ? (lastTrade - prevTrade) / prevTrade : 0;
     } else {
       // Valores por defecto estimados si no tiene serie
-      if (sym === 'S31O4') { lastTrade = 132.50; prevTrade = 132.10; imbalance = 0.003; }
-      else if (sym === 'S29N4') { lastTrade = 128.80; prevTrade = 128.40; imbalance = 0.0031; }
-      else if (sym === 'S13D4') { lastTrade = 124.90; prevTrade = 124.50; imbalance = 0.0032; }
-      else { lastTrade = 100.00; prevTrade = 100.00; imbalance = 0; }
+      lastTrade = 100.00;
+      prevTrade = 100.00;
+      imbalance = 0;
       openPx = prevTrade;
       maxPx = lastTrade * 1.005;
       minPx = lastTrade * 0.995;

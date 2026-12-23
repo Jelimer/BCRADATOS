@@ -1,11 +1,18 @@
 /**
  * middleware/cacheMiddleware.js
- * Middleware de Express para caché transparente en memoria con TTL granular.
+ * Middleware de Express para caché transparente en memoria con TTL granular,
+ * buffers pre-serializados/pre-comprimidos (gzip) y Stale-While-Revalidate (SWR) seguro.
  */
 
+const EventEmitter = require('events');
+const zlib = require('zlib');
 const { cacheService } = require('../services/cacheService');
 
-// Registro de peticiones en vuelo para deduplicación singleflight por clave de caché
+const COMPRESSION_THRESHOLD_BYTES = 1024;
+const SWR_REVALIDATE_TIMEOUT_MS = 15000;
+const SWR_REVALIDATE = Symbol('swrRevalidate');
+
+// Registro de peticiones en vuelo para deduplicación singleflight y SWR por clave de caché
 const inFlight = new Map();
 
 function clearInFlight() {
@@ -22,7 +29,6 @@ function getInFlightCount() {
  * @returns {string}
  */
 function defaultKeyGenerator(req) {
-  // Construir una clave unívoca basada en método, path original y query params ordenados
   const queryKeys = Object.keys(req.query || {}).sort();
   const queryString = queryKeys.length > 0
     ? '?' + queryKeys.map(k => `${encodeURIComponent(k)}=${encodeURIComponent(req.query[k])}`).join('&')
@@ -32,16 +38,280 @@ function defaultKeyGenerator(req) {
 }
 
 /**
+ * Pre-serializa y pre-comprime (gzip) el payload de caché cuando supera 1.024 bytes.
+ * @param {any} body
+ * @param {number} createdAt
+ * @param {boolean} injectCachedProperty
+ * @returns {{ jsonBuffer: Buffer, gzipBuffer: Buffer, jsonWithCachedBuffer: Buffer, gzipWithCachedBuffer: Buffer } | null}
+ */
+function buildSerializedPayloads(body, createdAt, injectCachedProperty) {
+  try {
+    const hitBody = (injectCachedProperty && body && typeof body === 'object' && !Array.isArray(body))
+      ? { ...body, cached: true, cachedAt: new Date(createdAt).toISOString() }
+      : body;
+
+    const jsonStr = JSON.stringify(hitBody);
+    if (jsonStr === undefined) return null;
+
+    const byteLen = Buffer.byteLength(jsonStr, 'utf8');
+    if (byteLen < COMPRESSION_THRESHOLD_BYTES) {
+      return null;
+    }
+
+    const jsonBuf = Buffer.from(jsonStr, 'utf8');
+    const gzipBuf = zlib.gzipSync(jsonBuf);
+
+    return {
+      jsonBuffer: jsonBuf,
+      gzipBuffer: gzipBuf,
+      jsonWithCachedBuffer: jsonBuf,
+      gzipWithCachedBuffer: gzipBuf
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Envía un buffer pre-serializado/pre-comprimido respetando Accept-Encoding y x-no-compression.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {number} statusCode
+ * @param {Object} serialized
+ */
+function sendSerializedBuffer(req, res, statusCode, serialized) {
+  const noCompression = Boolean(req.headers['x-no-compression']);
+  const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+  const gzipBuf = serialized.gzipWithCachedBuffer || serialized.gzipBuffer;
+  const jsonBuf = serialized.jsonWithCachedBuffer || serialized.jsonBuffer;
+
+  const acceptsGzip = /\bgzip\b/i.test(acceptEncoding) && !/\bgzip\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEncoding);
+  const acceptsDeflate = /\bdeflate\b/i.test(acceptEncoding) && !/\bdeflate\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEncoding);
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', 'Accept-Encoding');
+
+  if (req.method === 'HEAD') {
+    return res.status(statusCode).end();
+  }
+
+  if (!noCompression && gzipBuf && acceptsGzip) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', gzipBuf.length);
+    return res.status(statusCode).end(gzipBuf);
+  }
+
+  if (!noCompression && acceptsDeflate) {
+    return res.status(statusCode).send(jsonBuf);
+  }
+
+  res.setHeader('Content-Length', jsonBuf.length);
+  return res.status(statusCode).end(jsonBuf);
+}
+
+/**
+ * Crea una respuesta HTTP sintética aislada para revalidación en segundo plano (SWR).
+ * Nunca toca el socket real del cliente, evitando ERR_HTTP_HEADERS_SENT.
+ */
+function createSyntheticResponse() {
+  const ee = new EventEmitter();
+  const headers = Object.create(null);
+  let captured = null;
+
+  const fakeRes = Object.assign(ee, {
+    statusCode: 200,
+    headersSent: false,
+    writableEnded: false,
+    finished: false,
+    locals: {},
+    setHeader(k, v) {
+      headers[String(k).toLowerCase()] = v;
+    },
+    getHeader(k) {
+      return headers[String(k).toLowerCase()];
+    },
+    removeHeader(k) {
+      delete headers[String(k).toLowerCase()];
+    },
+    header(k, v) {
+      this.setHeader(k, v);
+      return this;
+    },
+    set(k, v) {
+      if (k && typeof k === 'object') {
+        for (const [hk, hv] of Object.entries(k)) {
+          this.setHeader(hk, hv);
+        }
+      } else {
+        this.setHeader(k, v);
+      }
+      return this;
+    },
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    type(t) {
+      this.setHeader('content-type', t);
+      return this;
+    },
+    json(body) {
+      if (!captured) {
+        this.headersSent = true;
+        this.writableEnded = true;
+        this.finished = true;
+        captured = { kind: 'json', statusCode: this.statusCode || 200, body };
+        this.emit('finish');
+      }
+      return this;
+    },
+    send(body) {
+      if (!captured) {
+        this.headersSent = true;
+        this.writableEnded = true;
+        this.finished = true;
+        captured = { kind: 'send', statusCode: this.statusCode || 200, body };
+        this.emit('finish');
+      }
+      return this;
+    },
+    end(body) {
+      if (!captured) {
+        this.headersSent = true;
+        this.writableEnded = true;
+        this.finished = true;
+        captured = { kind: 'end', statusCode: this.statusCode || 200, body };
+        this.emit('finish');
+      }
+      return this;
+    },
+    write() {
+      return true;
+    },
+    getCaptured() {
+      return captured;
+    }
+  });
+
+  return fakeRes;
+}
+
+/**
+ * Dispara la revalidación en segundo plano vía Express `req.app.handle` con fakeRes aislado.
+ */
+function triggerBackgroundRevalidation(
+  req,
+  cacheKey,
+  ttlSeconds,
+  staleTtlSeconds,
+  injectCachedProperty,
+  swrTimeoutMs = SWR_REVALIDATE_TIMEOUT_MS
+) {
+  if (inFlight.has(cacheKey)) return;
+  if (!req.app || typeof req.app.handle !== 'function') return;
+
+  const effectiveTimeoutMs = (typeof swrTimeoutMs === 'number' && Number.isFinite(swrTimeoutMs) && swrTimeoutMs > 0)
+    ? swrTimeoutMs
+    : SWR_REVALIDATE_TIMEOUT_MS;
+
+  const capturedEpoch = cacheService.getEpoch();
+  const app = req.app;
+  const cleanHeaders = { ...(req.headers || {}), 'x-no-compression': 'true' };
+  delete cleanHeaders['accept-encoding'];
+
+  const fakeRes = createSyntheticResponse();
+  const fakeReq = {
+    method: req.method,
+    url: req.originalUrl || req.url,
+    originalUrl: req.originalUrl || req.url,
+    headers: cleanHeaders,
+    query: { ...(req.query || {}) },
+    socket: req.socket,
+    connection: req.connection,
+    ip: req.ip,
+    [SWR_REVALIDATE]: true
+  };
+
+  let settled = false;
+  let revalTimer = null;
+  let resolveReval;
+  const revalPromise = new Promise((resolve) => {
+    resolveReval = resolve;
+  });
+
+  const finishReval = (payload) => {
+    if (settled) return;
+    settled = true;
+    if (revalTimer) {
+      clearTimeout(revalTimer);
+      revalTimer = null;
+    }
+    if (inFlight.get(cacheKey) === revalPromise) {
+      inFlight.delete(cacheKey);
+    }
+    resolveReval(payload || { kind: 'none' });
+  };
+
+  inFlight.set(cacheKey, revalPromise);
+  revalTimer = setTimeout(() => finishReval({ kind: 'none' }), effectiveTimeoutMs);
+  if (typeof revalTimer.unref === 'function') {
+    revalTimer.unref();
+  }
+
+  setImmediate(() => {
+    try {
+      fakeRes.once('finish', () => {
+        const result = fakeRes.getCaptured();
+        if (result && result.kind === 'json') {
+          const statusCode = result.statusCode || 200;
+          const body = result.body;
+          const isCacheable = statusCode >= 200 && statusCode < 300 && (!body || body.error !== true);
+          const createdAt = Date.now();
+
+          if (isCacheable && capturedEpoch === cacheService.getEpoch()) {
+            const serialized = buildSerializedPayloads(body, createdAt, injectCachedProperty);
+            cacheService.set(cacheKey, body, ttlSeconds, {
+              staleTtlSeconds,
+              serialized,
+              createdAt
+            });
+            return finishReval({
+              kind: 'json',
+              statusCode,
+              body,
+              isCacheable: true,
+              createdAt,
+              serialized
+            });
+          }
+        }
+        finishReval({ kind: 'none' });
+      });
+
+      fakeRes.once('close', () => finishReval({ kind: 'none' }));
+
+      app.handle(fakeReq, fakeRes, () => {
+        finishReval({ kind: 'none' });
+      });
+    } catch {
+      finishReval({ kind: 'none' });
+    }
+  });
+}
+
+/**
  * Middleware factory para caché en memoria.
  * @param {number|string} [ttlInput=300] TTL en segundos o nombre de preset ('CATALOG', 'LIVE_MARKET', etc.)
  * @param {Object} [options] Opciones adicionales
  * @param {Function} [options.keyGenerator] Función personalizada para generar la clave
  * @param {Function} [options.condition] Función que retorna false si no se debe cachear la petición
  * @param {boolean} [options.injectCachedProperty=true] Inyectar `cached: true/false` en objetos JSON
+ * @param {boolean} [options.staleWhileRevalidate=false] Activa modo Stale-While-Revalidate (SWR)
+ * @param {number} [options.staleTtlSeconds] Ventana de gracia SWR adicional tras expirar TTL
+ * @param {number} [options.swrTimeoutMs=15000] Timeout máximo en ms para revalidación SWR en segundo plano
  * @returns {import('express').RequestHandler}
  */
 function cacheMiddleware(ttlInput = 300, options = {}) {
-  // Resolver TTL a partir de número o preset de cacheService
   let ttlSeconds = 300;
   if (typeof ttlInput === 'number' && ttlInput > 0) {
     ttlSeconds = ttlInput;
@@ -52,8 +322,22 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
   const keyGen = options.keyGenerator || defaultKeyGenerator;
   const condition = options.condition || (() => true);
   const injectCachedProperty = options.injectCachedProperty !== false;
+  const swrEnabled = Boolean(options.staleWhileRevalidate);
+  const staleTtlSeconds = swrEnabled
+    ? (typeof options.staleTtlSeconds === 'number' && options.staleTtlSeconds >= 0
+        ? options.staleTtlSeconds
+        : Math.max(ttlSeconds * 2, 120))
+    : 0;
+  const swrTimeoutMs = (typeof options.swrTimeoutMs === 'number' && Number.isFinite(options.swrTimeoutMs) && options.swrTimeoutMs > 0)
+    ? options.swrTimeoutMs
+    : SWR_REVALIDATE_TIMEOUT_MS;
 
   return async function (req, res, next) {
+    // Si es una revalidación interna en segundo plano (SWR), saltar caché e ir directo al handler
+    if (req[SWR_REVALIDATE]) {
+      return next();
+    }
+
     // Solo cachear peticiones GET (o métodos explícitamente permitidos)
     if (req.method !== 'GET' && !options.allowNonGet) {
       res.setHeader('X-Cache', 'BYPASS');
@@ -73,29 +357,55 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
 
     const cacheKey = keyGen(req);
 
-    const serveFromCache = () => {
-      const entry = cacheService.getEntry(cacheKey);
-      if (!entry) return false;
-
-      res.setHeader('X-Cache', 'HIT');
-      res.setHeader('X-Cache-TTL', entry.ttlRemaining);
+    const serveEntry = (statusLabel, value, createdAt, ttlHeaderVal, existingSerialized, entryRef) => {
+      res.setHeader('X-Cache', statusLabel);
+      res.setHeader('X-Cache-TTL', ttlHeaderVal);
       res.setHeader('X-Cache-Key', cacheKey);
 
-      let data = entry.value;
+      let serialized = existingSerialized || null;
+      if (!serialized) {
+        serialized = buildSerializedPayloads(value, createdAt, injectCachedProperty);
+        if (serialized && entryRef) {
+          entryRef.serialized = serialized;
+        }
+      }
+
+      if (serialized) {
+        sendSerializedBuffer(req, res, 200, serialized);
+        return;
+      }
+
+      let data = value;
       if (injectCachedProperty && data && typeof data === 'object' && !Array.isArray(data)) {
         data = {
           ...data,
           cached: true,
-          cachedAt: new Date(entry.createdAt).toISOString()
+          cachedAt: new Date(createdAt).toISOString()
         };
       }
 
       res.json(data);
+    };
+
+    const serveFromCache = () => {
+      const entry = cacheService.getEntry(cacheKey);
+      if (!entry) return false;
+      serveEntry('HIT', entry.value, entry.createdAt, entry.ttlRemaining, entry.serialized, entry._entryRef);
       return true;
     };
 
     if (!bypassRequested) {
       if (serveFromCache()) return;
+
+      // Verificar si aplica Stale-While-Revalidate antes de ir a singleflight/MISS
+      if (swrEnabled && staleTtlSeconds > 0) {
+        const staleEntry = cacheService.getStaleEntry(cacheKey, staleTtlSeconds);
+        if (staleEntry) {
+          serveEntry('STALE', staleEntry.data, staleEntry.createdAt, 0, staleEntry.serialized, null);
+          triggerBackgroundRevalidation(req, cacheKey, ttlSeconds, staleTtlSeconds, injectCachedProperty, swrTimeoutMs);
+          return;
+        }
+      }
 
       // Singleflight: esperar si ya hay una petición líder en vuelo para esta misma clave
       let attempts = 0;
@@ -123,6 +433,9 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
 
           if (result.isCacheable) {
             res.setHeader('X-Cache-TTL', ttlSeconds);
+            if (result.serialized) {
+              return sendSerializedBuffer(req, res, result.statusCode, result.serialized);
+            }
           }
 
           let outputBody = result.body;
@@ -142,6 +455,7 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
     }
 
     // CACHE MISS (líder en vuelo o BYPASS explícito)
+    const capturedEpoch = cacheService.getEpoch();
     let settled = false;
     let settleFlight;
     const flightPromise = new Promise((resolve) => {
@@ -171,9 +485,15 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
       const statusCode = res.statusCode || 200;
       const isCacheable = statusCode >= 200 && statusCode < 300 && (!body || body.error !== true);
       const createdAt = Date.now();
+      let serialized = null;
 
-      if (isCacheable) {
-        cacheService.set(cacheKey, body, ttlSeconds);
+      if (isCacheable && capturedEpoch === cacheService.getEpoch()) {
+        serialized = buildSerializedPayloads(body, createdAt, injectCachedProperty);
+        cacheService.set(cacheKey, body, ttlSeconds, {
+          staleTtlSeconds,
+          serialized,
+          createdAt
+        });
       }
 
       finishFlight({
@@ -181,7 +501,8 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
         statusCode,
         body,
         isCacheable,
-        createdAt
+        createdAt,
+        serialized
       });
 
       let outputBody = body;

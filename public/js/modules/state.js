@@ -135,6 +135,8 @@ export const appState = {
     tablePage: 1,
     tablePageSize: 15,
     kpiPeriodDays: 30,
+    listDisplayLimit: 150,
+    selectedCategory: '',
     favorites: typeof localStorage !== 'undefined' ? JSON.parse(localStorage.getItem('favorites') || '[]') : []
   },
 
@@ -142,8 +144,10 @@ export const appState = {
   indec: {
     raw: null,
     parsedData: [],
+    comercioData: [],
+    canastasData: [],
     chart: null,
-    activeMetric: 'ipc', // 'ipc', 'emae', 'salarios'
+    activeMetric: 'ipc', // 'ipc', 'emae', 'salarios', 'comercio', 'canastas'
     days: 365
   },
 
@@ -181,7 +185,10 @@ export const appState = {
     activeView: 'prices', // 'prices' o 'brecha'
     days: 90,
     tablePage: 1,
-    tablePageSize: 15
+    tablePageSize: 15,
+    divisasCatalog: [],
+    selectedDivisa: '',
+    divisaHistorico: []
   },
 
   // Módulo BYMA
@@ -190,6 +197,8 @@ export const appState = {
     selectedBond: null,
     searchQuery: '',
     category: 'all', // 'all', 'soberano_usd', 'soberano_cer', 'lecap'
+    page: 1,
+    pageSize: 50,
     chart: null,
     chartRange: '6M', // '1M', '3M', '6M', '1A', 'all'
     marketOpen: false,
@@ -199,7 +208,7 @@ export const appState = {
 
   // Módulo COMPARADOR BANCARIO
   comparador: {
-    activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'prestamos', 'cuentasRemuneradas', 'hipotecarios'
+    activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios'
     plazosFijos: [],
     plazosFijosPrecancelables: [],
     plazosFijosReferencias: null,
@@ -214,7 +223,10 @@ export const appState = {
     pfChartMode: 'tasas', // 'tasas' | 'real'
     pfChartRange: 365, // días o 'all'
     comisiones: [],
+    cajasAhorro: [],
+    tarjetas: [],
     prestamos: [],
+    prendarios: [],
     cuentasRemuneradas: [],
     hipotecarios: [],
     hipoResumen: null,

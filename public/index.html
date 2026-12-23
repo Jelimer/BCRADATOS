@@ -11,6 +11,7 @@
   <!-- Google Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <!-- Chart.js CDN (diferido y fijado a v4) -->
@@ -85,6 +86,12 @@
             <i class="fa-solid fa-xmark" aria-hidden="true"></i>
           </button>
         </div>
+
+        <div class="bcra-category-filter-box">
+          <select id="bcraCategoryFilter" class="bcra-category-select" aria-label="Filtrar variables por categoría">
+            <option value="">Todas las categorías</option>
+          </select>
+        </div>
         
         <!-- Lista de Variables (se poblará dinámicamente) -->
         <div class="variables-list-container">
@@ -100,6 +107,10 @@
           <ul class="variables-list" id="variablesList" role="list" aria-label="Variables monetarias disponibles">
             <!-- Items dinámicos -->
           </ul>
+          <div id="bcraVariablesMoreWrap" class="bcra-more-wrap hidden">
+            <span id="bcraCatalogCountInfo" class="text-muted cell-xs">Mostrando 0 de 0 variables</span>
+            <button type="button" id="btnBcraShowMore" class="btn btn-secondary btn-sm">Mostrar más variables</button>
+          </div>
         </div>
       </div>
       
@@ -428,6 +439,12 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btnShowSalarios">
                     <i class="fa-solid fa-scale-balanced" aria-hidden="true"></i> Salario vs Inflación
                   </button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnShowComercio">
+                    <i class="fa-solid fa-ship" aria-hidden="true"></i> Balanza Comercial
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnShowCanastas">
+                    <i class="fa-solid fa-basket-shopping" aria-hidden="true"></i> SMVM y Canastas
+                  </button>
                   <button type="button" class="btn btn-success btn-icon" id="btnDownloadIndecChart" title="Descargar PNG" aria-label="Descargar gráfico INDEC en PNG" style="margin-left: 12px; background-color: var(--success);">
                     <i class="fa-solid fa-download" aria-hidden="true"></i>
                   </button>
@@ -686,6 +703,51 @@
               </div>
             </div>
 
+            <!-- Fila 2.8: Divisas Internacionales BCRA (Carga bajo demanda) -->
+            <div class="main-card info-card" id="bcraDivisasCard">
+              <div class="info-card-header divisas-bcra-header">
+                <div class="divisas-bcra-title-group">
+                  <i class="fa-solid fa-earth-americas info-icon info-icon-dolares" aria-hidden="true"></i>
+                  <div>
+                    <h3>Divisas Internacionales BCRA (Histórico 30 días)</h3>
+                    <span id="bcraDivisaStatus" class="text-muted cell-xs">Consulta bajo demanda de cotizaciones oficiales multi-divisa (BCRA v1.0).</span>
+                  </div>
+                </div>
+                <div class="divisas-bcra-controls">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnLoadBcraDivisas">
+                    <i class="fa-solid fa-globe" aria-hidden="true"></i> Consultar Divisas BCRA
+                  </button>
+                  <select id="bcraDivisaSelect" class="hipo-control-select bcra-divisa-select hidden" aria-label="Seleccionar divisa internacional del BCRA">
+                    <option value="">Seleccionar moneda...</option>
+                  </select>
+                </div>
+              </div>
+              <div id="bcraDivisaPanelBody" class="hidden">
+                <div class="divisa-latest-summary">
+                  <div>
+                    <span class="kpi-label">Última Cotización Oficial</span>
+                    <h4 class="kpi-value" id="bcraDivisaLatestVal">-</h4>
+                  </div>
+                  <span class="text-muted cell-xs" id="bcraDivisaLatestDate">-</span>
+                </div>
+                <div class="table-wrapper" style="max-height: 260px;">
+                  <table class="data-table" id="bcraDivisaTable">
+                    <thead>
+                      <tr>
+                        <th scope="col">Fecha</th>
+                        <th scope="col">Moneda</th>
+                        <th scope="col" class="text-right">Tipo de Pase</th>
+                        <th scope="col" class="text-right">Cotización Oficial (ARS)</th>
+                      </tr>
+                    </thead>
+                    <tbody id="bcraDivisaTableBody">
+                      <!-- Filas dinámicas -->
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
             <!-- Fila 3: Información -->
             <div class="main-card info-card">
               <div class="info-card-header">
@@ -794,6 +856,17 @@
                     <!-- Filas dinámicas de bonos/letras -->
                   </tbody>
                 </table>
+              </div>
+              <div id="bymaPaginationBar" class="byma-pagination-bar hidden">
+                <span id="bymaPageInfo" class="text-muted cell-xs">Mostrando 0-0 de 0</span>
+                <div class="pagination-controls">
+                  <button type="button" class="btn btn-sm btn-secondary" id="btnBymaPrevPage" aria-label="Página anterior de bonos" disabled>
+                    <i class="fa-solid fa-chevron-left" aria-hidden="true"></i> Anterior
+                  </button>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btnBymaNextPage" aria-label="Página siguiente de bonos" disabled>
+                    Siguiente <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -938,6 +1011,15 @@
                   </button>
                   <button type="button" class="range-btn" id="btnShowHipotecarios">
                     <i class="fa-solid fa-house-chimney-dollar" aria-hidden="true"></i> Préstamos Hipotecarios UVA
+                  </button>
+                  <button type="button" class="range-btn" id="btnShowCajasAhorro">
+                    <i class="fa-solid fa-vault" aria-hidden="true"></i> Cajas de Ahorro
+                  </button>
+                  <button type="button" class="range-btn" id="btnShowTarjetas">
+                    <i class="fa-regular fa-credit-card" aria-hidden="true"></i> Tarjetas de Crédito
+                  </button>
+                  <button type="button" class="range-btn" id="btnShowPrendarios">
+                    <i class="fa-solid fa-car" aria-hidden="true"></i> Préstamos Prendarios
                   </button>
                 </div>
                 
@@ -1405,6 +1487,110 @@
                   </div>
                 </div>
 
+              </div>
+
+              <!-- Vista Cajas de Ahorro (BCRA Transparencia v1.0) -->
+              <div class="comparador-subview hidden" id="subviewCajasAhorro">
+                <div class="info-card-header" style="margin-bottom: 12px;">
+                  <i class="fa-solid fa-vault info-icon info-icon-cyan" aria-hidden="true"></i>
+                  <div>
+                    <h3 style="margin: 0;">Cajas de Ahorro en Pesos (Régimen de Transparencia BCRA)</h3>
+                    <p class="comparador-desc" style="margin: 4px 0 0 0;">
+                      Entidades habilitadas para apertura de Caja de Ahorro gratuita (Com. "A" BCRA) e indicador de proceso simplificado de alta digital.
+                    </p>
+                  </div>
+                </div>
+                <div class="comparador-sub-meta">
+                  <span id="cajasAhorroCountBadge" class="text-muted cell-xs">Cargando entidades...</span>
+                </div>
+                <div class="table-wrapper">
+                  <table class="data-table" id="cajasAhorroTable">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="sortable-th" data-sort-key="codigoEntidad" aria-sort="none"><button type="button" class="th-sort-btn">Código <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="sortable-th" data-sort-key="entidad" aria-sort="ascending"><button type="button" class="th-sort-btn">Banco / Entidad Financiera <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-center sortable-th" data-sort-key="procesoSimplificado" aria-sort="none"><button type="button" class="th-sort-btn">Proceso Simplificado Digital <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="fechaInformacion" aria-sort="none"><button type="button" class="th-sort-btn">Fecha DDJJ BCRA <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                      </tr>
+                    </thead>
+                    <tbody id="cajasAhorroTableBody">
+                      <!-- Datos dinámicos -->
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Vista Tarjetas de Crédito (BCRA Transparencia v1.0) -->
+              <div class="comparador-subview hidden" id="subviewTarjetas">
+                <div class="info-card-header" style="margin-bottom: 12px;">
+                  <i class="fa-regular fa-credit-card info-icon info-icon-indec" aria-hidden="true"></i>
+                  <div>
+                    <h3 style="margin: 0;">Comparador de Tarjetas de Crédito (Régimen de Transparencia BCRA)</h3>
+                    <p class="comparador-desc" style="margin: 4px 0 0 0;">
+                      Comisiones de mantenimiento mensual, renovación anual, tasa efectiva anual (TEA) de financiación e ingresos mínimos informados por las entidades.
+                    </p>
+                  </div>
+                </div>
+                <div class="comparador-sub-meta">
+                  <span id="tarjetasCountBadge" class="text-muted cell-xs">Cargando tarjetas...</span>
+                </div>
+                <div class="table-wrapper">
+                  <table class="data-table" id="tarjetasTable">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="sortable-th" data-sort-key="entidad" aria-sort="none"><button type="button" class="th-sort-btn">Banco / Entidad <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="sortable-th" data-sort-key="nombre" aria-sort="none"><button type="button" class="th-sort-btn">Producto / Segmento <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="comisionMantenimiento" aria-sort="ascending"><button type="button" class="th-sort-btn">Mantenimiento ($) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="comisionRenovacion" aria-sort="none"><button type="button" class="th-sort-btn">Renovación Anual ($) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="teaFinanciacion" aria-sort="none"><button type="button" class="th-sort-btn">TEA Financ. (%) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="ingresoMinimo" aria-sort="none"><button type="button" class="th-sort-btn">Ingreso Mínimo ($) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                      </tr>
+                    </thead>
+                    <tbody id="tarjetasTableBody">
+                      <!-- Datos dinámicos -->
+                    </tbody>
+                  </table>
+                </div>
+                <div id="tarjetasMoreWrap" class="comparador-more-wrap hidden">
+                  <button type="button" id="btnTarjetasShowMore" class="btn btn-secondary btn-sm">Mostrar más tarjetas</button>
+                </div>
+              </div>
+
+              <!-- Vista Préstamos Prendarios (BCRA Transparencia v1.0) -->
+              <div class="comparador-subview hidden" id="subviewPrendarios">
+                <div class="info-card-header" style="margin-bottom: 12px;">
+                  <i class="fa-solid fa-car info-icon info-icon-amber" aria-hidden="true"></i>
+                  <div>
+                    <h3 style="margin: 0;">Comparador de Préstamos Prendarios (Régimen de Transparencia BCRA)</h3>
+                    <p class="comparador-desc" style="margin: 4px 0 0 0;">
+                      Líneas de financiamiento prendario para automotores y bienes de capital: TNA, CFT máximo, financiación (LTV), plazos y topes informados al BCRA.
+                    </p>
+                  </div>
+                </div>
+                <div class="comparador-sub-meta">
+                  <span id="prendariosCountBadge" class="text-muted cell-xs">Cargando préstamos prendarios...</span>
+                </div>
+                <div class="table-wrapper">
+                  <table class="data-table" id="prendariosTable">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="sortable-th" data-sort-key="entidad" aria-sort="none"><button type="button" class="th-sort-btn">Banco / Entidad <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="sortable-th" data-sort-key="nombre" aria-sort="none"><button type="button" class="th-sort-btn">Línea / Destino <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="tna" aria-sort="ascending"><button type="button" class="th-sort-btn">TNA (%) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="cftMaximo" aria-sort="none"><button type="button" class="th-sort-btn">CFT Máx (%) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="ltvMax" aria-sort="none"><button type="button" class="th-sort-btn">Financiación (LTV) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="plazoMaxMeses" aria-sort="none"><button type="button" class="th-sort-btn">Plazo Máx <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="montoMax" aria-sort="none"><button type="button" class="th-sort-btn">Monto Máx <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                      </tr>
+                    </thead>
+                    <tbody id="prendariosTableBody">
+                      <!-- Datos dinámicos -->
+                    </tbody>
+                  </table>
+                </div>
+                <div id="prendariosMoreWrap" class="comparador-more-wrap hidden">
+                  <button type="button" id="btnPrendariosShowMore" class="btn btn-secondary btn-sm">Mostrar más líneas</button>
+                </div>
               </div>
             </div>
           </div>

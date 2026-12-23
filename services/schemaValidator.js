@@ -1056,6 +1056,202 @@ function normalizePlazosFijosHistorico({
   };
 }
 
+/**
+ * Sanitiza valores centinela típicos del Régimen de Transparencia BCRA (ej. 999999, 99999999).
+ * @param {any} val
+ * @param {Object} [opts]
+ * @param {boolean} [opts.allowZero=true]
+ * @param {number} [opts.maxValid=100000000]
+ * @returns {number|null}
+ */
+function sanitizeBcraSentinel(val, { allowZero = true, maxValid = 100000000 } = {}) {
+  if (val === null || val === undefined || val === '') return null;
+  const num = sanitizeNumber(val, NaN);
+  if (!Number.isFinite(num) || num < 0) return null;
+  if (!allowZero && num === 0) return null;
+  const roundedStr = String(Math.round(num));
+  const floorStr = String(Math.floor(num));
+  if (/^9{6,}$/.test(roundedStr) || /^9{6,}$/.test(floorStr) || num >= maxValid) {
+    return null;
+  }
+  return Number(num.toFixed(2));
+}
+
+function makeBcraEntityId(codigoEntidad, rawEntidad, suffix = '') {
+  const code = sanitizeNumber(codigoEntidad, 0);
+  const slug = BCRA_HIPO_BANK_SLUGS[code] || String(rawEntidad || 'entidad')
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 24);
+  return suffix ? `${slug || `entidad_${code}`}_${suffix}` : (slug || `entidad_${code}`);
+}
+
+/**
+ * Normaliza las líneas de Tarjetas de Crédito del Régimen de Transparencia BCRA (/transparencia/v1.0/TarjetasCredito).
+ * @param {Array} rawResults
+ * @returns {{ totalEntidades: number, totalProductos: number, results: Array }}
+ */
+function normalizeBcraTarjetas(rawResults = []) {
+  const rows = safeArray(rawResults);
+  const entidadesSet = new Set();
+  const results = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== 'object') continue;
+
+    const codigoEntidad = sanitizeNumber(r.codigoEntidad, 0);
+    const entidad = formatTitleCaseEntity(r.descripcionEntidad || 'Entidad Financiera');
+    entidadesSet.add(codigoEntidad || entidad);
+
+    const nombre = String(r.nombreCompleto || r.nombreCorto || 'Tarjeta de Crédito').trim();
+    const segmento = String(r.segmento || 'Clásica / Nacional').trim();
+    const comisionMantenimiento = sanitizeBcraSentinel(r.comisionMaximaAdministracionMantenimiento, { allowZero: true, maxValid: 5000000 });
+    const comisionRenovacion = sanitizeBcraSentinel(r.comisionMaximaRenovacion, { allowZero: true, maxValid: 10000000 });
+    const teaFinanciacion = sanitizeBcraSentinel(r.tasaEfectivaAnualMaximaFinanciacion, { allowZero: true, maxValid: 5000 }) ?? 0;
+    const teaAdelanto = sanitizeBcraSentinel(r.tasaEfectivaAnualMaximaAdelantoEfectivo, { allowZero: true, maxValid: 5000 }) ?? 0;
+    const ingresoMinimo = sanitizeBcraSentinel(r.ingresoMinimoMensual, { allowZero: false, maxValid: 50000000 });
+    const territorio = String(r.territorioValidez || 'Nacional').trim();
+    const fechaInformacion = typeof r.fechaInformacion === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.fechaInformacion)
+      ? r.fechaInformacion.slice(0, 10)
+      : null;
+
+    results.push({
+      id: makeBcraEntityId(codigoEntidad, r.descripcionEntidad, String(i + 1)),
+      entidad,
+      nombre,
+      segmento,
+      comisionMantenimiento,
+      comisionRenovacion,
+      teaFinanciacion,
+      teaAdelanto,
+      ingresoMinimo,
+      territorio,
+      fechaInformacion
+    });
+  }
+
+  results.sort((a, b) => {
+    const ca = a.comisionMantenimiento !== null ? a.comisionMantenimiento : Number.MAX_SAFE_INTEGER;
+    const cb = b.comisionMantenimiento !== null ? b.comisionMantenimiento : Number.MAX_SAFE_INTEGER;
+    if (ca !== cb) return ca - cb;
+    return a.entidad.localeCompare(b.entidad, 'es');
+  });
+
+  return {
+    totalEntidades: entidadesSet.size,
+    totalProductos: results.length,
+    results
+  };
+}
+
+/**
+ * Normaliza las líneas de Préstamos Prendarios del Régimen de Transparencia BCRA (/transparencia/v1.0/Prestamos/Prendarios).
+ * @param {Array} rawResults
+ * @returns {{ totalEntidades: number, totalLineas: number, results: Array }}
+ */
+function normalizeBcraPrendarios(rawResults = []) {
+  const rows = safeArray(rawResults);
+  const entidadesSet = new Set();
+  const results = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== 'object') continue;
+
+    const codigoEntidad = sanitizeNumber(r.codigoEntidad, 0);
+    const entidad = formatTitleCaseEntity(r.descripcionEntidad || 'Entidad Financiera');
+    entidadesSet.add(codigoEntidad || entidad);
+
+    const teaRaw = sanitizeBcraSentinel(r.tasaEfectivaAnualMaxima, { allowZero: false, maxValid: 2000 });
+    const tea = teaRaw !== null ? teaRaw : 0;
+    const tna = teaToTna(tea);
+    const cftRaw = sanitizeBcraSentinel(r.costoFinancieroEfectivoTotalMaximo, { allowZero: true, maxValid: 5000 });
+    const cftMaximo = cftRaw !== null ? cftRaw : tea;
+    const ltvClean = sanitizeBcraSentinel(r.relacionMontoTasacion, { allowZero: true, maxValid: 1000 });
+    const ltvMax = ltvClean !== null ? Math.min(100, Math.max(0, Math.round(ltvClean))) : null;
+    const plazoClean = sanitizeBcraSentinel(r.plazoMaximoOtorgable, { allowZero: false, maxValid: 600 });
+    const plazoMaxMeses = plazoClean !== null ? Math.round(plazoClean) : null;
+    const montoMax = sanitizeBcraSentinel(r.montoMaximoOtorgable, { allowZero: false, maxValid: 100000000000 });
+    const cuotaInicial = sanitizeBcraSentinel(r.cuotaInicial, { allowZero: false, maxValid: 500000000 });
+
+    const fechaInformacion = typeof r.fechaInformacion === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.fechaInformacion)
+      ? r.fechaInformacion.slice(0, 10)
+      : null;
+
+    results.push({
+      id: makeBcraEntityId(codigoEntidad, r.descripcionEntidad, String(i + 1)),
+      entidad,
+      nombre: String(r.nombreCompleto || r.nombreCorto || 'Préstamo Prendario').trim(),
+      destino: String(r.destinoFondos || 'Adquisición de automotores').trim(),
+      moneda: String(r.denominacion || 'Pesos').trim(),
+      tna,
+      tea,
+      cftMaximo,
+      ltvMax,
+      plazoMaxMeses,
+      montoMax,
+      cuotaInicial,
+      beneficiario: String(r.beneficiario || 'General').trim(),
+      tipoTasa: String(r.tipoTasa || 'Fija').trim(),
+      fechaInformacion
+    });
+  }
+
+  results.sort((a, b) => {
+    const ta = a.tna > 0 ? a.tna : Number.MAX_SAFE_INTEGER;
+    const tb = b.tna > 0 ? b.tna : Number.MAX_SAFE_INTEGER;
+    if (ta !== tb) return ta - tb;
+    return a.entidad.localeCompare(b.entidad, 'es');
+  });
+
+  return {
+    totalEntidades: entidadesSet.size,
+    totalLineas: results.length,
+    results
+  };
+}
+
+/**
+ * Normaliza las Cajas de Ahorro del Régimen de Transparencia BCRA (/transparencia/v1.0/CajasAhorros).
+ * @param {Array} rawResults
+ * @returns {{ totalEntidades: number, results: Array }}
+ */
+function normalizeBcraCajasAhorro(rawResults = []) {
+  const rows = safeArray(rawResults);
+  const byEntity = new Map();
+
+  for (const r of rows) {
+    if (!r || typeof r !== 'object') continue;
+    const codigoEntidad = sanitizeNumber(r.codigoEntidad, 0);
+    const entidad = formatTitleCaseEntity(r.descripcionEntidad || 'Entidad Financiera');
+    const rawProc = String(r.procesoSimplificadoDebidaDiligencia || '').trim().toUpperCase();
+    const procesoSimplificado = rawProc === 'SI' || rawProc === 'SÍ' || rawProc === 'TRUE' || r.procesoSimplificadoDebidaDiligencia === true;
+    const fechaInformacion = typeof r.fechaInformacion === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.fechaInformacion)
+      ? r.fechaInformacion.slice(0, 10)
+      : null;
+
+    const key = codigoEntidad || entidad;
+    if (!byEntity.has(key)) {
+      byEntity.set(key, {
+        codigoEntidad,
+        entidad,
+        procesoSimplificado,
+        fechaInformacion
+      });
+    }
+  }
+
+  const results = Array.from(byEntity.values()).sort((a, b) => a.entidad.localeCompare(b.entidad, 'es'));
+
+  return {
+    totalEntidades: results.length,
+    results
+  };
+}
+
 module.exports = {
   sanitizeNumber,
   normalizePercentage,
@@ -1070,5 +1266,8 @@ module.exports = {
   normalizeIndicadoresData,
   normalizeBcraHipotecarios,
   normalizePlazosFijosPanel,
-  normalizePlazosFijosHistorico
+  normalizePlazosFijosHistorico,
+  normalizeBcraTarjetas,
+  normalizeBcraPrendarios,
+  normalizeBcraCajasAhorro
 };

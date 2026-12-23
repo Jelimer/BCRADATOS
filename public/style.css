@@ -2994,3 +2994,102 @@ body.dark-theme .hipo-ddjj-pill {
 .hipo-sublines-table tr:last-child td {
   border-bottom: none;
 }
+
+/* ==========================================================================
+   M2 PERF & NUEVAS APIS (BCRA Categorías/Paginación, BYMA Paginación,
+   Comparador Tarjetas/Prendarios/Cajas, Divisas BCRA bajo demanda)
+   ========================================================================== */
+.bcra-category-filter-box {
+  padding: 0 24px 12px 24px;
+}
+
+.bcra-category-select {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+}
+
+.bcra-category-select:focus {
+  border-color: var(--primary);
+}
+
+.bcra-more-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 8px 4px 8px;
+  text-align: center;
+}
+
+.byma-pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-color);
+  flex-wrap: wrap;
+}
+
+.comparador-sub-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.comparador-more-wrap {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
+}
+
+.divisas-bcra-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.divisas-bcra-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.divisas-bcra-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bcra-divisa-select {
+  width: auto;
+  min-width: 210px;
+  height: 36px;
+  font-size: 13px;
+}
+
+.divisa-latest-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
+}

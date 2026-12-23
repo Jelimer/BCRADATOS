@@ -5,17 +5,29 @@
  * gráfico reactivo (línea/barra), tabla paginada y exportación a CSV.
  */
 
-import { fetchBcraCatalog, fetchBcraMethodology, fetchBcraHistorical } from './api.js';
+import { fetchBcraCatalog, fetchMethodologyById, fetchBcraHistorical } from './api.js';
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, shiftIsoDateDays } from './utils.js';
 import { maxMinLabelPlugin, lineShadowPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, showDataLoader, updateFreshnessBadge } from './ui.js';
 
+const BCRA_LIST_PAGE_SIZE = 150;
+
+function normalizeSearchText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export const tabBcra = {
   initialized: false,
-  _listRenderSeq: 0,
   _historicalReqSeq: 0,
+  _methodologyReqSeq: 0,
   _historicalAbortController: null,
+  _methodologyAbortController: null,
+  _variableById: new Map(),
+  _currentMethodology: null,
 
   // Cache de referencias al DOM del módulo BCRA
   dom: {},
@@ -25,7 +37,6 @@ export const tabBcra = {
     this.cacheDomElements();
     this.setupEventListeners();
     this.fetchCatalog();
-    this.fetchMethodologies();
     this.initialized = true;
   },
 
@@ -35,7 +46,11 @@ export const tabBcra = {
       toggleSidebarBtn: document.getElementById('toggleSidebarBtn'),
       variableSearch: document.getElementById('variableSearch'),
       clearBcraSearchBtn: document.getElementById('clearBcraSearchBtn'),
+      bcraCategoryFilter: document.getElementById('bcraCategoryFilter'),
       variablesList: document.getElementById('variablesList'),
+      bcraVariablesMoreWrap: document.getElementById('bcraVariablesMoreWrap'),
+      bcraCatalogCountInfo: document.getElementById('bcraCatalogCountInfo'),
+      btnBcraShowMore: document.getElementById('btnBcraShowMore'),
       loadingVariables: document.getElementById('loadingVariables'),
       errorVariables: document.getElementById('errorVariables'),
       retryVariablesBtn: document.getElementById('retryVariablesBtn'),
@@ -92,7 +107,7 @@ export const tabBcra = {
       const li = e.target.closest('li[data-id]');
       if (li) {
         const id = li.getAttribute('data-id');
-        const v = appState.bcra.variables.find(item => String(item.idVariable || item.id || item.codigo) === id);
+        const v = this._variableById.get(id) || appState.bcra.variables.find(item => String(item.idVariable || item.id || item.codigo) === id);
         if (v) this.handleVariableSelect(v);
       }
     });
@@ -169,18 +184,91 @@ export const tabBcra = {
           this.dom.variableSearch.focus();
         }
         this.dom.clearBcraSearchBtn.classList.add('hidden');
-        appState.bcra.filteredVariables = [...appState.bcra.variables];
+        this.applyCatalogFilters(true);
+      });
+    }
+
+    if (this.dom.bcraCategoryFilter) {
+      this.dom.bcraCategoryFilter.addEventListener('change', (e) => {
+        appState.bcra.selectedCategory = e?.target?.value || '';
+        this.applyCatalogFilters(true);
+      });
+    }
+
+    if (this.dom.btnBcraShowMore) {
+      this.dom.btnBcraShowMore.addEventListener('click', () => {
+        appState.bcra.listDisplayLimit = (appState.bcra.listDisplayLimit || BCRA_LIST_PAGE_SIZE) + BCRA_LIST_PAGE_SIZE;
         this.renderVariablesList();
       });
     }
+  },
+
+  _indexCatalog(list) {
+    this._variableById = new Map();
+    const categories = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const v = list[i];
+      const id = String(v.idVariable || v.id || v.codigo || '');
+      const desc = String(v.descripcion || v.name || '');
+      const cat = String(v.categoria || '').trim();
+      v._searchText = normalizeSearchText(`${id} ${desc} ${cat}`);
+      if (id) this._variableById.set(id, v);
+      if (cat) categories.add(cat);
+    }
+
+    if (this.dom.bcraCategoryFilter && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const prev = appState.bcra.selectedCategory || this.dom.bcraCategoryFilter.value || '';
+      const sortedCats = Array.from(categories).sort((a, b) => a.localeCompare(b, 'es'));
+      const frag = document.createDocumentFragment();
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = `Todas las categorías (${list.length})`;
+      frag.appendChild(allOpt);
+      for (let i = 0; i < sortedCats.length; i++) {
+        const opt = document.createElement('option');
+        opt.value = sortedCats[i];
+        opt.textContent = sortedCats[i];
+        frag.appendChild(opt);
+      }
+      this.dom.bcraCategoryFilter.innerHTML = '';
+      this.dom.bcraCategoryFilter.appendChild(frag);
+      this.dom.bcraCategoryFilter.value = categories.has(prev) ? prev : '';
+      appState.bcra.selectedCategory = this.dom.bcraCategoryFilter.value;
+    }
+  },
+
+  applyCatalogFilters(resetLimit = true) {
+    const query = normalizeSearchText(this.dom.variableSearch?.value || '').trim();
+    const category = appState.bcra.selectedCategory || '';
+    if (resetLimit) {
+      appState.bcra.listDisplayLimit = BCRA_LIST_PAGE_SIZE;
+    }
+
+    if (!query && !category) {
+      appState.bcra.filteredVariables = [...appState.bcra.variables];
+    } else {
+      const filtered = [];
+      const vars = appState.bcra.variables;
+      for (let i = 0; i < vars.length; i++) {
+        const v = vars[i];
+        if (category && String(v.categoria || '').trim() !== category) continue;
+        if (query) {
+          const hay = v._searchText || normalizeSearchText(`${v.idVariable || v.id || ''} ${v.descripcion || ''}`);
+          if (!hay.includes(query)) continue;
+        }
+        filtered.push(v);
+      }
+      appState.bcra.filteredVariables = filtered;
+    }
+    this.renderVariablesList();
   },
 
   async fetchCatalog() {
     const cached = clientCache.get('bcra_catalog');
     if (cached && cached.length > 0) {
       appState.bcra.variables = cached;
-      appState.bcra.filteredVariables = [...cached];
-      this.renderVariablesList();
+      this._indexCatalog(cached);
+      this.applyCatalogFilters(true);
       return;
     }
 
@@ -191,9 +279,9 @@ export const tabBcra = {
     try {
       const list = await fetchBcraCatalog();
       appState.bcra.variables = list;
-      appState.bcra.filteredVariables = [...list];
+      this._indexCatalog(list);
       clientCache.set('bcra_catalog', list, 10 * 60 * 1000);
-      this.renderVariablesList();
+      this.applyCatalogFilters(true);
       updateFreshnessBadge('BCRA • Catálogo actualizado', false);
     } catch (error) {
       console.error('Error cargando variables del BCRA:', error);
@@ -204,20 +292,34 @@ export const tabBcra = {
     }
   },
 
-  async fetchMethodologies() {
-    const cached = clientCache.get('bcra_methodologies');
-    if (cached) {
-      appState.bcra.methodologies = cached;
-      if (appState.bcra.selectedVariable) this.renderMethodology();
+  async loadVariableMethodology(idVariable) {
+    const reqSeq = ++this._methodologyReqSeq;
+    const cacheKey = `bcra_methodology_${idVariable}`;
+    const cached = clientCache.get(cacheKey);
+    if (cached !== null) {
+      if (reqSeq !== this._methodologyReqSeq) return;
+      this._currentMethodology = cached;
+      this.renderMethodology();
       return;
     }
+
+    if (this._methodologyAbortController) {
+      try { this._methodologyAbortController.abort(); } catch (_) {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this._methodologyAbortController = controller;
+
     try {
-      const data = await fetchBcraMethodology();
-      appState.bcra.methodologies = data;
-      clientCache.set('bcra_methodologies', data, 30 * 60 * 1000);
-      if (appState.bcra.selectedVariable) this.renderMethodology();
+      const item = await fetchMethodologyById(idVariable, { signal: controller?.signal });
+      if (reqSeq !== this._methodologyReqSeq) return;
+      if (item) {
+        clientCache.set(cacheKey, item, 30 * 60 * 1000);
+        this._currentMethodology = item;
+        this.renderMethodology();
+      }
     } catch (error) {
-      console.warn('No se pudo cargar la metodología técnica:', error.message);
+      if (error?.name === 'AbortError' || reqSeq !== this._methodologyReqSeq) return;
+      console.warn(`No se pudo cargar metodología bajo demanda para variable ${idVariable}:`, error.message);
     }
   },
 
@@ -290,11 +392,11 @@ export const tabBcra = {
 
   renderVariablesList() {
     if (!this.dom.variablesList) return;
-    const renderSeq = ++this._listRenderSeq;
     this.dom.variablesList.innerHTML = '';
 
     if (appState.bcra.filteredVariables.length === 0) {
       this.dom.variablesList.innerHTML = '<li class="no-results">No se encontraron variables.</li>';
+      if (this.dom.bcraVariablesMoreWrap) this.dom.bcraVariablesMoreWrap.classList.add('hidden');
       return;
     }
 
@@ -355,8 +457,8 @@ export const tabBcra = {
       }
     }
 
-    const INITIAL_WINDOW = 100;
-    const CHUNK_SIZE = 200;
+    const displayLimit = Math.max(BCRA_LIST_PAGE_SIZE, Number(appState.bcra.listDisplayLimit) || BCRA_LIST_PAGE_SIZE);
+    const visibleOthersCount = Math.min(othersList.length, displayLimit);
 
     if (othersList.length > 0) {
       const othersHeader = document.createElement('li');
@@ -365,32 +467,21 @@ export const tabBcra = {
       othersHeader.innerHTML = '<i class="fa-solid fa-chart-simple" aria-hidden="true"></i> Conceptos';
       fragment.appendChild(othersHeader);
 
-      const firstLimit = typeof requestAnimationFrame === 'function'
-        ? Math.min(othersList.length, INITIAL_WINDOW)
-        : othersList.length;
-      for (let i = 0; i < firstLimit; i++) {
+      for (let i = 0; i < visibleOthersCount; i++) {
         fragment.appendChild(createItem(othersList[i]));
       }
     }
 
     this.dom.variablesList.appendChild(fragment);
 
-    if (othersList.length > INITIAL_WINDOW && typeof requestAnimationFrame === 'function') {
-      let cursor = INITIAL_WINDOW;
-      const appendNextChunk = () => {
-        if (renderSeq !== this._listRenderSeq || !this.dom.variablesList) return;
-        const chunkFrag = document.createDocumentFragment();
-        const limit = Math.min(cursor + CHUNK_SIZE, othersList.length);
-        for (let i = cursor; i < limit; i++) {
-          chunkFrag.appendChild(createItem(othersList[i]));
-        }
-        this.dom.variablesList.appendChild(chunkFrag);
-        cursor = limit;
-        if (cursor < othersList.length) {
-          requestAnimationFrame(appendNextChunk);
-        }
-      };
-      requestAnimationFrame(appendNextChunk);
+    if (this.dom.bcraVariablesMoreWrap) {
+      const hasMore = othersList.length > visibleOthersCount;
+      this.dom.bcraVariablesMoreWrap.classList.toggle('hidden', !hasMore);
+      if (hasMore && this.dom.bcraCatalogCountInfo) {
+        const shownTotal = favoritesList.length + visibleOthersCount;
+        const totalFiltered = appState.bcra.filteredVariables.length;
+        this.dom.bcraCatalogCountInfo.textContent = `Mostrando ${shownTotal} de ${totalFiltered} variables`;
+      }
     }
   },
 
@@ -414,18 +505,12 @@ export const tabBcra = {
     if (this.dom.clearBcraSearchBtn) {
       this.dom.clearBcraSearchBtn.classList.toggle('hidden', rawVal.length === 0);
     }
-    const query = rawVal.toLowerCase().trim();
-    appState.bcra.filteredVariables = query
-      ? appState.bcra.variables.filter(v =>
-          String(v.idVariable || v.id || '').toLowerCase().includes(query) ||
-          String(v.descripcion || '').toLowerCase().includes(query)
-        )
-      : [...appState.bcra.variables];
-    this.renderVariablesList();
+    this.applyCatalogFilters(true);
   },
 
   handleVariableSelect(variable) {
     appState.bcra.selectedVariable = variable;
+    this._currentMethodology = null;
     const targetId = String(variable.idVariable || variable.id || variable.codigo);
     const listEl = this.dom.variablesList;
     if (listEl && typeof listEl.querySelector === 'function') {
@@ -448,6 +533,7 @@ export const tabBcra = {
     }
 
     const reqSeq = ++this._historicalReqSeq;
+    this.loadVariableMethodology(targetId);
     this.fetchHistoricalData(variable.idVariable || variable.id, reqSeq);
   },
 
@@ -741,26 +827,35 @@ export const tabBcra = {
   },
 
   renderMethodology() {
+    if (!this.dom.variableDescriptionBody) return;
     this.dom.variableDescriptionBody.innerHTML = '';
-    if (!appState.bcra.selectedVariable) return;
+    const v = appState.bcra.selectedVariable;
+    if (!v) return;
 
-    const idVar = appState.bcra.selectedVariable.idVariable || appState.bcra.selectedVariable.id;
-    const method = appState.bcra.methodologies.find(m => String(m.idVariable || m.id || m.codigoVariable) === String(idVar));
+    const idVar = v.idVariable || v.id;
+    const method = this._currentMethodology ||
+      (appState.bcra.methodologies || []).find(m => String(m.idVariable || m.id || m.codigoVariable) === String(idVar));
 
-    if (method) {
+    if (method && (method.detalle || method.descripcion || method.observaciones)) {
+      const textoDesc = method.detalle || method.descripcion || 'Sin descripción metodológica cargada.';
       this.dom.variableDescriptionBody.innerHTML = `
-        <p><strong>Descripción Técnica:</strong> ${escapeHtml(method.descripcion || 'Sin descripción metodológica cargada.')}</p>
-        <p><strong>Periodicidad:</strong> ${escapeHtml(method.periodicidad || 'Diaria/Mensual según variable.')}</p>
+        <p><strong>Descripción Técnica:</strong> ${escapeHtml(textoDesc)}</p>
+        <p><strong>Periodicidad:</strong> ${escapeHtml(method.periodicidad || v.periodicidad || this.detectPeriodicidad(v.descripcion || ''))}</p>
+        ${v.categoria ? `<p><strong>Categoría:</strong> ${escapeHtml(v.categoria)}</p>` : ''}
+        ${v.unidadExpresion ? `<p><strong>Unidad de Expresión:</strong> ${escapeHtml(v.unidadExpresion)}</p>` : ''}
         ${method.observaciones ? `<p><strong>Observaciones:</strong> ${escapeHtml(method.observaciones)}</p>` : ''}
       `;
     } else {
-      const desc = appState.bcra.selectedVariable.descripcion || 'No especificado';
+      const desc = v.descripcion || 'No especificado';
+      const periodicidad = v.periodicidad || this.detectPeriodicidad(desc);
       this.dom.variableDescriptionBody.innerHTML = `
         <p>Esta variable monetaria corresponde al código identificador <strong>${escapeHtml(idVar)}</strong> dentro del sistema del Banco Central de la República Argentina (BCRA).</p>
         <ul>
           <li><strong>Identificador:</strong> Variable ${escapeHtml(idVar)}</li>
           <li><strong>Nombre Oficial:</strong> ${escapeHtml(desc)}</li>
-          <li><strong>Frecuencia de actualización estimada:</strong> ${escapeHtml(this.detectPeriodicidad(desc))}</li>
+          ${v.categoria ? `<li><strong>Categoría:</strong> ${escapeHtml(v.categoria)}</li>` : ''}
+          ${v.unidadExpresion ? `<li><strong>Unidad de Expresión:</strong> ${escapeHtml(v.unidadExpresion)}</li>` : ''}
+          <li><strong>Frecuencia de actualización:</strong> ${escapeHtml(periodicidad)}</li>
           <li><strong>Origen de datos:</strong> Base de datos de Estadísticas Monetarias del BCRA (API v4.0).</li>
         </ul>
       `;

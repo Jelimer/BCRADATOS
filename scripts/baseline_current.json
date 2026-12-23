@@ -1,0 +1,184 @@
+{
+  "schemaVersion": "1.0.0",
+  "capturedAt": "2026-12-23T14:59:51.384Z",
+  "phase": "baseline",
+  "environment": {
+    "nodeVersion": "v22.18.0",
+    "platform": "win32",
+    "arch": "x64",
+    "browser": "Chrome/159.0.8154.113"
+  },
+  "benchmarks": {
+    "coldStart": {
+      "runs": 5,
+      "samplesMs": [
+        215.03,
+        146.44,
+        193.08,
+        172.23,
+        154.91
+      ],
+      "avgMs": 176.34,
+      "p50Ms": 172.23,
+      "p95Ms": 215.03,
+      "minMs": 146.44,
+      "maxMs": 215.03
+    },
+    "concurrentBurst": {
+      "concurrency": 10,
+      "upstreamDelayMs": 120,
+      "upstreamCalls": 1,
+      "totalBurstMs": 180.72,
+      "p50Ms": 173.77,
+      "p95Ms": 176.55,
+      "minMs": 173.51,
+      "maxMs": 176.55,
+      "statusCounts": {
+        "200": 10
+      },
+      "xCacheCounts": {
+        "MISS": 1,
+        "HIT": 0,
+        "COALESCED": 9,
+        "BYPASS": 0,
+        "OTHER": 0
+      }
+    },
+    "bymaDegradedFlow": {
+      "panelPublicBonds": {
+        "status": 200,
+        "latencyMs": 423.18,
+        "rawBytes": 643786,
+        "gzipBytes": 39431,
+        "xCache": "MISS",
+        "isFallback": false,
+        "marketOpen": true,
+        "bondCount": 1111,
+        "hasTechnicalSheetInPanel": false,
+        "hasHistoricalSeriesInPanel": false
+      },
+      "bondInfoAL30": {
+        "status": 200,
+        "latencyMs": 293.59,
+        "rawBytes": 1662,
+        "gzipBytes": 913,
+        "xCache": "MISS",
+        "isFallback": false
+      },
+      "historicoAL30": {
+        "status": 200,
+        "latencyMs": 172.69,
+        "rawBytes": 12925,
+        "gzipBytes": 5052,
+        "xCache": "MISS",
+        "isFallback": false
+      },
+      "totalFlowMs": 889.46
+    },
+    "staticRevalidation": {
+      "/": {
+        "status": 200,
+        "cacheControl": "no-cache, must-revalidate",
+        "pragma": null,
+        "etag": "W/\"19230-1a24ea44246\"",
+        "rawBytes": 102960,
+        "gzipBytes": 16777,
+        "conditionalStatus": 304,
+        "conditionalWireBytes": 0
+      },
+      "/style.css": {
+        "status": 200,
+        "cacheControl": "no-cache, must-revalidate",
+        "pragma": null,
+        "etag": "W/\"101f8-1a24ea44299\"",
+        "rawBytes": 66040,
+        "gzipBytes": 11972,
+        "conditionalStatus": 304,
+        "conditionalWireBytes": 0
+      },
+      "/app.js": {
+        "status": 200,
+        "cacheControl": "no-cache, must-revalidate",
+        "pragma": null,
+        "etag": "W/\"229f-1a24ea23440\"",
+        "rawBytes": 8863,
+        "gzipBytes": 2708,
+        "conditionalStatus": 304,
+        "conditionalWireBytes": 0
+      }
+    },
+    "frontendMicrobenchmarks": {
+      "indecEmae1000": {
+        "points": 1000,
+        "iterations": 20,
+        "equivalent": true,
+        "findIndexPatternMs": {
+          "avgMs": 1.92,
+          "p50Ms": 1.62,
+          "p95Ms": 4.57
+        },
+        "mapLookupPatternMs": {
+          "avgMs": 0.16,
+          "p50Ms": 0.14,
+          "p95Ms": 0.27
+        },
+        "localeCompareSortMs": {
+          "avgMs": 0.97,
+          "p95Ms": 0.17
+        },
+        "lexicographicSortMs": {
+          "avgMs": 0.03,
+          "p95Ms": 0.05
+        }
+      },
+      "bcraChartPrep5000": {
+        "points": 5000,
+        "iterations": 50,
+        "equivalent": true,
+        "multiPassPatternMs": {
+          "avgMs": 0.72,
+          "p50Ms": 0.61,
+          "p95Ms": 1.52
+        },
+        "singlePassPatternMs": {
+          "avgMs": 0.63,
+          "p50Ms": 0.61,
+          "p95Ms": 1.08
+        }
+      }
+    },
+    "browserCDP": {
+      "skipped": false,
+      "browser": "Chrome/159.0.8154.113",
+      "initialLoad": {
+        "domContentLoadedMs": 233,
+        "loadEventMs": 371.1,
+        "firstPaintMs": 228,
+        "firstContentfulPaintMs": 228,
+        "totalDomNodes": 4074,
+        "localTransferredBytes": 145500,
+        "totalTransferredBytes": 463449,
+        "localRequestCount": 17,
+        "consoleErrorCount": 0,
+        "pageErrorCount": 0
+      },
+      "reload": {
+        "localTransferredBytes": 32163,
+        "totalTransferredBytes": 32163,
+        "localRequestCount": 17,
+        "status304Count": 14
+      },
+      "tabSwitchLatencyMs": {
+        "indec": 24.8,
+        "dolares": 33.9,
+        "byma": 36,
+        "comparador": 39.2,
+        "hipotecarios": 35,
+        "consultas": 32.3,
+        "bcra": 23.5,
+        "avgMs": 32.1,
+        "totalMs": 224.7
+      }
+    }
+  }
+}

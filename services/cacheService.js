@@ -15,10 +15,12 @@ class CacheService {
     this.maxEntries = options.maxEntries || 2000;
     this.cleanupIntervalMs = options.cleanupIntervalMs || 60000;
 
-    /** @type {Map<string, { value: any, expiresAt: number, createdAt: number, hits: number }>} */
+    /** @type {Map<string, { value: any, expiresAt: number, staleUntil: number, createdAt: number, hits: number, serialized: any }>} */
     this.store = new Map();
     /** @type {Set<Function>} */
     this._clearListeners = new Set();
+    /** @type {number} */
+    this._epoch = 0;
 
     this.stats = {
       hits: 0,
@@ -70,9 +72,12 @@ class CacheService {
     const now = Date.now();
 
     if (entry.expiresAt <= now) {
-      this.store.delete(key);
+      const staleUntil = entry.staleUntil || entry.expiresAt;
+      if (staleUntil <= now) {
+        this.store.delete(key);
+        this.stats.expirations++;
+      }
       this.stats.misses++;
-      this.stats.expirations++;
       return null;
     }
 
@@ -91,14 +96,23 @@ class CacheService {
    * @param {string} key 
    * @param {any} value 
    * @param {number} [ttlSeconds] 
+   * @param {Object} [options]
+   * @param {number} [options.staleTtlSeconds=0] Ventana adicional SWR en segundos
+   * @param {Object|null} [options.serialized=null] Buffers pre-serializados/pre-comprimidos
+   * @param {number} [options.createdAt] Timestamp de creación opcional
    */
-  set(key, value, ttlSeconds) {
+  set(key, value, ttlSeconds, options = {}) {
     const ttl = (typeof ttlSeconds === 'number' && ttlSeconds > 0)
       ? ttlSeconds
       : this.defaultTTL;
 
-    const now = Date.now();
+    const staleTtl = (options && typeof options.staleTtlSeconds === 'number' && options.staleTtlSeconds > 0)
+      ? options.staleTtlSeconds
+      : 0;
+
+    const now = (options && typeof options.createdAt === 'number') ? options.createdAt : Date.now();
     const expiresAt = now + (ttl * 1000);
+    const staleUntil = expiresAt + (staleTtl * 1000);
 
     // Si ya existe la clave, eliminarla primero para actualizar posición LRU
     if (this.store.has(key)) {
@@ -115,8 +129,10 @@ class CacheService {
     this.store.set(key, {
       value,
       expiresAt,
+      staleUntil,
       createdAt: now,
-      hits: 0
+      hits: 0,
+      serialized: (options && options.serialized) ? options.serialized : null
     });
 
     this.stats.sets++;
@@ -130,9 +146,13 @@ class CacheService {
   has(key) {
     if (!this.store.has(key)) return false;
     const entry = this.store.get(key);
-    if (entry.expiresAt <= Date.now()) {
-      this.store.delete(key);
-      this.stats.expirations++;
+    const now = Date.now();
+    if (entry.expiresAt <= now) {
+      const staleUntil = entry.staleUntil || entry.expiresAt;
+      if (staleUntil <= now) {
+        this.store.delete(key);
+        this.stats.expirations++;
+      }
       return false;
     }
     return true;
@@ -154,9 +174,12 @@ class CacheService {
     const now = Date.now();
 
     if (entry.expiresAt <= now) {
-      this.store.delete(key);
+      const staleUntil = entry.staleUntil || entry.expiresAt;
+      if (staleUntil <= now) {
+        this.store.delete(key);
+        this.stats.expirations++;
+      }
       this.stats.misses++;
-      this.stats.expirations++;
       return null;
     }
 
@@ -171,8 +194,51 @@ class CacheService {
       value: entry.value,
       ttlRemaining: Math.max(0, Math.ceil((entry.expiresAt - now) / 1000)),
       createdAt: entry.createdAt,
-      hits: entry.hits
+      hits: entry.hits,
+      serialized: entry.serialized || null,
+      _entryRef: entry
     };
+  }
+
+  /**
+   * Obtiene una entrada expirada dentro de la ventana stale-while-revalidate sin alterar getStats().
+   * @param {string} key
+   * @param {number} [staleTtlSeconds=0]
+   * @returns {{ data: any, createdAt: number, expiresAt: number, ageMs: number, serialized?: any } | null}
+   */
+  getStaleEntry(key, staleTtlSeconds = 0) {
+    if (!this.store.has(key)) return null;
+    const entry = this.store.get(key);
+    const now = Date.now();
+    const effectiveWindowMs = (typeof staleTtlSeconds === 'number' && staleTtlSeconds > 0)
+      ? staleTtlSeconds * 1000
+      : Math.max(0, (entry.staleUntil || entry.expiresAt) - entry.expiresAt);
+    const staleDeadline = entry.expiresAt + effectiveWindowMs;
+
+    if (now > staleDeadline) {
+      this.store.delete(key);
+      this.stats.expirations++;
+      return null;
+    }
+
+    const result = {
+      data: entry.value,
+      createdAt: entry.createdAt,
+      expiresAt: entry.expiresAt,
+      ageMs: Math.max(0, now - entry.createdAt)
+    };
+    if (entry.serialized) {
+      result.serialized = entry.serialized;
+    }
+    return result;
+  }
+
+  /**
+   * Retorna la época actual de la caché (se incrementa en cada clear()).
+   * @returns {number}
+   */
+  getEpoch() {
+    return this._epoch;
   }
 
   /**
@@ -205,6 +271,7 @@ class CacheService {
    * Limpia toda la caché y resetea las entradas.
    */
   clear() {
+    this._epoch++;
     this.store.clear();
     for (const listener of this._clearListeners) {
       try {
@@ -214,14 +281,15 @@ class CacheService {
   }
 
   /**
-   * Purga todas las entradas que hayan expirado.
+   * Purga todas las entradas que hayan expirado (respetando ventana SWR si aplica).
    * @returns {number} Cantidad de entradas eliminadas
    */
   purgeExpired() {
     const now = Date.now();
     let purged = 0;
     for (const [key, entry] of this.store.entries()) {
-      if (entry.expiresAt <= now) {
+      const deadline = entry.staleUntil || entry.expiresAt;
+      if (deadline <= now) {
         this.store.delete(key);
         this.stats.expirations++;
         purged++;

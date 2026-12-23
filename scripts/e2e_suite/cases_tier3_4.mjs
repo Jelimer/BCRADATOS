@@ -380,6 +380,29 @@ export const TIER3_CASES = [
     title: 'Pairwise: Dark + Mobile 375x812 + INDEC 6M PNG -> BYMA CER TX26 (expired) & TX28 (future)',
     async run(cdp, ctx) {
       await cdp.clearBrowserState(ctx.baseUrl, { theme: 'dark' });
+      await cdp.setFetchInterceptor(async ({ url }) => {
+        if (url.includes('/api/byma/panel/public-bonds')) {
+          return {
+            status: 200,
+            body: {
+              marketOpen: false,
+              isFallback: true,
+              data: [
+                { symbol: 'AL30', description: 'Bono Rep. Argentina 2030', trade: 75000, imbalance: 0.01, volumeAmount: 900000, denominationCcy: 'ARS', category: 'soberano_usd' },
+                { symbol: 'TX26', description: 'Boncer 2026 (Vencido)', trade: 1800, imbalance: 0, volumeAmount: 100000, denominationCcy: 'ARS', category: 'soberano_cer' },
+                { symbol: 'TX28', description: 'Boncer 2028', trade: 2100, imbalance: 0.02, volumeAmount: 400000, denominationCcy: 'ARS', category: 'soberano_cer' }
+              ]
+            }
+          };
+        }
+        if (url.includes('/api/byma/bond-info/TX26') || url.includes('/api/byma/bond-info/TX28')) {
+          return { status: 200, body: { data: [] } };
+        }
+        if (url.includes('/api/byma/historico/TX26') || url.includes('/api/byma/historico/TX28')) {
+          return { status: 200, body: { s: 'no_data', t: [], c: [] } };
+        }
+        return null;
+      });
       await cdp.setViewport(375, 812, true);
       await cdp.click('#toggleSidebarBtn');
       await sleep(150);

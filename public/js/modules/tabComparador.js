@@ -14,6 +14,9 @@ import {
   fetchComisiones,
   fetchPrestamos,
   fetchHipotecarios,
+  fetchTarjetasCredito,
+  fetchPrestamosPrendarios,
+  fetchCajasAhorro,
   fetchMercadoLive,
   fetchCotizacionesLive
 } from './api.js';
@@ -47,13 +50,42 @@ const UVA_SOURCE_LABELS = {
   default_fallback: 'Referencia de contingencia'
 };
 
+function computeHipoDigest(banks) {
+  if (!Array.isArray(banks) || banks.length === 0) return '0';
+  let sum = 0;
+  for (let i = 0; i < banks.length; i++) {
+    const b = banks[i];
+    const tCli = Math.round((Number(b?.tnaClientes) || 0) * 100);
+    const tNoCli = Math.round((Number(b?.tnaNoClientes) || 0) * 100);
+    const cft = Math.round((Number(b?.cftMaximo) || 0) * 100);
+    const plazo = Number(b?.plazoMaxAnos) || 0;
+    const ltv = Number(b?.ltvMax) || 0;
+    sum = (sum * 31 + tCli + tNoCli + cft + plazo + ltv) % 1000000007;
+  }
+  const first = banks[0];
+  const last = banks[banks.length - 1];
+  return `${banks.length}:${sum}:${first?.id || ''}:${first?.fechaInformacion || ''}:${last?.id || ''}:${last?.fechaInformacion || ''}`;
+}
+
+function parseNullableNum(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 export const tabComparador = {
   initialized: false,
   _initPromise: null,
   _listenersBound: false,
   _contingencyToastShown: false,
   _lastModalTrigger: null,
-  activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'prestamos', 'cuentasRemuneradas', 'hipotecarios'
+  _lastHipoRenderKey: null,
+  _lastHipoKpisKey: null,
+  _lastUvaLabelKey: null,
+  _lastSimKey: null,
+  _tarjetasDisplayLimit: 100,
+  _prendariosDisplayLimit: 100,
+  activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios'
   hipoFilter: 'todos',
 
   async init(initialSubTab = null) {
@@ -64,16 +96,18 @@ export const tabComparador = {
 
     if (this.initialized) {
       this.applySubTabUI(this.activeTab);
-      this.updateUvaLabel();
-      this.updateHipotecariosKpis();
-      this.recalculateSimulator();
-      if (this.activeTab !== 'hipotecarios') {
+      if (this.activeTab === 'hipotecarios') {
+        this.updateUvaLabel();
+        this.updateHipotecariosKpis();
+        this.recalculateSimulator({ skipTable: true });
+        this.renderHipotecarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+      } else {
         this.render();
-      }
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => {
-          if (appState.comparador.pfChart) appState.comparador.pfChart.resize();
-        });
+        if (this.activeTab === 'plazosFijos' && typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (appState.comparador.pfChart) appState.comparador.pfChart.resize();
+          });
+        }
       }
       return;
     }
@@ -89,19 +123,35 @@ export const tabComparador = {
         const btnPrest = document.getElementById('btnShowPrestamos');
         const btnRem = document.getElementById('btnShowCuentasRemuneradas');
         const btnHipo = document.getElementById('btnShowHipotecarios');
+        const btnCajas = document.getElementById('btnShowCajasAhorro');
+        const btnTarj = document.getElementById('btnShowTarjetas');
+        const btnPrend = document.getElementById('btnShowPrendarios');
 
         if (btnPf) btnPf.addEventListener('click', () => this.switchSubTab('plazosFijos'));
         if (btnCom) btnCom.addEventListener('click', () => this.switchSubTab('comisiones'));
         if (btnPrest) btnPrest.addEventListener('click', () => this.switchSubTab('prestamos'));
         if (btnRem) btnRem.addEventListener('click', () => this.switchSubTab('cuentasRemuneradas'));
         if (btnHipo) btnHipo.addEventListener('click', () => this.switchSubTab('hipotecarios'));
+        if (btnCajas) btnCajas.addEventListener('click', () => this.switchSubTab('cajasAhorro'));
+        if (btnTarj) btnTarj.addEventListener('click', () => this.switchSubTab('tarjetas'));
+        if (btnPrend) btnPrend.addEventListener('click', () => this.switchSubTab('prendarios'));
 
         const searchInput = document.getElementById('bankSearchInput');
         const clearSearchBtn = document.getElementById('clearBankSearchBtn');
+        const handleSearchChange = () => {
+          const filterText = searchInput?.value.toLowerCase().trim() || '';
+          this._tarjetasDisplayLimit = 100;
+          this._prendariosDisplayLimit = 100;
+          if (this.activeTab === 'plazosFijos') {
+            this.renderPlazosFijosTableOnly(filterText);
+          } else {
+            this.render();
+          }
+        };
         if (searchInput) {
           searchInput.addEventListener('input', debounce(() => {
             if (clearSearchBtn) clearSearchBtn.classList.toggle('hidden', searchInput.value.length === 0);
-            this.render();
+            handleSearchChange();
           }, 150));
         }
         if (clearSearchBtn) {
@@ -111,7 +161,7 @@ export const tabComparador = {
               searchInput.focus();
             }
             clearSearchBtn.classList.add('hidden');
-            this.render();
+            handleSearchChange();
           });
         }
 
@@ -184,10 +234,26 @@ export const tabComparador = {
         const pfSimCapital = document.getElementById('pfSimCapital');
         const pfSimPlazo = document.getElementById('pfSimPlazo');
         const pfSimPerfil = document.getElementById('pfSimPerfil');
-        const reRenderPf = () => this.renderPlazosFijos(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
-        if (pfSimCapital) pfSimCapital.addEventListener('input', debounce(reRenderPf, 100));
-        if (pfSimPlazo) pfSimPlazo.addEventListener('change', reRenderPf);
-        if (pfSimPerfil) pfSimPerfil.addEventListener('change', reRenderPf);
+        const reRenderPfTableOnly = () => this.renderPlazosFijosTableOnly(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+        if (pfSimCapital) pfSimCapital.addEventListener('input', debounce(reRenderPfTableOnly, 100));
+        if (pfSimPlazo) pfSimPlazo.addEventListener('change', reRenderPfTableOnly);
+        if (pfSimPerfil) pfSimPerfil.addEventListener('change', reRenderPfTableOnly);
+
+        const btnTarjetasMore = document.getElementById('btnTarjetasShowMore');
+        if (btnTarjetasMore) {
+          btnTarjetasMore.addEventListener('click', () => {
+            this._tarjetasDisplayLimit += 100;
+            this.renderTarjetas(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+          });
+        }
+
+        const btnPrendariosMore = document.getElementById('btnPrendariosShowMore');
+        if (btnPrendariosMore) {
+          btnPrendariosMore.addEventListener('click', () => {
+            this._prendariosDisplayLimit += 100;
+            this.renderPrendarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+          });
+        }
 
         const btnPfTrad = document.getElementById('btnPfTablaTradicional');
         const btnPfUva = document.getElementById('btnPfTablaUva');
@@ -210,7 +276,10 @@ export const tabComparador = {
         const tableSortConfigs = [
           { tableId: 'plazosFijosTable', tabKey: 'plazosFijos', defaultKey: 'tna', defaultDir: 'desc' },
           { tableId: 'comisionesTable', tabKey: 'comisiones', defaultKey: 'mensual', defaultDir: 'asc' },
+          { tableId: 'cajasAhorroTable', tabKey: 'cajasAhorro', defaultKey: 'entidad', defaultDir: 'asc' },
+          { tableId: 'tarjetasTable', tabKey: 'tarjetas', defaultKey: 'comisionMantenimiento', defaultDir: 'asc' },
           { tableId: 'prestamosTable', tabKey: 'prestamos', defaultKey: 'tna', defaultDir: 'asc' },
+          { tableId: 'prendariosTable', tabKey: 'prendarios', defaultKey: 'tna', defaultDir: 'asc' },
           { tableId: 'cuentasRemuneradasTable', tabKey: 'cuentasRemuneradas', defaultKey: 'apy', defaultDir: 'desc' },
           { tableId: 'hipotecariosTable', tabKey: 'hipotecarios', defaultKey: 'tnaClientes', defaultDir: 'asc' }
         ];
@@ -224,7 +293,7 @@ export const tabComparador = {
             if (!th) return;
             const key = th.getAttribute('data-sort-key');
             const prev = appState.comparador.sortState[tabKey] || { key: defaultKey, dir: defaultDir };
-            const nextDir = (prev.key === key && prev.dir === 'desc') ? 'asc' : (prev.key === key && prev.dir === 'asc' ? 'desc' : (key === 'entidad' || key === 'nombre' || key === 'producto' || key === 'canal' ? 'asc' : 'desc'));
+            const nextDir = (prev.key === key && prev.dir === 'desc') ? 'asc' : (prev.key === key && prev.dir === 'asc' ? 'desc' : (key === 'entidad' || key === 'nombre' || key === 'producto' || key === 'canal' || key === 'codigoEntidad' ? 'asc' : 'desc'));
             appState.comparador.sortState[tabKey] = { key, dir: nextDir };
 
             thead.querySelectorAll('th[data-sort-key]').forEach(col => {
@@ -257,8 +326,6 @@ export const tabComparador = {
       this.applySubTabUI(this.activeTab);
       await this.fetchData();
       this.applySubTabUI(this.activeTab);
-      this.updateUvaLabel();
-      this.updateHipotecariosKpis();
       this.recalculateSimulator({ skipTable: true });
       this.initialized = true;
     })().finally(() => {
@@ -271,19 +338,30 @@ export const tabComparador = {
   async forceRefresh() {
     clientCache.delete('transparencia_comparador');
     clientCache.delete('plazos_fijos_historico');
+    clientCache.delete('transparencia_tarjetas');
+    clientCache.delete('transparencia_prendarios');
+    clientCache.delete('transparencia_cajas_ahorro');
+    this._lastHipoRenderKey = null;
+    this._lastHipoKpisKey = null;
+    this._lastSimKey = null;
+    this._lastUvaLabelKey = null;
     await this.fetchData({ forceRefresh: true });
-    this.updateUvaLabel();
-    this.updateHipotecariosKpis();
+    if (this.activeTab === 'tarjetas' || this.activeTab === 'prendarios' || this.activeTab === 'cajasAhorro') {
+      await this.ensureSubTabData(this.activeTab, { forceRefresh: true });
+    }
     this.recalculateSimulator({ skipTable: true });
     showToast('Datos del comparador y tasas actualizados.', 'success');
   },
 
   applySubTabUI(tab) {
-    const tabs = ['plazosFijos', 'comisiones', 'prestamos', 'cuentasRemuneradas', 'hipotecarios'];
+    const tabs = ['plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios'];
     const tabBtns = {
       plazosFijos: document.getElementById('btnShowPlazosFijos'),
       comisiones: document.getElementById('btnShowComisiones'),
+      cajasAhorro: document.getElementById('btnShowCajasAhorro'),
+      tarjetas: document.getElementById('btnShowTarjetas'),
       prestamos: document.getElementById('btnShowPrestamos'),
+      prendarios: document.getElementById('btnShowPrendarios'),
       cuentasRemuneradas: document.getElementById('btnShowCuentasRemuneradas'),
       hipotecarios: document.getElementById('btnShowHipotecarios')
     };
@@ -305,7 +383,86 @@ export const tabComparador = {
     this.activeTab = tab;
     appState.comparador.activeTab = tab;
     this.applySubTabUI(tab);
+    if (tab === 'cajasAhorro' || tab === 'tarjetas' || tab === 'prendarios') {
+      this.ensureSubTabData(tab);
+      return;
+    }
     this.render();
+  },
+
+  async ensureSubTabData(tab, { forceRefresh = false } = {}) {
+    const filterText = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
+
+    if (tab === 'cajasAhorro') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_cajas_ahorro') : null;
+      if (cached) {
+        appState.comparador.cajasAhorro = cached;
+        this.renderCajasAhorro(filterText);
+        return;
+      }
+      const tbody = document.getElementById('cajasAhorroTableBody');
+      if (tbody && appState.comparador.cajasAhorro.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">Cargando cajas de ahorro del BCRA...</td></tr>';
+      }
+      try {
+        const res = await fetchCajasAhorro({ forceRefresh });
+        const list = Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []);
+        appState.comparador.cajasAhorro = list;
+        clientCache.set('transparencia_cajas_ahorro', list, 5 * 60 * 1000);
+      } catch (err) {
+        console.warn('[Comparador] Error cargando cajas de ahorro:', err.message);
+        appState.comparador.cajasAhorro = [];
+      }
+      if (this.activeTab === 'cajasAhorro') this.renderCajasAhorro(filterText);
+      return;
+    }
+
+    if (tab === 'tarjetas') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_tarjetas') : null;
+      if (cached) {
+        appState.comparador.tarjetas = cached;
+        this.renderTarjetas(filterText);
+        return;
+      }
+      const tbody = document.getElementById('tarjetasTableBody');
+      if (tbody && appState.comparador.tarjetas.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">Cargando tarjetas de crédito del BCRA...</td></tr>';
+      }
+      try {
+        const res = await fetchTarjetasCredito({ forceRefresh });
+        const list = Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []);
+        appState.comparador.tarjetas = list;
+        clientCache.set('transparencia_tarjetas', list, 5 * 60 * 1000);
+      } catch (err) {
+        console.warn('[Comparador] Error cargando tarjetas de crédito:', err.message);
+        appState.comparador.tarjetas = [];
+      }
+      if (this.activeTab === 'tarjetas') this.renderTarjetas(filterText);
+      return;
+    }
+
+    if (tab === 'prendarios') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_prendarios') : null;
+      if (cached) {
+        appState.comparador.prendarios = cached;
+        this.renderPrendarios(filterText);
+        return;
+      }
+      const tbody = document.getElementById('prendariosTableBody');
+      if (tbody && appState.comparador.prendarios.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">Cargando préstamos prendarios del BCRA...</td></tr>';
+      }
+      try {
+        const res = await fetchPrestamosPrendarios({ forceRefresh });
+        const list = Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []);
+        appState.comparador.prendarios = list;
+        clientCache.set('transparencia_prendarios', list, 5 * 60 * 1000);
+      } catch (err) {
+        console.warn('[Comparador] Error cargando préstamos prendarios:', err.message);
+        appState.comparador.prendarios = [];
+      }
+      if (this.activeTab === 'prendarios') this.renderPrendarios(filterText);
+    }
   },
 
   updateUvaLabel() {
@@ -313,6 +470,9 @@ export const tabComparador = {
     if (!labelEl) return;
     const uva = Number(appState.comparador.valorUva) || 2196.12;
     const src = appState.comparador.uvaSource || 'default_fallback';
+    const key = `${uva}|${src}`;
+    if (this._lastUvaLabelKey === key && labelEl.textContent !== '-') return;
+    this._lastUvaLabelKey = key;
     const srcText = UVA_SOURCE_LABELS[src] || src;
     labelEl.textContent = `$${formatValue(uva)}`;
     labelEl.title = `Fuente UVA: ${srcText}`;
@@ -328,6 +488,10 @@ export const tabComparador = {
   },
 
   async fetchData({ forceRefresh = false } = {}) {
+    this._lastHipoRenderKey = null;
+    this._lastHipoKpisKey = null;
+    this._lastSimKey = null;
+    this._lastUvaLabelKey = null;
     const cached = !forceRefresh ? clientCache.get('transparencia_comparador') : null;
     if (cached) {
       appState.comparador.plazosFijos = cached.plazosFijos || [];
@@ -548,8 +712,14 @@ export const tabComparador = {
       this.renderPlazosFijos(filterText);
     } else if (this.activeTab === 'comisiones') {
       this.renderComisiones(filterText);
+    } else if (this.activeTab === 'cajasAhorro') {
+      this.renderCajasAhorro(filterText);
+    } else if (this.activeTab === 'tarjetas') {
+      this.renderTarjetas(filterText);
     } else if (this.activeTab === 'prestamos') {
       this.renderPrestamos(filterText);
+    } else if (this.activeTab === 'prendarios') {
+      this.renderPrendarios(filterText);
     } else if (this.activeTab === 'cuentasRemuneradas') {
       tabCripto.loadRendimientos(filterText);
     } else if (this.activeTab === 'hipotecarios') {
@@ -593,11 +763,7 @@ export const tabComparador = {
     if (wrapUva) wrapUva.classList.toggle('hidden', !isUva);
 
     const filterText = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
-    if (isUva) {
-      this.renderPlazosFijosUva(filterText);
-    } else {
-      this.renderPlazosFijos(filterText);
-    }
+    this.renderPlazosFijosTableOnly(filterText);
   },
 
   renderPlazosFijosKpis() {
@@ -860,7 +1026,10 @@ export const tabComparador = {
   renderPlazosFijos(filterText) {
     this.renderPlazosFijosKpis();
     this.renderPlazosFijosHistoricoChart();
+    this.renderPlazosFijosTableOnly(filterText);
+  },
 
+  renderPlazosFijosTableOnly(filterText = '') {
     if (appState.comparador.plazosFijosSubMode === 'uva') {
       this.renderPlazosFijosUva(filterText);
       return;
@@ -1128,6 +1297,10 @@ export const tabComparador = {
   updateHipotecariosKpis() {
     const banks = appState.comparador.hipotecarios || [];
     const res = appState.comparador.hipoResumen || {};
+    const kpiKey = `${banks.length}|${res.totalLineasUva || appState.comparador.hipoTotalLineasUva || 0}|${appState.comparador.hipoDataSource}|${res.fechaUltimaDDJJ || appState.comparador.hipoFechaDDJJ || ''}`;
+    const elMin = document.getElementById('hipoKpiMinTasa');
+    if (this._lastHipoKpisKey === kpiKey && elMin && elMin.textContent !== '-') return;
+    this._lastHipoKpisKey = kpiKey;
 
     const minBank = banks.length > 0 ? banks.reduce((m, b) => (!m || b.tnaClientes < m.tnaClientes ? b : m), null) : null;
     const plazoMax = res.plazoMaxSistema || banks.reduce((m, b) => Math.max(m, b.plazoMaxAnos || 0), 30);
@@ -1137,7 +1310,6 @@ export const tabComparador = {
     const totalLineas = res.totalLineasUva || appState.comparador.hipoTotalLineasUva || banks.length;
     const fechaDdjj = res.fechaUltimaDDJJ || appState.comparador.hipoFechaDDJJ;
 
-    const elMin = document.getElementById('hipoKpiMinTasa');
     const elMinSub = document.getElementById('hipoKpiMinTasaSub');
     if (elMin) elMin.textContent = minBank ? `UVA + ${Number(minBank.tnaClientes).toFixed(2)}%` : '-';
     if (elMinSub) elMinSub.textContent = minBank ? `${minBank.entidad} (TEA ${Number(minBank.teaClientes || minBank.tnaClientes).toFixed(2)}%)` : '-';
@@ -1179,6 +1351,14 @@ export const tabComparador = {
 
     const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1645;
     const valorUva = (appState.comparador && appState.comparador.valorUva) || 2196.12;
+    const banks = appState.comparador.hipotecarios || [];
+    const hipoDigest = computeHipoDigest(banks);
+    const simKey = `${valorPropiedadUsd}|${ltv}|${plazoAnos}|${condicion}|${mepPrice}|${valorUva}|${hipoDigest}`;
+    if (skipTable && this._lastSimKey === simKey) {
+      const elMontoPrestamo = document.getElementById('simMontoPrestamo');
+      if (elMontoPrestamo && elMontoPrestamo.textContent !== '-') return;
+    }
+    this._lastSimKey = simKey;
 
     const valorPropiedadPesos = valorPropiedadUsd * mepPrice;
     const montoPrestamoPesos = valorPropiedadPesos * (ltv / 100);
@@ -1188,7 +1368,6 @@ export const tabComparador = {
     const anticipoUsd = valorPropiedadUsd * (1 - (ltv / 100));
 
     // Tasa mediana real de mercado según los bancos vigentes
-    const banks = appState.comparador.hipotecarios || [];
     const activeRates = banks
       .map(b => Number(condicion === 'cliente' ? b.tnaClientes : b.tnaNoClientes))
       .filter(v => v > 0 && v < 30)
@@ -1238,10 +1417,25 @@ export const tabComparador = {
   renderHipotecarios(filterText = '') {
     const tbody = document.getElementById('hipotecariosTableBody');
     if (!tbody) return;
-    tbody.innerHTML = '';
 
     const destinoFilter = appState.comparador.hipoDestinoFilter || 'todos';
-    const list = (appState.comparador.hipotecarios || []).filter(item => {
+    const valorPropiedadUsd = parseFloat(document.getElementById('hipoValorPropiedad')?.value) || 80000;
+    const ltv = parseFloat(document.getElementById('hipoLtvSelect')?.value) || 75;
+    const plazoAnos = parseInt(document.getElementById('hipoPlazoSelect')?.value, 10) || 20;
+    const condicion = document.getElementById('hipoCondicionSelect')?.value || 'cliente';
+    const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1645;
+    const valorUva = (appState.comparador && appState.comparador.valorUva) || 2196.12;
+    const sortCfg = appState.comparador.sortState?.hipotecarios || { key: 'tnaClientes', dir: 'asc' };
+    const banksAll = appState.comparador.hipotecarios || [];
+    const hipoDigest = computeHipoDigest(banksAll);
+
+    const renderKey = `${filterText}|${this.hipoFilter}|${destinoFilter}|${sortCfg.key}:${sortCfg.dir}|${valorPropiedadUsd}|${ltv}|${plazoAnos}|${condicion}|${mepPrice}|${valorUva}|${hipoDigest}`;
+    if (this._lastHipoRenderKey === renderKey && tbody.innerHTML.trim() !== '') {
+      return;
+    }
+    this._lastHipoRenderKey = renderKey;
+
+    const list = banksAll.filter(item => {
       const name = (item.entidad || item.linea || '').toLowerCase();
       const matchText = name.includes(filterText);
       if (!matchText) return false;
@@ -1258,13 +1452,6 @@ export const tabComparador = {
       return true;
     });
 
-    const valorPropiedadUsd = parseFloat(document.getElementById('hipoValorPropiedad')?.value) || 80000;
-    const ltv = parseFloat(document.getElementById('hipoLtvSelect')?.value) || 75;
-    const plazoAnos = parseInt(document.getElementById('hipoPlazoSelect')?.value, 10) || 20;
-    const condicion = document.getElementById('hipoCondicionSelect')?.value || 'cliente';
-    const mepPrice = (appState.dolares && appState.dolares.live && appState.dolares.live.mep > 0) ? appState.dolares.live.mep : 1645;
-    const valorUva = (appState.comparador && appState.comparador.valorUva) || 2196.12;
-
     const valorPropiedadPesos = valorPropiedadUsd * mepPrice;
     const montoPrestamoPesos = valorPropiedadPesos * (ltv / 100);
     const montoPrestamoUvas = montoPrestamoPesos / valorUva;
@@ -1275,7 +1462,6 @@ export const tabComparador = {
       return calcCuotaUvas(montoPrestamoUvas, tnaBanco, mesesEfectivos) * valorUva;
     };
 
-    const sortCfg = appState.comparador.sortState?.hipotecarios || { key: 'tnaClientes', dir: 'asc' };
     const dir = sortCfg.dir === 'asc' ? 1 : -1;
     list.sort((a, b) => {
       if (sortCfg.key === 'entidad') {
@@ -1310,8 +1496,9 @@ export const tabComparador = {
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    list.forEach(item => {
+    const rowsHtml = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
       const cuotaPesosBanco = computeBankCuotaPesos(item);
       const tnaCliTxt = escapeHtml(item.tnaClientesTexto || 'UVA + ' + Number(item.tnaClientes || 0).toFixed(2) + '%');
       const tnaNoCliTxt = escapeHtml(item.tnaNoClientesTexto || 'UVA + ' + Number(item.tnaNoClientes || 0).toFixed(2) + '%');
@@ -1321,8 +1508,7 @@ export const tabComparador = {
       const bankIdSafe = escapeHtml(item.id);
       const entidadSafe = escapeHtml(item.entidad);
 
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
+      rowsHtml[i] = `<tr>
         <td>
           <div class="hipo-bank-name">${entidadSafe}${ddjjBadge}</div>
           <div class="hipo-bank-tag">
@@ -1342,10 +1528,210 @@ export const tabComparador = {
             <i class="fa-solid fa-list-check" aria-hidden="true"></i> Requisitos
           </button>
         </td>
-      `;
-      fragment.appendChild(tr);
+      </tr>`;
+    }
+    tbody.innerHTML = rowsHtml.join('');
+  },
+
+  renderCajasAhorro(filterText = '') {
+    const tbody = document.getElementById('cajasAhorroTableBody');
+    const badge = document.getElementById('cajasAhorroCountBadge');
+    if (!tbody) return;
+
+    const list = (appState.comparador.cajasAhorro || []).filter(item => {
+      const name = String(item.entidad || item.descripcionEntidad || '').toLowerCase();
+      const code = String(item.codigoEntidad || '').toLowerCase();
+      return name.includes(filterText) || code.includes(filterText);
     });
-    tbody.appendChild(fragment);
+
+    const sortCfg = appState.comparador.sortState?.cajasAhorro || { key: 'entidad', dir: 'asc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
+    list.sort((a, b) => {
+      if (sortCfg.key === 'codigoEntidad') {
+        const nA = Number(a.codigoEntidad);
+        const nB = Number(b.codigoEntidad);
+        if (Number.isFinite(nA) && Number.isFinite(nB)) {
+          return (nA - nB) * dir;
+        }
+        return String(a.codigoEntidad || '').localeCompare(String(b.codigoEntidad || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'procesoSimplificado') {
+        return ((a.procesoSimplificado ? 1 : 0) - (b.procesoSimplificado ? 1 : 0)) * dir;
+      }
+      if (sortCfg.key === 'fechaInformacion') {
+        return String(a.fechaInformacion || '').localeCompare(String(b.fechaInformacion || '')) * dir;
+      }
+      return String(a.entidad || a.descripcionEntidad || '').localeCompare(String(b.entidad || b.descripcionEntidad || ''), 'es') * dir;
+    });
+
+    if (badge) {
+      badge.textContent = `${list.length} entidad${list.length === 1 ? '' : 'es'} encontrada${list.length === 1 ? '' : 's'}`;
+    }
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron cajas de ahorro con el filtro aplicado.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map(item => {
+      const hasSimp = Boolean(item.procesoSimplificado || String(item.procesoSimplificadoDebidaDiligencia || '').toUpperCase() === 'S');
+      const simpBadge = hasSimp
+        ? '<span class="text-success font-semibold">Sí (Alta digital)</span>'
+        : '<span class="text-muted">Estándar</span>';
+      const fecha = item.fechaInformacion ? formatDate(item.fechaInformacion) : '-';
+      return `<tr>
+        <td class="text-muted">${escapeHtml(item.codigoEntidad || '-')}</td>
+        <td class="font-medium">${escapeHtml(item.entidad || item.descripcionEntidad || 'Entidad Bancaria')}</td>
+        <td class="text-center">${simpBadge}</td>
+        <td class="text-right text-muted">${escapeHtml(fecha)}</td>
+      </tr>`;
+    }).join('');
+  },
+
+  renderTarjetas(filterText = '') {
+    const tbody = document.getElementById('tarjetasTableBody');
+    const badge = document.getElementById('tarjetasCountBadge');
+    const moreWrap = document.getElementById('tarjetasMoreWrap');
+    if (!tbody) return;
+
+    const list = (appState.comparador.tarjetas || []).filter(item => {
+      const hay = `${item.entidad || item.descripcionEntidad || ''} ${item.nombre || item.nombreTarjeta || ''} ${item.segmento || ''} ${item.territorio || ''}`.toLowerCase();
+      return hay.includes(filterText);
+    });
+
+    const sortCfg = appState.comparador.sortState?.tarjetas || { key: 'comisionMantenimiento', dir: 'asc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
+    const resolveTarjetasSortVal = (item, key) => {
+      let raw = item?.[key];
+      if (raw === undefined && key === 'comisionMantenimiento') raw = item?.comisionMaximaMantenimiento;
+      if (raw === undefined && key === 'comisionRenovacion') raw = item?.comisionMaximaRenovacion;
+      if (raw === undefined && key === 'teaFinanciacion') raw = item?.tasaEfectivaAnualFinanciacion;
+      if (raw === undefined && key === 'ingresoMinimo') raw = item?.ingresoMinimoMensual;
+      const num = parseNullableNum(raw);
+      if (num === null || ((key === 'teaFinanciacion' || key === 'ingresoMinimo') && num <= 0)) {
+        return dir === 1 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER;
+      }
+      return num;
+    };
+    list.sort((a, b) => {
+      if (sortCfg.key === 'entidad') {
+        return String(a.entidad || a.descripcionEntidad || '').localeCompare(String(b.entidad || b.descripcionEntidad || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'nombre') {
+        return String(a.nombre || a.nombreTarjeta || '').localeCompare(String(b.nombre || b.nombreTarjeta || ''), 'es') * dir;
+      }
+      const numA = resolveTarjetasSortVal(a, sortCfg.key);
+      const numB = resolveTarjetasSortVal(b, sortCfg.key);
+      return (numA - numB) * dir;
+    });
+
+    const limit = Math.max(100, this._tarjetasDisplayLimit || 100);
+    const visible = list.slice(0, limit);
+
+    if (badge) {
+      badge.textContent = `Mostrando ${visible.length} de ${list.length} tarjetas`;
+    }
+    if (moreWrap) {
+      moreWrap.classList.toggle('hidden', list.length <= visible.length);
+    }
+
+    if (visible.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">No se encontraron tarjetas de crédito con el filtro aplicado.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = visible.map(item => {
+      const mant = parseNullableNum(item.comisionMantenimiento ?? item.comisionMaximaMantenimiento);
+      const renov = parseNullableNum(item.comisionRenovacion ?? item.comisionMaximaRenovacion);
+      const tea = parseNullableNum(item.teaFinanciacion ?? item.tasaEfectivaAnualFinanciacion);
+      const ing = parseNullableNum(item.ingresoMinimo ?? item.ingresoMinimoMensual);
+      const seg = item.segmento || item.territorio || '';
+      const mantHtml = mant === null
+        ? '<span class="text-muted">-</span>'
+        : (mant > 0 ? '$' + formatValue(mant) : '<span class="text-success">Bonificado</span>');
+      const renovHtml = renov === null
+        ? '<span class="text-muted">-</span>'
+        : (renov > 0 ? '$' + formatValue(renov) : 'Gratis / N/A');
+      return `<tr>
+        <td class="font-medium">${escapeHtml(item.entidad || item.descripcionEntidad || 'Entidad')}</td>
+        <td>
+          <div>${escapeHtml(item.nombre || item.nombreTarjeta || 'Tarjeta de Crédito')}</div>
+          ${seg ? `<span class="text-muted cell-xs">${escapeHtml(seg)}</span>` : ''}
+        </td>
+        <td class="text-right font-medium">${mantHtml}</td>
+        <td class="text-right">${renovHtml}</td>
+        <td class="text-right text-warning font-medium">${tea !== null && tea > 0 ? tea.toFixed(2) + '%' : '-'}</td>
+        <td class="text-right text-muted">${ing !== null && ing > 0 ? '$' + formatValue(ing) : 'A evaluar'}</td>
+      </tr>`;
+    }).join('');
+  },
+
+  renderPrendarios(filterText = '') {
+    const tbody = document.getElementById('prendariosTableBody');
+    const badge = document.getElementById('prendariosCountBadge');
+    const moreWrap = document.getElementById('prendariosMoreWrap');
+    if (!tbody) return;
+
+    const list = (appState.comparador.prendarios || []).filter(item => {
+      const hay = `${item.entidad || item.descripcionEntidad || ''} ${item.nombre || item.nombreLinea || ''} ${item.destino || ''}`.toLowerCase();
+      return hay.includes(filterText);
+    });
+
+    const sortCfg = appState.comparador.sortState?.prendarios || { key: 'tna', dir: 'asc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
+    const resolvePrendariosSortVal = (item, key) => {
+      const num = parseNullableNum(item?.[key]);
+      if (num === null || num <= 0) {
+        return dir === 1 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER;
+      }
+      return num;
+    };
+    list.sort((a, b) => {
+      if (sortCfg.key === 'entidad') {
+        return String(a.entidad || a.descripcionEntidad || '').localeCompare(String(b.entidad || b.descripcionEntidad || ''), 'es') * dir;
+      }
+      if (sortCfg.key === 'nombre') {
+        return String(a.nombre || a.nombreLinea || '').localeCompare(String(b.nombre || b.nombreLinea || ''), 'es') * dir;
+      }
+      const numA = resolvePrendariosSortVal(a, sortCfg.key);
+      const numB = resolvePrendariosSortVal(b, sortCfg.key);
+      return (numA - numB) * dir;
+    });
+
+    const limit = Math.max(100, this._prendariosDisplayLimit || 100);
+    const visible = list.slice(0, limit);
+
+    if (badge) {
+      badge.textContent = `Mostrando ${visible.length} de ${list.length} líneas prendarias`;
+    }
+    if (moreWrap) {
+      moreWrap.classList.toggle('hidden', list.length <= visible.length);
+    }
+
+    if (visible.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">No se encontraron préstamos prendarios con el filtro aplicado.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = visible.map(item => {
+      const tna = Number(item.tna ?? 0);
+      const cft = Number(item.cftMaximo ?? 0);
+      const ltv = Number(item.ltvMax ?? 0);
+      const plazo = Number(item.plazoMaxMeses ?? 0);
+      const monto = Number(item.montoMax ?? 0);
+      return `<tr>
+        <td class="font-medium">${escapeHtml(item.entidad || item.descripcionEntidad || 'Entidad')}</td>
+        <td>
+          <div>${escapeHtml(item.nombre || item.nombreLinea || 'Préstamo Prendario')}</div>
+          ${item.destino ? `<span class="text-muted cell-xs">${escapeHtml(item.destino)}${item.moneda ? ' • ' + escapeHtml(item.moneda) : ''}</span>` : ''}
+        </td>
+        <td class="text-right font-semibold text-warning">${tna > 0 ? tna.toFixed(2) + '%' : '-'}</td>
+        <td class="text-right text-danger font-medium">${cft > 0 ? cft.toFixed(2) + '%' : '-'}</td>
+        <td class="text-right">${ltv > 0 ? ltv + '%' : '-'}</td>
+        <td class="text-right">${plazo > 0 ? plazo + ' meses' : '-'}</td>
+        <td class="text-right text-muted">${monto > 0 ? '$' + formatValue(monto) : 'Según eval.'}</td>
+      </tr>`;
+    }).join('');
   },
 
   showHipotecarioModal(bankId) {

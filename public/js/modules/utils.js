@@ -3,6 +3,21 @@
  * Utilidades puras de formateo, validación, debounce y descargas.
  */
 
+const ES_AR_DECIMAL_FMT = new Intl.NumberFormat('es-AR', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2
+});
+
+const ES_AR_INT_FMT = new Intl.NumberFormat('es-AR', {
+  maximumFractionDigits: 0,
+  minimumFractionDigits: 0
+});
+
+const ES_AR_COMPACT_FMT = new Intl.NumberFormat('es-AR', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1
+});
+
 /**
  * Formatea un número como moneda argentina (es-AR) con dos decimales.
  * @param {number|null} value 
@@ -10,10 +25,7 @@
  */
 export function formatValue(value) {
   if (value === null || value === undefined || isNaN(value)) return '-';
-  return new Intl.NumberFormat('es-AR', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  }).format(value);
+  return ES_AR_DECIMAL_FMT.format(value);
 }
 
 /**
@@ -24,10 +36,7 @@ export function formatValue(value) {
 export function formatMilesSinDecimales(value) {
   if (value === null || value === undefined || isNaN(value)) return '$0';
   const rounded = Math.round(Number(value));
-  return '$' + new Intl.NumberFormat('es-AR', {
-    maximumFractionDigits: 0,
-    minimumFractionDigits: 0
-  }).format(rounded);
+  return '$' + ES_AR_INT_FMT.format(rounded);
 }
 
 /**
@@ -38,7 +47,9 @@ export function formatMilesSinDecimales(value) {
 export function formatValueCompact(value) {
   if (value === null || value === undefined || isNaN(value)) return '-';
   const abs = Math.abs(value);
-  const formatCompactNum = (num) => num.toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const formatCompactNum = (num) => ES_AR_COMPACT_FMT
+    ? ES_AR_COMPACT_FMT.format(num)
+    : num.toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   if (abs >= 1.0e+12) return formatCompactNum(value / 1.0e+12) + ' B';
   if (abs >= 1.0e+9) return formatCompactNum(value / 1.0e+9) + ' M.M.';
   if (abs >= 1.0e+6) return formatCompactNum(value / 1.0e+6) + ' M';

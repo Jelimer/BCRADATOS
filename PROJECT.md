@@ -14,30 +14,35 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
      - `GET /api/criptoya/bancos`: cotizaciones minoristas de compra/venta por entidad bancaria en tiempo real y promedios generales del sistema.
      - `GET /api/finanzas/rendimientos`: tasas APY, rendimientos mensuales estimados y topes bonificados de billeteras virtuales y stablecoins (ArgentinaDatos).
      - `GET /api/criptoya/indicadores`: consolidación concurrente resiliente de coeficientes UVA y CER.
-   - Capa de caché LRU en memoria en backend (`services/cacheService.js` y `middleware/cacheMiddleware.js`) con capacidad para 2.000 entradas, desalojo estricto $O(1)$, purga periódica cada 60s y políticas de expiración (TTL) diferenciadas por volatilidad del dato:
-     - `LIVE_MARKET` (30s): cotizaciones vivas de dólar y cripto.
-     - `BANCOS` (60s): cotizaciones bancarias minoristas.
+   - Capa de caché LRU en memoria en backend (`services/cacheService.js`, `middleware/cacheMiddleware.js` y `services/bcraCatalogService.js`) con capacidad para 2.000 entradas, desalojo estricto $O(1)$, purga periódica cada 60s, control de época (`getEpoch()`), buffers pre-serializados y pre-comprimidos (`gzip` cuando $\ge 1.024$ B), modo **Stale-While-Revalidate (SWR)** seguro mediante respuesta sintética aislada (`fakeRes` + deduplicación `inFlight`), y políticas de expiración (TTL) diferenciadas por volatilidad del dato:
+     - `LIVE_MARKET` (30s): cotizaciones vivas de dólar y cripto (SWR habilitado en rutas live).
+     - `BANCOS` (60s): cotizaciones bancarias minoristas y BYMA (SWR habilitado en `/api/byma/panel/public-bonds` e `/api/byma/indicadores`).
      - `IDENTIFIER_QUERY` (300s / 5m): consultas por CUIT de deudores y cheques.
-     - `TRANSPARENCY` / `FINANZAS` (1.800s / 30m): plazos fijos, comisiones, préstamos y rendimientos fintech.
-     - `HISTORICAL_SERIES` / `INDICADORES` (3.600s / 1h): series históricas de BCRA, INDEC y coeficientes UVA/CER.
-     - `CATALOG` (86.400s / 24h): catálogo de variables y metodologías del BCRA.
-     - `FALLBACK_PERSISTENT` (604.800s / 7 días): snapshots en memoria para continuidad operativa ante caídas o fuera de horario (BYMA y CriptoYa).
-   - Inyección de cabeceras de trazabilidad: `X-Cache: HIT/MISS/BYPASS`, `X-Cache-TTL` y `X-Cache-Key`.
-   - Manejo robusto de contingencias y códigos HTTP upstream (normalización de HTTP 404 del BCRA tratado como situación limpia "Sin Deuda" / "Sin cheques rechazados").
-   - Compresión HTTP Gzip/Brotli, rate limiting y aislamiento estricto de agente HTTPS inseguro exclusivamente para el dominio de BYMA (`open.bymadata.com.ar`).
+     - `TRANSPARENCY` / `FINANZAS` (1.800s / 30m): plazos fijos (SWR habilitado en `/api/finanzas/plazos-fijos/panel`), comisiones, tarjetas de crédito, préstamos personales/hipotecarios/prendarios, cajas de ahorro y rendimientos fintech.
+     - `HISTORICAL_SERIES` / `INDICADORES` (3.600s / 1h): series históricas de BCRA (`limit=3000` por defecto), INDEC y coeficientes UVA/CER.
+     - `CATALOG` (86.400s / 24h): catálogo completo paginado de variables (4.037 vars en 12 categorías con `?categoria=`) y metodologías (`/api/metodologia` y `/api/metodologia/:id`) del BCRA.
+     - `FALLBACK_PERSISTENT` (604.800s / 7 días): snapshots en memoria para continuidad operativa ante caídas o fuera de horario (BYMA bonos y Riesgo País, CriptoYa, Hipotecarios, Tarjetas, Prendarios, Cajas de Ahorro).
+   - Nuevos endpoints oficiales integrados (v3.1.0-PROD):
+     - `GET /api/metodologia/:id`: nota metodológica individual bajo demanda con normalización de 404 del BCRA a `HTTP 200 { status: 200, results: [], found: false }`.
+     - `GET /api/transparencia/tarjetas`: 523 productos de tarjetas de crédito (136 entidades) normalizados desde `BCRA Transparencia /v1.0/TarjetasCredito` con sanitización de sentinelas (`999999`) y fallback seguro HTTP 200.
+     - `GET /api/transparencia/prendarios`: 525 líneas de préstamos prendarios (51 entidades) desde `BCRA Transparencia /v1.0/Prestamos/Prendarios` con conversión `teaToTna`.
+     - `GET /api/transparencia/cajas-ahorro`: 61 entidades desde `BCRA Transparencia /v1.0/CajasAhorros`.
+   - Inyección de cabeceras de trazabilidad: `X-Cache: HIT/MISS/STALE/COALESCED/BYPASS`, `X-Cache-TTL` y `X-Cache-Key`.
+   - Manejo robusto de contingencias y códigos HTTP upstream (normalización de HTTP 404 del BCRA tratado como situación limpia "Sin Deuda" / "Sin cheques rechazados", y desacoplo de `findFallbackBond` para que el panel vivo de BYMA nunca oculte fichas técnicas ni series históricas del snapshot en disco).
+   - Compresión HTTP **Gzip/Deflate** (`compression` v1.7.4 + buffers `gzip` pre-comprimidos en caché, respetando `x-no-compression: true`), rate limiting y aislamiento estricto de agente HTTPS inseguro exclusivamente para el dominio de BYMA (`open.bymadata.com.ar`).
 
 2. **Frontend (SPA ESM Modular Nativo / Chart.js / CSS Tokens):**
    - Single Page Application desacoplada en 12 módulos ESM modernos e independientes bajo `public/js/modules/`:
      - `api.js`: Cliente de servicios HTTP, llamadas a endpoints proxy, timeouts y manejo centralizado de errores.
      - `state.js`: Estado reactivo global (`appState`) y almacén de caché en memoria del cliente (`clientCache`).
-     - `utils.js`: Formateadores de moneda y fechas, formato compacto, `debounce` (150ms), validador CUIT por módulo 11, descarga y revocación de Blob URLs.
+     - `utils.js`: Formateadores de moneda y fechas con singletons `Intl.NumberFormat('es-AR')` cacheados, formato compacto, `debounce` (150ms), validador CUIT por módulo 11, descarga y revocación de Blob URLs.
      - `charts.js`: Fábrica y gestión del ciclo de vida reactivo de Chart.js (`chart.update()`), plugins visuales personalizados (`maxMinLabelPlugin`, `lineShadowPlugin`) y soporte de temas claro/oscuro.
      - `ui.js`: Notificaciones toast, spinners/loaders y selector dinámico de tema.
-     - `tabBcra.js`: Controlador de estadísticas monetarias del BCRA (catálogo de ~1.000 variables, series cronológicas, KPIs, gráficos interactivos).
-     - `tabIndec.js`: Controlador macroeconómico del INDEC (IPC Nacional, IPC Núcleo, EMAE, RIPTE, Salario vs Inflación base 100).
-     - `tabDolares.js`: Controlador del mercado cambiario (Dólar Oficial, Blue, MEP, CCL, Cripto, Mayorista, Tarjeta, tabla de bancos y cálculo de brechas).
-     - `tabByma.js`: Controlador de títulos y bonos soberanos BYMA (cotizaciones en vivo, fichas técnicas, flujos de fondos y fallback fuera de horario bursátil).
-     - `tabComparador.js`: Comparador de productos financieros (tasas de plazo fijo del BCRA, comisiones, préstamos y tabla de rendimientos APY fintech de ArgentinaDatos).
+     - `tabBcra.js`: Controlador de estadísticas monetarias del BCRA (catálogo completo de 4.037 variables en 12 categorías con filtro `#bcraCategoryFilter`, índice $O(1)$, renderizado DOM acotado `<= 150` ítems, metodología lazy bajo demanda con guarda `_methodologyReqSeq`, series cronológicas de hasta 3.000 puntos, KPIs y gráficos interactivos).
+     - `tabIndec.js`: Controlador macroeconómico del INDEC (IPC Nacional, IPC Núcleo, EMAE, RIPTE, Salario vs Inflación base 100, y carga bajo demanda de Comercio Exterior y SMVM / Haber Mínimo / Canastas Básicas).
+     - `tabDolares.js`: Controlador del mercado cambiario (Dólar Oficial, Blue, MEP, CCL, Cripto, Mayorista, Tarjeta, tabla de bancos, cálculo de brechas y selector histórico lazy de divisas BCRA Cambiarias v1.0).
+     - `tabByma.js`: Controlador de títulos y bonos soberanos BYMA (cotizaciones en vivo paginadas a `<= 50` filas iniciales con búsqueda sobre el universo completo, fichas técnicas, flujos de fondos y fallback fuera de horario bursátil).
+     - `tabComparador.js`: Comparador de productos financieros (tasas de plazo fijo del BCRA con renderizado desacoplado de tabla vs gráfico, comisiones, préstamos personales, hipotecarios UVA optimizados, tarjetas de crédito, préstamos prendarios, cajas de ahorro y rendimientos APY fintech de ArgentinaDatos).
      - `tabConsultas.js`: Consultas crediticias (Central de Deudores del BCRA con semáforo de riesgo 1 a 6 y validador de cheques denunciados).
      - `tabCripto.js`: Submódulo de integración de CriptoYa (dólar cripto en pestaña Dólares, arbitraje de exchanges y billeteras remuneradas en Comparador).
    - Orquestador raíz en `public/app.js` exportando explícitamente `clientCache` y `debounce` para retrocompatibilidad total con la suite de pruebas automatizadas.
@@ -47,7 +52,7 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 
 3. **Suite de Pruebas Automatizadas (`npm test`):**
    - Ejecución nativa con el motor `node:test` y `node:assert/strict` de Node.js v22 (sin dependencias frágiles externas).
-   - Cobertura ampliada a **400 tests en 147 suites de pruebas** (`npm test`, Exit Code 0) más **95 casos E2E en navegador real Chrome Headless vía CDP** (`node scripts/e2e_verify.mjs --tier=all`, 95/95 aprobados) y suite reproducible de benchmarks (`scripts/benchmark.js`).
+   - Cobertura ampliada a **425 tests en 157 suites de pruebas** (`npm test`, Exit Code 0) más **95 casos E2E en navegador real Chrome Headless vía CDP** (`node scripts/e2e_verify.mjs --tier=all`, 95/95 aprobados), **6/6 arneses standalone adversariales** (100% PASS) y suite reproducible de benchmarks (`scripts/benchmark.js`, con Fase F para catálogo 4.037, SWR, pre-compresión gzip y formateo `Intl`).
    - Abarca verificación de salud y rutas base, políticas de caché LRU O(1), contratos del BCRA, proxies externos (INDEC, BYMA, DolarApi, ArgentinaDatos), nuevos endpoints CriptoYa y Finanzas, esquemas en `schemaValidator.js`, contingencia y fallbacks ante caídas, snapshots persistentes 24/7, suite dedicada oficial de INDEC (`tests/indec-official-api.test.js`), análisis estático ESM sin navegador, detección de ciclos circulares DFS en módulos frontend, pruebas de compresión HTTP (gzip, deflate, bypass), pruebas unitarias puras de `CacheService`, combinaciones cross-feature, normalización de CSS tokens WCAG AA, plugins visuales de Chart.js (`verticalCrosshairPlugin`, `maxMinLabelPlugin`, `lineShadowPlugin`), tolerancia a entornos headless DOM, optimización algorítmica de ordenamiento cronológico ISO $O(1)$, paginación en memoria $O(1)$ con `DocumentFragment`, búsqueda hash $O(1)$ en bonos BYMA (`PRIORITY_MAP`), y 4 suites de verificación y estrés adversarial (100% aprobado, 0 mutantes sobrevivientes).
 
 ---
@@ -72,7 +77,7 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | 14 | ArgentinaDatos: Series Históricas | Series históricas de dólar, inflación mensual/interanual, UVA y depósitos 30 días | M1, M2 | **DONE** |
 | 15 | Backend: Caché en Memoria con TTL | Caché LRU con TTL granular (catálogos 24h, series 1h, transparencia 30m, deudores 5m, mercado 30s) | M1, M1_BACKEND | **DONE** |
 | 16 | Backend: Resiliencia, Timeouts y Reintentos | Timeouts uniformes (5s - 15s), reintentos exponenciales con jitter y manejo homogéneo de errores | M1, M1_BACKEND | **DONE** |
-| 17 | Backend: Seguridad y Optimización | Aislamiento SSL para BYMA, compresión Gzip/Brotli, rate limiting y sanitización | M1, M1_BACKEND | **DONE** |
+| 17 | Backend: Seguridad y Optimización | Aislamiento SSL para BYMA, compresión Gzip/Deflate (más buffers gzip pre-comprimidos), rate limiting y sanitización | M1, M1_BACKEND | **DONE** |
 | 18 | Frontend: Caché en Cliente (`Map`) | Caché en memoria en el cliente para navegación instantánea (0 ms) entre vistas visitadas | M2, M2_FRONTEND | **DONE** |
 | 19 | Frontend: Ciclo de Vida Chart.js | Actualización reactiva in-place `chart.update()` sin destrucción innecesaria de canvas | M2, M2_FRONTEND | **DONE** |
 | 20 | Frontend: Delegación de Eventos & Debounce | Event delegation en listas, debounce de 150ms en inputs y optimización $O(1)$ en tablas históricas | M2, M2_FRONTEND | **DONE** |
@@ -112,6 +117,10 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | 54 | Plazos Fijos 360° e Histórico de Tasas vs. Inflación | Endpoints `GET /api/finanzas/plazos-fijos/panel` (33 bancos + 7 líneas UVA Precancelable + referencias BCRA Depósitos 30d / BADLAR / TAMAR) y `GET /api/finanzas/plazos-fijos/historico` (6.593 días + 322 meses TEM vs. IPC); gráfico interactivo de tasas y tasa real, simulador de capital/plazo y exportación CSV/PNG | M2_V3_LIVE_APIS | **DONE** |
 | 55 | Créditos Hipotecarios UVA Oficiales BCRA en Vivo | Migración de catálogo estático a datos vivos oficiales de `BCRA Transparencia /v1.0/Prestamos/Hipotecarios` (26 entidades, 199 líneas UVA) con conversión exacta TEA→TNA, columna `CFT Máx (%)`, KPIs dinámicos, filtro por destino y sub-líneas en modal | M2_V3_LIVE_APIS | **DONE** |
 | 56 | Suite E2E Chrome Headless CDP y Benchmarks Reproducibles | Runner real-browser `scripts/e2e_verify.mjs` (95 casos en Tiers 1–4), suite de micro/macro-benchmarks `scripts/benchmark.js` y nuevas suites unitarias (`m1-backend-hardening`, `m2-frontend-fixes`, `live-rates-pf-hipo`) alcanzando 400 tests + 95 E2E | M3_V3_VERIFICATION | **DONE** |
+| 57 | Caché Pre-comprimido Gzip y SWR Seguro (`fakeRes` + `_epoch`) | Pre-serialización/pre-compresión gzip para payloads `>= 1024 B` (-92% p95 en `Prestamos/Personales`) y modo SWR seguro en endpoints live sin `ERR_HTTP_HEADERS_SENT` | M1_BACKEND_PERF_APIS | **DONE** |
+| 58 | BYMA Fallback 24/7 sin Shadowing y Snapshot Vigente | Desacoplo de `findFallbackBond()` respecto de `BYMA_FALLBACK_CACHE_KEY`, renovación de `data/byma_bonds_snapshot.json` (26 bonos vigentes) y paginación UI `<= 50` filas | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI | **DONE** |
+| 59 | BCRA Catálogo 4.037 Variables, `limit=3000` y `/api/metodologia/:id` | Paginación completa de BCRA Monetarias v4.0 (`services/bcraCatalogService.js`), filtro `?categoria=`, metodología lazy (404→200 `found: false`) y DOM `<= 150` ítems | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI | **DONE** |
+| 60 | Nuevas APIs Oficiales BCRA Transparencia, Cambiarias e INDEC | Endpoints `/api/transparencia/tarjetas`, `/prendarios` y `/cajas-ahorro` con subvistas UI, selector histórico lazy de divisas BCRA y 7 series extra INDEC (`data/indec_series_snapshot.json` con 17 series) | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI, M3_BENCHMARKS_TESTS_DOCS | **DONE** |
 
 ---
 
@@ -138,6 +147,9 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | **M1_V3_HARDENING** | Backend Hardening, Coalescing & BYMA 24/7 (v3.0) | Single-flight request coalescing, circuit breaker, adelgazamiento de payload BYMA (-92% gzip), guarda contra paneles nocturnos parciales BYMA, ETag/304 en activos estáticos y validación de rutas proxy | none | **DONE** |
 | **M2_V3_LIVE_APIS** | Live Quotes Engine, Plazos Fijos 360° & BCRA Hipotecarios Live (v3.0) | Motor `/api/mercado/cotizaciones-live` con auto-refresh 30s y bypass manual, panel e histórico de Plazos Fijos + UVA Precancelable + TEM vs IPC, y líneas Hipotecarias UVA oficiales del BCRA (26 bancos / 199 líneas) | M1_V3_HARDENING | **DONE** |
 | **M3_V3_VERIFICATION** | Full Test Suite (400), Chrome CDP E2E (95) & Benchmarks (v3.0) | Certificación de 400 tests `node:test`, 95 casos E2E en navegador real Chrome Headless, benchmarks comparativos reproducibles y actualización de documentación | M1_V3_HARDENING, M2_V3_LIVE_APIS | **DONE** |
+| **M1_BACKEND_PERF_APIS** | Backend Performance, SWR & New Official APIs (v3.1) | Pre-serialización/pre-compresión gzip, SWR seguro con `fakeRes` + `_epoch`, fix BYMA fallback shadowing, snapshot 26 bonos vigentes, BCRA 4.037 vars + `limit=3000` + `/api/metodologia/:id`, nuevos endpoints Transparencia v1.0 y snapshot INDEC 17 series | none | **DONE** |
+| **M2_FRONTEND_PERF_UI** | Frontend UI Optimization & New Official Views (v3.1) | Singletons `Intl.NumberFormat`, paginación BYMA `<= 50`, DOM BCRA `<= 150` + filtro categoría + metodología lazy, optimización `hipotecarios` (`27,9 ms`) y vistas para Tarjetas, Prendarios, Cajas de Ahorro, Divisas Cambiarias e INDEC ampliado | M1_BACKEND_PERF_APIS | **DONE** |
+| **M3_BENCHMARKS_TESTS_DOCS** | Benchmarks, E2E 95/95 & Final Documentation (v3.1) | Nuevas suites (`bcra-full-catalog-swr`, `official-transparencia-new`, `frontend-new-apis`, `challenger_gate2_comparador_regression`), Fase F de `benchmark.js`, 95/95 E2E Chrome CDP, 425/425 `npm test` y actualización integral de `AUDIT_REPORT.md` y `PROJECT.md` | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI | **DONE** |
 
 ---
 
@@ -148,12 +160,13 @@ bcra-monetarias/
 ├── server.js                      # Servidor Express, proxies (BCRA, INDEC, BYMA, DolarApi, CriptoYa, Finanzas)
 ├── package.json                   # Dependencias y script "test": "node --test tests/**/*.test.js"
 ├── data/
-│   ├── byma_bonds_snapshot.json   # Snapshot de contingencia 24/7 para bonos BYMA fuera de horario bursátil
-│   └── indec_series_snapshot.json # Snapshot persistente de 39 períodos cronológicos para 10 series INDEC
+│   ├── byma_bonds_snapshot.json   # Snapshot de contingencia 24/7 para 26 especies líquidas vigentes de BYMA fuera de horario
+│   └── indec_series_snapshot.json # Snapshot persistente de 39 períodos cronológicos para 17 series oficiales INDEC
 ├── services/
-│   ├── cacheService.js            # Gestor de caché LRU en memoria con TTL granular, sincronización O(1) y snapshots
+│   ├── bcraCatalogService.js      # Catálogo paginado completo BCRA v4.0 (4.037 vars), metodología y saneamiento mojibake
+│   ├── cacheService.js            # Gestor de caché LRU en memoria con TTL granular, época (_epoch), SWR y snapshots
 │   ├── httpClient.js              # Cliente HTTP con timeouts, reintentos con backoff, bypass proxy loopback y agente SSL
-│   └── schemaValidator.js         # Validación, sanitización y normalización de contratos financieros
+│   └── schemaValidator.js         # Validación, sanitización y normalización de contratos financieros (incl. Transparencia v1.0)
 ├── middleware/
 │   ├── cacheMiddleware.js         # Middleware de caché Express transparente con cabeceras X-Cache
 │   └── errorHandler.js            # Manejo centralizado de contingencias y respuestas no bloqueantes
@@ -203,11 +216,14 @@ bcra-monetarias/
 │   ├── compression.test.js        # Validación de compresión HTTP Gzip, Deflate y bypass x-no-compression
 │   ├── cacheService.unit.test.js  # Pruebas unitarias puras de CacheService (LRU O(1), TTL, purga, hitRate)
 │   ├── indec-official-api.test.js # Suite oficial INDEC: contratos de 5 series, invariantes, resiliencia y caché
+│   ├── bcra-full-catalog-swr.test.js # Catálogo BCRA 4.037, ?categoria, limit=3000, metodología/:id, SWR, gzip y BYMA 24/7
+│   ├── official-transparencia-new.test.js # Nuevos endpoints BCRA Transparencia (Tarjetas, Prendarios, Cajas), Cambiarias e INDEC
+│   ├── frontend-new-apis.test.js  # Integridad DOM/ESM, límites <=150 BCRA y <=50 BYMA, singletons Intl y vistas nuevas
 │   ├── adversarial-challenger-m2-2.js # Arnés adversarial de frontend state, cache edge-cases y fuzzing
 │   ├── adversarial-mutation-harness.js # Arnés de análisis de mutación y sensibilidad de esquemas
 │   ├── adversarial-challenger-charts-stress.js # Arnés de estrés extremo en Chart.js y temas
 │   └── adversarial-challenger-m1-2.js # Arnés de estrés backend, CUITs malformados y 502/429
-├── AUDIT_REPORT.md                # Reporte técnico integral de auditoría, optimización y certificación v2.8.0-PROD
+├── AUDIT_REPORT.md                # Reporte técnico integral de auditoría, optimización y certificación v3.1.0-PROD
 └── PROJECT.md                     # Documento maestro de arquitectura y especificación
 ```
 
@@ -456,6 +472,21 @@ bcra-monetarias/
   Combina serie diaria histórica de Depósitos 30 días (6.593 puntos desde 2000), BADLAR y TAMAR del BCRA, más cruce mensual TEM vs. IPC (322 meses) con cálculo de tasa real mensual en `{ status: 200, results: { diario, mensualReal, ultimosValores } }`.
 - **`GET /api/transparencia/hipotecarios[?nocache=true]`** (TTL `1800s`):
   Consulta en vivo `BCRA Transparencia /v1.0/Prestamos/Hipotecarios` (26 entidades, 199 líneas UVA) con conversión exacta TEA→TNA, cálculo de `cftMax`, destinos normalizados, sub-líneas por banco y cascada de valor UVA oficial en vivo (`valorUvaReferencia`), respaldado por caché persistente de 7 días y catálogo curado.
+
+### 11. Backend ↔ Frontend Contracts v3.1 (Catálogo BCRA Completo, Metodología On-Demand, Transparencia v1.0 y SWR)
+
+- **`GET /api/monetarias[?categoria=...][&slim=true]`** (TTL `86400s`):
+  Retorna el catálogo completo paginado (`limit=5000`, máx. 10 páginas) con las **4.037 variables** en **12 categorías** limpias `{ status: 200, metadata, categorias, results }`.
+- **`GET /api/monetarias/:id[?limit=...][&desde=...][&hasta=...]`** (TTL `3600s`):
+  Aplica `limit=3000` por defecto cuando el cliente omite `limit`, ordenando cronológicamente en $O(1)$ lexicográfico.
+- **`GET /api/metodologia/:id`** (TTL `86400s`):
+  Consulta individual bajo demanda de la nota metodológica del BCRA v4.0. Normaliza `404` upstream (incluso `HTTP 400 { status: 404 }`) a `HTTP 200 { status: 200, results: [], found: false }`.
+- **`GET /api/transparencia/tarjetas`** (TTL `1800s`, fallback `7d` + `HTTP 200` en frío):
+  `{ status: 200, totalEntidades, totalProductos, results: [{ id, entidad, nombre, segmento, comisionMantenimiento, comisionRenovacion, teaFinanciacion, teaAdelanto, ingresoMinimo, territorio, fechaInformacion }], isFallback, timestamp }`.
+- **`GET /api/transparencia/prendarios`** (TTL `1800s`, fallback `7d` + `HTTP 200` en frío):
+  `{ status: 200, totalEntidades, totalLineas, results: [{ id, entidad, nombre, destino, moneda, tna, tea, cftMaximo, ltvMax, plazoMaxMeses, montoMax, cuotaInicial, beneficiario, tipoTasa, fechaInformacion }], isFallback, timestamp }`.
+- **`GET /api/transparencia/cajas-ahorro`** (TTL `1800s`, fallback `7d` + `HTTP 200` en frío):
+  `{ status: 200, totalEntidades, results: [{ codigoEntidad, entidad, procesoSimplificado, fechaInformacion }], isFallback, timestamp }`.
 
 ---
 *Fin de PROJECT.md*

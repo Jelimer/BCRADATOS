@@ -18,14 +18,17 @@ const PRIORITY_MAP = new Map([
   ['AL30', 0], ['AL30D', 1], ['GD30', 2], ['GD30D', 3],
   ['AE38', 4], ['AE38D', 5], ['AL35', 6], ['AL35D', 7],
   ['GD35', 8], ['GD35D', 9], ['AL29', 10], ['AL29D', 11],
-  ['GD29', 12], ['GD29D', 13]
+  ['GD29', 12], ['GD29D', 13], ['TX28', 14], ['DICP', 15], ['PARP', 16]
 ]);
+
+const BYMA_PAGE_SIZE = 50;
 
 export const tabByma = {
   initialized: false,
   _initPromise: null,
   _listenersBound: false,
   _autoRefreshTimer: null,
+  _bondBySymbol: new Map(),
   selectRequestSeq: 0,
 
   async init() {
@@ -48,6 +51,7 @@ export const tabByma = {
             const rawVal = e.target.value || '';
             if (clearBtn) clearBtn.classList.toggle('hidden', rawVal.length === 0);
             appState.byma.searchQuery = rawVal.toUpperCase().trim();
+            appState.byma.page = 1;
             this.renderTable();
           }, 150));
         }
@@ -60,6 +64,7 @@ export const tabByma = {
             }
             clearBtn.classList.add('hidden');
             appState.byma.searchQuery = '';
+            appState.byma.page = 1;
             this.renderTable();
           });
         }
@@ -73,8 +78,26 @@ export const tabByma = {
               catContainer.querySelectorAll('button').forEach(b => b.classList.remove('active'));
               btn.classList.add('active');
               appState.byma.category = btn.getAttribute('data-cat') || 'all';
+              appState.byma.page = 1;
               this.renderTable();
             }
+          });
+        }
+
+        const prevPageBtn = document.getElementById('btnBymaPrevPage');
+        const nextPageBtn = document.getElementById('btnBymaNextPage');
+        if (prevPageBtn) {
+          prevPageBtn.addEventListener('click', () => {
+            if ((appState.byma.page || 1) > 1) {
+              appState.byma.page -= 1;
+              this.renderTable();
+            }
+          });
+        }
+        if (nextPageBtn) {
+          nextPageBtn.addEventListener('click', () => {
+            appState.byma.page = (appState.byma.page || 1) + 1;
+            this.renderTable();
           });
         }
 
@@ -101,7 +124,7 @@ export const tabByma = {
             const tr = e.target.closest('tr[data-symbol]');
             if (tr) {
               const sym = tr.getAttribute('data-symbol');
-              const bond = appState.byma.bonds.find(b => b.symbol === sym);
+              const bond = this._bondBySymbol.get(sym) || appState.byma.bonds.find(b => b.symbol === sym);
               if (bond) this.handleSelectBond(bond, tr);
             }
           });
@@ -188,6 +211,7 @@ export const tabByma = {
     const cached = !forceRefresh ? clientCache.get('byma_panel_bonds') : null;
     if (cached) {
       appState.byma.bonds = cached.bonds;
+      this._indexBonds(cached.bonds);
       appState.byma.marketOpen = cached.marketOpen;
       appState.byma.isFallback = cached.isFallback;
       this.updateMarketStatusUI();
@@ -203,6 +227,7 @@ export const tabByma = {
       const result = await fetchBymaPanel({ forceRefresh });
       const bondList = Array.isArray(result) ? result : (result.data || []);
       appState.byma.bonds = bondList;
+      this._indexBonds(bondList);
       appState.byma.marketOpen = result.marketOpen !== undefined ? result.marketOpen : false;
       appState.byma.isFallback = result.isFallback || false;
 
@@ -262,16 +287,31 @@ export const tabByma = {
     }
   },
 
+  _indexBonds(bonds) {
+    this._bondBySymbol = new Map();
+    if (!Array.isArray(bonds)) return;
+    for (let i = 0; i < bonds.length; i++) {
+      const b = bonds[i];
+      if (b && b.symbol) {
+        this._bondBySymbol.set(b.symbol, b);
+      }
+    }
+  },
+
   renderTable() {
     const tbody = document.getElementById('bymaTableBody');
     const badge = document.getElementById('bymaCountBadge');
+    const pagBar = document.getElementById('bymaPaginationBar');
+    const pageInfo = document.getElementById('bymaPageInfo');
+    const prevBtn = document.getElementById('btnBymaPrevPage');
+    const nextBtn = document.getElementById('btnBymaNextPage');
     if (!tbody) return;
     tbody.innerHTML = '';
 
     const query = (appState.byma.searchQuery || '').toUpperCase().trim();
     const category = appState.byma.category || 'all';
 
-    let filtered = appState.byma.bonds.filter(b => {
+    const filtered = appState.byma.bonds.filter(b => {
       // Filtrar por categoría
       if (category === 'soberano_usd') {
         const isUsd = b.category === 'soberano_usd' || /^(AL|GD|AE)[0-9]{2}D?$/i.test(b.symbol);
@@ -295,13 +335,16 @@ export const tabByma = {
       return true;
     });
 
-    // Ordenamiento representativo O(1): AL30 primero, luego GD30, luego el resto
+    // Ordenamiento representativo O(1): prioridad oficial -> volumen descendente -> alfabético
     filtered.sort((a, b) => {
       const pA = PRIORITY_MAP.get(a.symbol);
       const pB = PRIORITY_MAP.get(b.symbol);
       if (pA !== undefined && pB !== undefined) return pA - pB;
       if (pA !== undefined) return -1;
       if (pB !== undefined) return 1;
+      const volA = Number(a.volumeAmount || a.tradeVolume || 0);
+      const volB = Number(b.volumeAmount || b.tradeVolume || 0);
+      if (volA !== volB) return volB - volA;
       return a.symbol < b.symbol ? -1 : (a.symbol > b.symbol ? 1 : 0);
     });
 
@@ -311,13 +354,33 @@ export const tabByma = {
 
     if (filtered.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron especies con los filtros aplicados.</td></tr>';
+      if (pagBar) pagBar.classList.add('hidden');
       return;
+    }
+
+    const pageSize = Math.min(BYMA_PAGE_SIZE, Number(appState.byma.pageSize) || BYMA_PAGE_SIZE);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    let currentPage = Math.max(1, Number(appState.byma.page) || 1);
+    if (currentPage > totalPages) currentPage = totalPages;
+    appState.byma.page = currentPage;
+
+    const startIdx = (currentPage - 1) * pageSize;
+    const endIdx = Math.min(startIdx + pageSize, filtered.length);
+    const pageItems = filtered.slice(startIdx, endIdx);
+
+    if (pagBar) {
+      pagBar.classList.toggle('hidden', filtered.length <= pageSize);
+      if (pageInfo) {
+        pageInfo.textContent = `Mostrando ${startIdx + 1}-${endIdx} de ${filtered.length} (Pág. ${currentPage}/${totalPages})`;
+      }
+      if (prevBtn) prevBtn.disabled = currentPage <= 1;
+      if (nextBtn) nextBtn.disabled = currentPage >= totalPages;
     }
 
     const fragment = document.createDocumentFragment();
     const selectedSymbol = appState.byma.selectedBond?.symbol;
 
-    filtered.forEach(b => {
+    pageItems.forEach(b => {
       const tr = document.createElement('tr');
       const varPct = (b.imbalance || 0) * 100;
       const varClass = varPct > 0 ? 'text-success' : (varPct < 0 ? 'text-danger' : 'text-muted');
