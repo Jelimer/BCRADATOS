@@ -21,7 +21,7 @@ const APP_JS = fs.readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf-8');
 describe('BYMA Letras (TNA/TEA/Vto), Var % en rojo, Simulador y Sidebar plegable', async () => {
   const bymaMod = await import(`file://${path.join(PUBLIC_DIR, 'js/modules/tabByma.js').replace(/\\/g, '/')}`);
   const { tabByma, computeBymaVariationPct, isLecapOrBoncapBond, computeLecapMetrics } = bymaMod;
-  const { appState } = await import(`file://${path.join(PUBLIC_DIR, 'js/modules/state.js').replace(/\\/g, '/')}`);
+  const { appState, clientCache } = await import(`file://${path.join(PUBLIC_DIR, 'js/modules/state.js').replace(/\\/g, '/')}`);
 
   before(async () => {
     await defaultTestServer.start();
@@ -139,5 +139,49 @@ describe('BYMA Letras (TNA/TEA/Vto), Var % en rojo, Simulador y Sidebar plegable
     assert.equal(simAl30.nominales, 1131);
     assert.ok(simAl30.totalCobrar > 700, 'Total a cobrar en USD para $1M en AL30 debe superar US$ 700');
     assert.ok(simAl30.gainAmount > 100, 'Ganancia medida en USD vía MEP debe ser positiva');
+  });
+
+  it('6. Filtros de fecha en el simulador recortan cobros, línea de tiempo y total proyectado', () => {
+    const al30d = { symbol: 'AL30D', trade: 53.10, denominationCcy: 'USD', category: 'soberano_usd' };
+    const full = tabByma.simulateInvestment(al30d, {
+      mode: 'nominales',
+      quantity: 1000,
+      hoyIso: '2026-12-23'
+    });
+    assert.equal(full.timelineNodes.length, 8, 'AL30D completo debe agrupar 8 fechas cronológicas');
+
+    const oneYear = tabByma.simulateInvestment(al30d, {
+      mode: 'nominales',
+      quantity: 1000,
+      dateFrom: '2026-12-23',
+      dateTo: '2027-12-23',
+      hoyIso: '2026-12-23'
+    });
+    assert.equal(oneYear.timelineNodes.length, 2, 'En 1 año AL30D debe tener 2 fechas (Ene-27 y Jul-27)');
+    assert.equal(oneYear.rows.length, 4, 'En 1 año debe tener 2 rentas + 2 amortizaciones');
+    assert.ok(oneYear.totalCobrar > 0 && oneYear.totalCobrar < full.totalCobrar, 'El total filtrado debe ser menor que el flujo total');
+    assert.equal(oneYear.hasDateFilter, true);
+  });
+
+  it('7. fetchPanel() con caché activa NO reemplaza el bono seleccionado (ej. AL30D) por AL30', async () => {
+    const mockBonds = [
+      { symbol: 'AL30', trade: 88370, denominationCcy: 'ARS', category: 'soberano_usd' },
+      { symbol: 'AL30D', trade: 53.10, denominationCcy: 'USD', category: 'soberano_usd' }
+    ];
+    clientCache.set('byma_panel_bonds', { bonds: mockBonds, marketOpen: true, isFallback: false }, 30000);
+    appState.byma.selectedBond = mockBonds[1]; // AL30D seleccionado
+
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      getElementById: () => null,
+      querySelector: () => null
+    };
+    try {
+      await tabByma.fetchPanel({ forceRefresh: false, silent: true });
+      assert.equal(appState.byma.selectedBond?.symbol, 'AL30D', 'fetchPanel() en caché no debe cambiar AL30D por AL30');
+    } finally {
+      globalThis.document = prevDoc;
+      clientCache.delete('byma_panel_bonds');
+    }
   });
 });

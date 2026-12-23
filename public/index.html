@@ -1077,6 +1077,45 @@
               </div>
             </div>
 
+            <!-- Línea de Tiempo de Cobros + Filtros de Fecha -->
+            <div class="byma-sim-timeline-section" id="bymaSimTimelineSection">
+              <div class="byma-sim-timeline-header">
+                <div class="byma-sim-timeline-title">
+                  <i class="fa-solid fa-timeline" aria-hidden="true"></i>
+                  <span>Línea de Tiempo de Cobros</span>
+                  <span class="byma-sim-timeline-badge" id="bymaSimTimelineSummary">-</span>
+                </div>
+                <div class="byma-sim-date-controls" id="bymaSimDateControls">
+                  <div class="quick-ranges" id="bymaSimDatePresets" role="group" aria-label="Horizonte de cobros">
+                    <button type="button" class="range-btn active" data-sim-range="all">Todo</button>
+                    <button type="button" class="range-btn" data-sim-range="180">6M</button>
+                    <button type="button" class="range-btn" data-sim-range="365">1A</button>
+                    <button type="button" class="range-btn" data-sim-range="730">2A</button>
+                    <button type="button" class="range-btn" data-sim-range="1095">3A</button>
+                  </div>
+                  <div class="byma-sim-date-inputs">
+                    <label class="byma-sim-date-label">
+                      <span>Desde</span>
+                      <input type="date" id="bymaSimDateFrom" aria-label="Fecha desde para flujo de cobros">
+                    </label>
+                    <label class="byma-sim-date-label">
+                      <span>Hasta</span>
+                      <input type="date" id="bymaSimDateTo" aria-label="Fecha hasta para flujo de cobros">
+                    </label>
+                    <button type="button" class="btn btn-sm btn-secondary hidden" id="btnBymaSimResetDates" aria-label="Restablecer filtro de fechas del simulador">
+                      <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Restablecer
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="byma-sim-timeline-viewport" aria-label="Cronología visual de pagos proyectados">
+                <div class="byma-sim-timeline-track" id="bymaSimTimelineTrack">
+                  <!-- Hitos cronológicos dinámicos -->
+                </div>
+              </div>
+            </div>
+
             <p class="byma-sim-nota" id="bymaSimNota">Seleccioná un bono o letra del panel superior para simular tu calendario de cobros.</p>
 
             <div class="table-wrapper byma-sim-table-wrap">

@@ -207,7 +207,10 @@ export const appState = {
     simMode: 'monto', // 'monto' | 'nominales'
     simAmount: 1000000,
     simQuantity: 1000,
-    simCommission: 0
+    simCommission: 0,
+    simDatePreset: 'all', // 'all' | '180' | '365' | '730' | '1095' | 'custom'
+    simDateFrom: '',
+    simDateTo: ''
   },
 
   // Módulo COMPARADOR BANCARIO

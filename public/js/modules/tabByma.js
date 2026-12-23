@@ -9,7 +9,7 @@
 
 import { fetchBymaPanel, fetchBymaBondInfo, fetchBymaHistorical, fetchBymaIndicadores } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatValueCompact, formatDate, debounce, escapeHtml, getTodayIsoLocal } from './utils.js';
+import { formatValue, formatValueCompact, formatDate, debounce, escapeHtml, getTodayIsoLocal, shiftIsoDateDays } from './utils.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 import { registerChart, unregisterChart, LARGE_DATASET_THRESHOLD } from './charts.js';
 
@@ -298,6 +298,55 @@ export const tabByma = {
           });
         }
 
+        // Filtros de fecha y línea de tiempo del Simulador
+        const simDatePresets = document.getElementById('bymaSimDatePresets');
+        if (simDatePresets) {
+          simDatePresets.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-sim-range]');
+            if (!btn) return;
+            const range = btn.getAttribute('data-sim-range') || 'all';
+            this.applySimDatePreset(range);
+          });
+        }
+
+        const simDateFrom = document.getElementById('bymaSimDateFrom');
+        const simDateTo = document.getElementById('bymaSimDateTo');
+        const onCustomDateChange = () => {
+          appState.byma.simDatePreset = 'custom';
+          appState.byma.simDateFrom = simDateFrom?.value || '';
+          appState.byma.simDateTo = simDateTo?.value || '';
+          this.syncSimDateControlsUI();
+          this.renderInvestmentSimulator();
+        };
+        if (simDateFrom) simDateFrom.addEventListener('change', onCustomDateChange);
+        if (simDateTo) simDateTo.addEventListener('change', onCustomDateChange);
+
+        const btnResetSimDates = document.getElementById('btnBymaSimResetDates');
+        if (btnResetSimDates) {
+          btnResetSimDates.addEventListener('click', () => {
+            this.applySimDatePreset('all');
+          });
+        }
+
+        const simTimelineTrack = document.getElementById('bymaSimTimelineTrack');
+        if (simTimelineTrack) {
+          simTimelineTrack.addEventListener('click', (e) => {
+            const node = e.target.closest('.timeline-milestone[data-fecha-iso]');
+            if (!node) return;
+            const clickedIso = node.getAttribute('data-fecha-iso') || '';
+            if (!clickedIso) return;
+            // Si ya estaba cortado en esa misma fecha, volver a mostrar todo el flujo
+            if (appState.byma.simDateTo === clickedIso && appState.byma.simDatePreset === 'custom') {
+              this.applySimDatePreset('all');
+              return;
+            }
+            appState.byma.simDatePreset = 'custom';
+            appState.byma.simDateTo = clickedIso;
+            this.syncSimDateControlsUI();
+            this.renderInvestmentSimulator();
+          });
+        }
+
         this._listenersBound = true;
       }
 
@@ -375,6 +424,36 @@ export const tabByma = {
     }
   },
 
+  syncSelectedBondAfterPanelUpdate() {
+    const current = appState.byma.selectedBond;
+    if (!current || !current.symbol) {
+      this.autoSelectFirstBond();
+      return;
+    }
+
+    const updated = this._bondBySymbol.get(current.symbol) || appState.byma.bonds.find(b => b.symbol === current.symbol);
+    if (!updated) return;
+
+    appState.byma.selectedBond = updated;
+
+    const isUsd = updated.denominationCcy === 'USD' || updated.symbol.endsWith('D');
+    const ccyPrefix = isUsd ? 'US$' : '$';
+    const priceDisplayEl = document.getElementById('bymaBonoPriceDisplay');
+    const varDisplayEl = document.getElementById('bymaBonoVarDisplay');
+    if (priceDisplayEl) {
+      priceDisplayEl.textContent = `${ccyPrefix} ${formatValue(updated.trade || updated.previousSettlementPrice || 0)}`;
+    }
+    if (varDisplayEl) {
+      const varPct = computeBymaVariationPct(updated);
+      varDisplayEl.className = varPct > 0.005
+        ? 'byma-var-display text-success font-semibold'
+        : (varPct < -0.005 ? 'byma-var-display text-danger font-semibold' : 'byma-var-display text-muted font-semibold');
+      varDisplayEl.textContent = Math.abs(varPct) >= 0.005 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
+    }
+    this.renderLecapMetrics(updated);
+    this.renderInvestmentSimulator();
+  },
+
   async fetchPanel({ forceRefresh = false, silent = false } = {}) {
     const cached = !forceRefresh ? clientCache.get('byma_panel_bonds') : null;
     if (cached) {
@@ -384,7 +463,7 @@ export const tabByma = {
       appState.byma.isFallback = cached.isFallback;
       this.updateMarketStatusUI();
       this.renderTable();
-      this.autoSelectFirstBond();
+      this.syncSelectedBondAfterPanelUpdate();
       return;
     }
 
@@ -407,9 +486,7 @@ export const tabByma = {
 
       this.updateMarketStatusUI();
       this.renderTable();
-      if (!appState.byma.selectedBond) {
-        this.autoSelectFirstBond();
-      }
+      this.syncSelectedBondAfterPanelUpdate();
       const timeStr = new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       updateFreshnessBadge(
         appState.byma.isFallback ? `BYMA • Último cierre (${timeStr})` : `BYMA • En vivo (${timeStr})`,
@@ -651,7 +728,14 @@ export const tabByma = {
 
   async handleSelectBond(bond, rowElement) {
     const seq = ++this.selectRequestSeq;
+    const changedSymbol = appState.byma.selectedBond?.symbol !== bond?.symbol;
     appState.byma.selectedBond = bond;
+
+    if (changedSymbol) {
+      appState.byma.simDatePreset = 'all';
+      appState.byma.simDateFrom = '';
+      appState.byma.simDateTo = '';
+    }
 
     const tableBody = document.getElementById('bymaTableBody');
     if (tableBody && typeof tableBody.querySelector === 'function') {
@@ -699,6 +783,7 @@ export const tabByma = {
     this.renderLecapMetrics(bond);
     this.renderCashFlow(bond.symbol);
     this.syncSimulatorControlsUI();
+    this.syncSimDateControlsUI();
     this.renderInvestmentSimulator();
 
     // Ficha técnica y gráfico histórico en paralelo con guarda de secuencia
@@ -1362,11 +1447,52 @@ export const tabByma = {
     }
   },
 
+  applySimDatePreset(range = 'all', hoyIso = getTodayIsoLocal()) {
+    appState.byma.simDatePreset = range;
+    if (range === 'all') {
+      appState.byma.simDateFrom = '';
+      appState.byma.simDateTo = '';
+    } else {
+      const days = parseInt(range, 10);
+      if (Number.isFinite(days) && days > 0) {
+        appState.byma.simDateFrom = hoyIso;
+        appState.byma.simDateTo = shiftIsoDateDays(hoyIso, days);
+      }
+    }
+    this.syncSimDateControlsUI();
+    this.renderInvestmentSimulator();
+  },
+
+  syncSimDateControlsUI() {
+    const preset = appState.byma.simDatePreset || 'all';
+    const dateFrom = appState.byma.simDateFrom || '';
+    const dateTo = appState.byma.simDateTo || '';
+
+    const presetsEl = document.getElementById('bymaSimDatePresets');
+    if (presetsEl && typeof presetsEl.querySelectorAll === 'function') {
+      presetsEl.querySelectorAll('button[data-sim-range]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-sim-range') === preset);
+      });
+    }
+
+    const fromInput = document.getElementById('bymaSimDateFrom');
+    const toInput = document.getElementById('bymaSimDateTo');
+    const resetBtn = document.getElementById('btnBymaSimResetDates');
+    if (fromInput && fromInput.value !== dateFrom) fromInput.value = dateFrom;
+    if (toInput && toInput.value !== dateTo) toInput.value = dateTo;
+    if (resetBtn) {
+      const hasFilter = Boolean(dateFrom || dateTo || preset !== 'all');
+      resetBtn.classList.toggle('hidden', !hasFilter);
+    }
+  },
+
   simulateInvestment(bond, {
     mode = appState.byma.simMode || 'monto',
     amount = appState.byma.simAmount || 1000000,
     quantity = appState.byma.simQuantity || 1000,
     commissionPct = appState.byma.simCommission || 0,
+    dateFrom = appState.byma.simDateFrom || '',
+    dateTo = appState.byma.simDateTo || '',
     hoyIso = getTodayIsoLocal(),
     techSheet = null
   } = {}) {
@@ -1399,8 +1525,19 @@ export const tabByma = {
     const paymentCcy = structured.paymentCcy;
     const mepRate = this.resolveImpliedMepRate();
 
+    const allItems = structured.items || [];
+    const safeFrom = String(dateFrom || '').slice(0, 10);
+    const safeTo = String(dateTo || '').slice(0, 10);
+    const hasDateFilter = Boolean(safeFrom || safeTo);
+
+    const filteredItems = allItems.filter((item) => {
+      if (safeFrom && item.fechaIso < safeFrom) return false;
+      if (safeTo && item.fechaIso > safeTo) return false;
+      return true;
+    });
+
     let cumulative = 0;
-    const rows = structured.items.map((item) => {
+    const rows = filteredItems.map((item) => {
       const cobro = (nominales / 100) * item.pagoPor100Vn;
       cumulative += cobro;
       return {
@@ -1430,6 +1567,48 @@ export const tabByma = {
       }
     }
 
+    // Agrupar cobros por fecha para la Línea de Tiempo visual
+    const timelineMap = new Map();
+    rows.forEach((r) => {
+      let node = timelineMap.get(r.fechaIso);
+      if (!node) {
+        node = {
+          fechaIso: r.fechaIso,
+          fecha: r.fecha,
+          renta: 0,
+          amortizacion: 0,
+          totalFecha: 0,
+          acumulado: 0,
+          conceptos: []
+        };
+        timelineMap.set(r.fechaIso, node);
+      }
+      if (/Amortizaci/i.test(r.concepto)) {
+        node.amortizacion += r.cobro;
+      } else {
+        node.renta += r.cobro;
+      }
+      node.totalFecha += r.cobro;
+      node.acumulado = r.acumulado;
+      node.conceptos.push(r.concepto);
+    });
+
+    const lastFullIso = allItems.length > 0 ? allItems[allItems.length - 1].fechaIso : '';
+    const denomForProgress = totalCobrar > 0 ? totalCobrar : 1;
+    const timelineNodes = Array.from(timelineMap.values()).map((node) => {
+      const recoveryPct = investedInPaymentCcy > 0
+        ? Number(((node.acumulado / investedInPaymentCcy) * 100).toFixed(1))
+        : null;
+      const sharePct = Math.min(100, Math.max(4, Math.round((node.acumulado / denomForProgress) * 100)));
+      const isFinalMaturity = Boolean(lastFullIso && node.fechaIso === lastFullIso);
+      return {
+        ...node,
+        recoveryPct,
+        sharePct,
+        isFinalMaturity
+      };
+    });
+
     return {
       symbol: bond.symbol,
       mode,
@@ -1448,8 +1627,102 @@ export const tabByma = {
       gainAmount,
       gainPct,
       gainCcy,
-      rows
+      hasDateFilter,
+      dateFrom: safeFrom,
+      dateTo: safeTo,
+      totalAvailableCount: allItems.length,
+      minAvailableIso: allItems.length > 0 ? allItems[0].fechaIso : '',
+      maxAvailableIso: lastFullIso,
+      rows,
+      timelineNodes
     };
+  },
+
+  renderSimTimeline(sim, fmtMoney) {
+    const section = document.getElementById('bymaSimTimelineSection');
+    const summaryEl = document.getElementById('bymaSimTimelineSummary');
+    const track = document.getElementById('bymaSimTimelineTrack');
+    const fromInput = document.getElementById('bymaSimDateFrom');
+    const toInput = document.getElementById('bymaSimDateTo');
+    if (!track) return;
+
+    if (!sim || sim.totalAvailableCount === 0) {
+      if (section) section.classList.add('hidden');
+      return;
+    }
+
+    if (section) section.classList.remove('hidden');
+    if (fromInput && sim.minAvailableIso) {
+      fromInput.min = sim.minAvailableIso;
+      fromInput.max = sim.maxAvailableIso;
+    }
+    if (toInput && sim.minAvailableIso) {
+      toInput.min = sim.minAvailableIso;
+      toInput.max = sim.maxAvailableIso;
+    }
+
+    const nodes = sim.timelineNodes || [];
+    if (summaryEl) {
+      if (nodes.length === 0) {
+        summaryEl.textContent = '0 fechas en el rango seleccionado';
+      } else if (nodes.length === 1) {
+        summaryEl.textContent = `1 cobro • ${nodes[0].fecha}`;
+      } else {
+        summaryEl.textContent = `${nodes.length} fechas • ${nodes[0].fecha} al ${nodes[nodes.length - 1].fecha}`;
+      }
+    }
+
+    track.innerHTML = '';
+    if (nodes.length === 0) {
+      track.classList.add('is-empty');
+      track.innerHTML = '<div class="timeline-empty-msg">No hay cobros proyectados dentro del rango de fechas seleccionado. Probá ampliar el horizonte o tocar "Restablecer".</div>';
+      return;
+    }
+
+    track.classList.remove('is-empty');
+    const frag = document.createDocumentFragment();
+    nodes.forEach((n) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-fecha-iso', n.fechaIso);
+      btn.setAttribute('title', `Hacé clic para ajustar el flujo acumulado hasta el ${n.fecha}`);
+      const isSelectedCutoff = Boolean(sim.dateTo && sim.dateTo === n.fechaIso);
+      btn.className = `timeline-milestone${n.isFinalMaturity ? ' is-final-maturity' : ''}${isSelectedCutoff ? ' is-selected-cutoff' : ''}`;
+
+      let tagText = 'Renta';
+      if (n.isFinalMaturity) {
+        tagText = 'Vencimiento';
+      } else if (n.amortizacion > 0 && n.renta > 0) {
+        tagText = 'Renta + Amort.';
+      } else if (n.amortizacion > 0) {
+        tagText = 'Amortización';
+      }
+
+      const parts = [];
+      if (n.renta > 0) parts.push(`Renta: ${fmtMoney(n.renta, sim.paymentCcy)}`);
+      if (n.amortizacion > 0) parts.push(`Amort.: ${fmtMoney(n.amortizacion, sim.paymentCcy)}`);
+      const breakdownText = parts.length > 0 ? parts.join(' • ') : 'Liquidación final';
+      const recTxt = n.recoveryPct !== null ? `${n.recoveryPct.toFixed(0)}% cap.` : '';
+
+      btn.innerHTML = `
+        <span class="timeline-node-dot" aria-hidden="true"></span>
+        <div class="timeline-node-date">
+          <span>${escapeHtml(n.fecha)}</span>
+          <span class="timeline-node-tag">${escapeHtml(tagText)}</span>
+        </div>
+        <div class="timeline-node-amount">${escapeHtml(fmtMoney(n.totalFecha, sim.paymentCcy))}</div>
+        <div class="timeline-node-breakdown">${escapeHtml(breakdownText)}</div>
+        <div class="timeline-node-accum">
+          <span>Acum: ${escapeHtml(fmtMoney(n.acumulado, sim.paymentCcy))}</span>
+          <span>${escapeHtml(recTxt)}</span>
+        </div>
+        <div class="timeline-progress-track" aria-hidden="true">
+          <div class="timeline-progress-fill" style="width: ${n.sharePct}%;"></div>
+        </div>
+      `;
+      frag.appendChild(btn);
+    });
+    track.appendChild(frag);
   },
 
   renderInvestmentSimulator(techSheet = null) {
@@ -1477,6 +1750,7 @@ export const tabByma = {
       if (elNominales) elNominales.textContent = '-';
       if (elTotal) elTotal.textContent = '-';
       if (elGanancia) elGanancia.textContent = '-';
+      this.renderSimTimeline(null, () => '-');
       tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Sin cotización disponible para simular esta especie.</td></tr>';
       if (tfoot) tfoot.innerHTML = '';
       return;
@@ -1505,13 +1779,17 @@ export const tabByma = {
       elNominalesSub.textContent = `Precio c/100 VN: ${fmtMoney(sim.pricePer100, sim.quoteCcy)}`;
     }
 
+    // Renderizar línea de tiempo visual entre los KPIs y la nota
+    this.renderSimTimeline(sim, fmtMoney);
+
     if (sim.rows.length > 0) {
       if (elTotal) elTotal.textContent = fmtMoney(sim.totalCobrar, sim.paymentCcy);
       if (elTotalSub) {
+        const rangeSuffix = sim.hasDateFilter ? ' (en rango filtrado)' : '';
         if (sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD' && sim.mepRate > 0) {
-          elTotalSub.textContent = `≈ ${fmtMoney(sim.totalCobrar * sim.mepRate, 'ARS')} en ${sim.rows.length} pagos`;
+          elTotalSub.textContent = `≈ ${fmtMoney(sim.totalCobrar * sim.mepRate, 'ARS')} en ${sim.rows.length} pagos${rangeSuffix}`;
         } else {
-          elTotalSub.textContent = `Distribuido en ${sim.rows.length} ${sim.rows.length === 1 ? 'pago al vencimiento' : 'cobros futuros'}`;
+          elTotalSub.textContent = `Distribuido en ${sim.rows.length} ${sim.rows.length === 1 ? 'pago' : 'cobros'}${rangeSuffix}`;
         }
       }
 
@@ -1527,18 +1805,31 @@ export const tabByma = {
       }
       if (elGananciaSub) {
         if (sim.gainPct !== null) {
-          const baseTxt = `${sim.gainPct >= 0 ? '+' : ''}${sim.gainPct.toFixed(2)}% directo`;
-          if (sim.lecapMetrics?.tna !== null && sim.lecapMetrics?.tna !== undefined) {
-            elGananciaSub.textContent = `${baseTxt} • TNA ${sim.lecapMetrics.tna.toFixed(2)}% / TEA ${sim.lecapMetrics.tea.toFixed(2)}%`;
+          if (sim.hasDateFilter && sim.rows.length < sim.totalAvailableCount && sim.investedInPaymentCcy > 0) {
+            const recov = (sim.totalCobrar / sim.investedInPaymentCcy) * 100;
+            elGananciaSub.textContent = `Recupero acumulado: ${recov.toFixed(1)}% del capital (${sim.gainPct >= 0 ? '+' : ''}${sim.gainPct.toFixed(2)}% neto en el rango)`;
           } else {
-            elGananciaSub.textContent = sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD'
-              ? `${baseTxt} medido en USD (MEP)`
-              : baseTxt;
+            const baseTxt = `${sim.gainPct >= 0 ? '+' : ''}${sim.gainPct.toFixed(2)}% directo`;
+            if (sim.lecapMetrics?.tna !== null && sim.lecapMetrics?.tna !== undefined) {
+              elGananciaSub.textContent = `${baseTxt} • TNA ${sim.lecapMetrics.tna.toFixed(2)}% / TEA ${sim.lecapMetrics.tea.toFixed(2)}%`;
+            } else {
+              elGananciaSub.textContent = sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD'
+                ? `${baseTxt} medido en USD (MEP)`
+                : baseTxt;
+            }
           }
         } else {
           elGananciaSub.textContent = '-';
         }
       }
+    } else if (sim.totalAvailableCount > 0 && sim.hasDateFilter) {
+      if (elTotal) elTotal.textContent = fmtMoney(0, sim.paymentCcy);
+      if (elTotalSub) elTotalSub.textContent = '0 pagos en el rango de fechas elegido';
+      if (elGanancia) {
+        elGanancia.textContent = '-';
+        elGanancia.className = 'byma-sim-kpi-val';
+      }
+      if (elGananciaSub) elGananciaSub.textContent = 'Ampliá el rango para ver cobros';
     } else {
       if (elTotal) elTotal.textContent = 'Sin flujo cargado';
       if (elTotalSub) elTotalSub.textContent = 'Consultá la ficha técnica';
@@ -1565,7 +1856,10 @@ export const tabByma = {
     if (tfoot) tfoot.innerHTML = '';
 
     if (sim.rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Esta especie no tiene un calendario de cupones futuros estandarizado para simular cobros.</td></tr>';
+      const msg = sim.totalAvailableCount > 0 && sim.hasDateFilter
+        ? 'No hay pagos proyectados en el rango de fechas seleccionado.'
+        : 'Esta especie no tiene un calendario de cupones futuros estandarizado para simular cobros.';
+      tbody.innerHTML = `<tr><td colspan="5" class="text-center text-muted py-3">${msg}</td></tr>`;
       return;
     }
 
@@ -1588,7 +1882,7 @@ export const tabByma = {
       const totalPor100 = sim.rows.reduce((acc, r) => acc + r.pagoPor100Vn, 0);
       tfoot.innerHTML = `
         <tr>
-          <td colspan="2">Total Proyectado (${sim.rows.length} ${sim.rows.length === 1 ? 'pago' : 'pagos'})</td>
+          <td colspan="2">Total Proyectado (${sim.rows.length} ${sim.rows.length === 1 ? 'pago' : 'pagos'}${sim.hasDateFilter ? ' en rango' : ''})</td>
           <td class="text-right">${escapeHtml(fmtMoney(totalPor100, sim.paymentCcy))}</td>
           <td class="text-right text-success">${escapeHtml(fmtMoney(sim.totalCobrar, sim.paymentCcy))}</td>
           <td class="text-right text-success">${escapeHtml(fmtMoney(sim.totalCobrar, sim.paymentCcy))}</td>

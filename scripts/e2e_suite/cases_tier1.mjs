@@ -1055,6 +1055,43 @@ export const TIER1_CASES = [
         total: document.getElementById('bymaSimTotalCobrar')?.textContent?.trim()
       }));
       assert(simNom.nominales.includes('50.000') && simNom.total !== simLecap.simTotal, `Simulator nominales mode did not recalculate: ${JSON.stringify(simNom)}`);
+
+      // 5. Select AL30D -> verify timeline & date filter AND verify background refresh does NOT revert AL30D to AL30
+      await cdp.click('#bymaCategoryFilters button[data-cat="soberano_usd"]');
+      await sleep(150);
+      await cdp.click('#bymaTableBody tr[data-symbol="AL30D"]');
+      await cdp.waitForFunction(() => document.getElementById('bymaBonoName')?.textContent?.trim() === 'AL30D', { timeout: 15000 });
+      await sleep(150);
+
+      const tlFull = await cdp.evalInPage(() => ({
+        nodes: document.querySelectorAll('#bymaSimTimelineTrack .timeline-milestone').length,
+        total: document.getElementById('bymaSimTotalCobrar')?.textContent?.trim()
+      }));
+      assert(tlFull.nodes >= 6, `Expected >=6 timeline milestones for AL30D, got ${tlFull.nodes}`);
+
+      // Filter to 1A and verify timeline nodes & total decrease, then reset
+      await cdp.click('#bymaSimDatePresets button[data-sim-range="365"]');
+      await sleep(150);
+      const tl1y = await cdp.evalInPage(() => ({
+        nodes: document.querySelectorAll('#bymaSimTimelineTrack .timeline-milestone').length,
+        total: document.getElementById('bymaSimTotalCobrar')?.textContent?.trim(),
+        resetVisible: !document.getElementById('btnBymaSimResetDates')?.classList.contains('hidden')
+      }));
+      assert(tl1y.nodes > 0 && tl1y.nodes < tlFull.nodes, `Expected 1A filter to reduce timeline nodes (${tl1y.nodes} vs ${tlFull.nodes})`);
+      assert(tl1y.total !== tlFull.total && tl1y.resetVisible, `Expected 1A filter to adjust total and reveal reset button: ${JSON.stringify(tl1y)}`);
+
+      await cdp.click('#btnBymaSimResetDates');
+      await sleep(150);
+      const tlRestored = await cdp.evalInPage(() => document.querySelectorAll('#bymaSimTimelineTrack .timeline-milestone').length);
+      assert(tlRestored === tlFull.nodes, `Resetting dates did not restore timeline nodes (${tlRestored} vs ${tlFull.nodes})`);
+
+      // Trigger visibilitychange + refresh button to ensure AL30D stays selected (regression guard)
+      await cdp.evalInPage(() => document.dispatchEvent(new Event('visibilitychange')));
+      await sleep(250);
+      await cdp.click('#btnRefreshActiveView');
+      await sleep(400);
+      const stayedSymbol = await cdp.evalInPage(() => document.getElementById('bymaBonoName')?.textContent?.trim());
+      assert(stayedSymbol === 'AL30D', `Selected bond reverted after refresh! Expected AL30D, got ${stayedSymbol}`);
       cdp.assertNoGlobalViolations();
     }
   },
