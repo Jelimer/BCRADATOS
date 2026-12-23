@@ -149,14 +149,141 @@ function getFallbackBondsPanel() {
   return null;
 }
 
+const LECAP_BONCAP_META = {
+  S29E7: { maturityDate: '2027-01-29', pagoFinal: 111.685, tipo: 'LECAP', description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Ene-27' },
+  S16F7: { maturityDate: '2027-02-16', pagoFinal: 105.668, tipo: 'LECAP', description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Feb-27' },
+  S26F7: { maturityDate: '2027-02-26', pagoFinal: 108.368, tipo: 'LECAP', description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Feb-27' },
+  S16A7: { maturityDate: '2027-04-16', pagoFinal: 109.865, tipo: 'LECAP', description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Abr-27' },
+  S16L7: { maturityDate: '2027-07-16', pagoFinal: 120.444, tipo: 'LECAP', description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Jul-27' },
+  S31G7: { maturityDate: '2027-08-31', pagoFinal: 124.487, tipo: 'LECAP', description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Ago-27' },
+  T15E7: { maturityDate: '2027-01-15', pagoFinal: 161.10, tipo: 'BONCAP', description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Ene-27' },
+  T30A7: { maturityDate: '2027-04-30', pagoFinal: 157.34, tipo: 'BONCAP', description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Abr-27' },
+  T31Y7: { maturityDate: '2027-05-31', pagoFinal: 151.56, tipo: 'BONCAP', description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto May-27' },
+  T30J7: { maturityDate: '2027-06-30', pagoFinal: 156.04, tipo: 'BONCAP', description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Jun-27' }
+};
+
+function computeLecapYields(price, pagoFinal, maturityDateIso, nowMs = Date.now()) {
+  const px = Number(price);
+  const vf = Number(pagoFinal);
+  if (!Number.isFinite(px) || px <= 0 || !Number.isFinite(vf) || vf <= 0 || !maturityDateIso) {
+    return null;
+  }
+  const matIso = String(maturityDateIso).slice(0, 10);
+  const matMs = Date.parse(`${matIso}T00:00:00Z`);
+  if (!Number.isFinite(matMs)) return null;
+  const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+  const todayMs = Date.parse(`${todayIso}T00:00:00Z`);
+  const daysToMaturity = Math.round((matMs - todayMs) / 86400000);
+  if (daysToMaturity <= 0) {
+    return { daysToMaturity, tna: null, tea: null, tem: null };
+  }
+  const ratio = vf / px;
+  const tna = Number((((ratio - 1) * (365 / daysToMaturity)) * 100).toFixed(2));
+  const tea = Number(((Math.pow(ratio, 365 / daysToMaturity) - 1) * 100).toFixed(2));
+  const tem = Number(((Math.pow(ratio, 30 / daysToMaturity) - 1) * 100).toFixed(2));
+  return { daysToMaturity, tna, tea, tem };
+}
+
+function enrichBymaBondItem(bond, nowMs = Date.now()) {
+  if (!bond || typeof bond !== 'object') return bond;
+  const sym = String(bond.symbol || '').toUpperCase().trim();
+  const meta = LECAP_BONCAP_META[sym] || null;
+  const isLecapSymbol = Boolean(meta) || /^S\d{2}[A-Z]\d$/i.test(sym) || /^T\d{2}[A-Z]\d$/i.test(sym);
+
+  const trade = Number(bond.trade || 0);
+  const prev = Number(bond.previousSettlementPrice || 0);
+  let imbalance = Number(bond.imbalance || 0);
+  if (imbalance === 0 && trade > 0 && prev > 0 && trade !== prev) {
+    imbalance = (trade - prev) / prev;
+  }
+
+  const enriched = {
+    ...bond,
+    imbalance
+  };
+
+  if (isLecapSymbol) {
+    enriched.category = 'lecap';
+    if (meta) {
+      if (!enriched.maturityDate) enriched.maturityDate = meta.maturityDate;
+      if (!enriched.description) enriched.description = meta.description;
+      enriched.pagoFinal = Number(bond.pagoFinal || meta.pagoFinal);
+      enriched.instrumentType = meta.tipo;
+    } else if (bond.pagoFinal) {
+      enriched.pagoFinal = Number(bond.pagoFinal);
+    }
+
+    const refPrice = trade > 0 ? trade : prev;
+    if (enriched.maturityDate && enriched.pagoFinal > 0 && refPrice > 0) {
+      const yields = computeLecapYields(refPrice, enriched.pagoFinal, enriched.maturityDate, nowMs);
+      if (yields) {
+        enriched.daysToMaturity = yields.daysToMaturity;
+        enriched.tna = yields.tna;
+        enriched.tea = yields.tea;
+        enriched.tem = yields.tem;
+      }
+    }
+  }
+
+  return enriched;
+}
+
+function mergeAndDedupeBymaPanel(bondsPanel, lebacsData = []) {
+  const rawBonds = Array.isArray(bondsPanel?.data) ? bondsPanel.data : [];
+  const rawLebacs = Array.isArray(lebacsData) ? lebacsData : [];
+
+  // Filtrar letras capitalizables líquidas en ARS de /lebacs (LECAPs S* con precio o cierre previo)
+  const activeLebacs = rawLebacs.filter((item) => {
+    const sym = String(item?.symbol || '').toUpperCase().trim();
+    const isArs = item?.denominationCcy === 'ARS';
+    const hasPrice = Number(item?.trade || 0) > 0 || Number(item?.previousSettlementPrice || 0) > 0;
+    const isLecapTicker = Boolean(LECAP_BONCAP_META[sym]) || /^S\d{2}[A-Z]\d$/i.test(sym);
+    return isArs && hasPrice && isLecapTicker;
+  });
+
+  const combined = [...rawBonds, ...activeLebacs];
+  const bySymbol = new Map();
+
+  for (const row of combined) {
+    if (!row || !row.symbol) continue;
+    const sym = String(row.symbol).toUpperCase().trim();
+    const existing = bySymbol.get(sym);
+    if (!existing) {
+      bySymbol.set(sym, row);
+      continue;
+    }
+    // Priorizar liquidación 24hs ('2') con precio operado y mayor volumen
+    const score = (r) => {
+      let s = 0;
+      if (String(r.settlementType) === '2') s += 1000;
+      if (Number(r.trade || 0) > 0) s += 500;
+      if (Number(r.volumeAmount || r.tradeVolume || 0) > 0) s += 100;
+      return s;
+    };
+    const scNew = score(row);
+    const scOld = score(existing);
+    if (scNew > scOld || (scNew === scOld && Number(row.volumeAmount || 0) > Number(existing.volumeAmount || 0))) {
+      bySymbol.set(sym, row);
+    }
+  }
+
+  const nowMs = Date.now();
+  const mergedList = Array.from(bySymbol.values()).map((b) => enrichBymaBondItem(b, nowMs));
+  return {
+    ...(bondsPanel && typeof bondsPanel === 'object' ? bondsPanel : {}),
+    data: mergedList
+  };
+}
+
 function projectSlimBondsPanel(panel) {
   if (!panel || !Array.isArray(panel.data)) return panel;
+  const nowMs = Date.now();
   return {
     ...panel,
     data: panel.data.map((bond) => {
       if (!bond || typeof bond !== 'object') return bond;
       const { technicalSheet, historicalSeries, ...slimBond } = bond;
-      return slimBond;
+      return enrichBymaBondItem(slimBond, nowMs);
     })
   };
 }
@@ -654,10 +781,10 @@ function isHealthyBymaBondsPanel(bymaData) {
   );
 }
 
-// Panel de bonos públicos con fallback persistente fuera de horario bursátil (TTL: 60s, SWR: 300s)
+// Panel de bonos públicos + letras (LECAPs) con fallback persistente fuera de horario bursátil (TTL: 60s, SWR: 300s)
 app.get('/api/byma/panel/public-bonds', cacheMiddleware(60, { staleWhileRevalidate: true, staleTtlSeconds: 300 }), async (req, res, next) => {
   try {
-    const response = await httpClient.post(
+    const bondsResponse = await httpClient.post(
       `${BYMA_BASE}/public-bonds`,
       { page_size: 5000 },
       {
@@ -667,7 +794,32 @@ app.get('/api/byma/panel/public-bonds', cacheMiddleware(60, { staleWhileRevalida
       { retries: 0 }
     );
 
-    const bymaData = response.data;
+    const rawBymaData = bondsResponse?.data;
+    const isHealthyLive = isHealthyBymaBondsPanel(rawBymaData);
+
+    let rawLebacs = [];
+    if (isHealthyLive) {
+      try {
+        const lebacsResponse = await httpClient.post(
+          `${BYMA_BASE}/lebacs`,
+          { page_size: 5000 },
+          {
+            timeout: httpClient.TIMEOUTS.LIVE_MARKET,
+            headers: { 'Content-Type': 'application/json' }
+          },
+          { retries: 0 }
+        );
+        if (Array.isArray(lebacsResponse?.data?.data)) {
+          rawLebacs = lebacsResponse.data.data;
+        }
+      } catch (_) {
+        rawLebacs = [];
+      }
+    }
+
+    const bymaData = isHealthyLive
+      ? mergeAndDedupeBymaPanel(rawBymaData, rawLebacs)
+      : rawBymaData;
     const hasActiveData = isHealthyBymaBondsPanel(bymaData);
 
     if (hasActiveData) {

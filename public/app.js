@@ -116,7 +116,46 @@ function setupGlobalEventListeners() {
   const sidebar = document.getElementById('sidebar');
   const toggleSidebarBtn = document.getElementById('toggleSidebarBtn');
   const closeSidebarBtn = document.getElementById('closeSidebarBtn');
+  const collapseSidebarBtn = document.getElementById('collapseSidebarBtn');
   const themeToggleBtn = document.getElementById('themeToggleBtn');
+
+  const applyDesktopSidebarState = (collapsed, { persist = true } = {}) => {
+    if (!sidebar) return;
+    sidebar.classList.toggle('collapsed', collapsed);
+    if (collapseSidebarBtn) {
+      collapseSidebarBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      const label = collapsed ? 'Expandir menú lateral' : 'Contraer menú lateral';
+      collapseSidebarBtn.setAttribute('aria-label', label);
+      collapseSidebarBtn.setAttribute('title', label);
+    }
+    if (persist && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('sidebar_collapsed', collapsed ? 'true' : 'false');
+      } catch (_) {}
+    }
+    if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
+      const resizeTimer = setTimeout(() => {
+        try {
+          window.dispatchEvent(new Event('resize'));
+        } catch (_) {}
+      }, 280);
+      if (resizeTimer && typeof resizeTimer.unref === 'function') resizeTimer.unref();
+    }
+  };
+
+  if (sidebar && collapseSidebarBtn) {
+    let savedCollapsed = false;
+    try {
+      savedCollapsed = typeof localStorage !== 'undefined' && localStorage.getItem('sidebar_collapsed') === 'true';
+    } catch (_) {}
+    if (savedCollapsed) {
+      applyDesktopSidebarState(true, { persist: false });
+    }
+    collapseSidebarBtn.addEventListener('click', () => {
+      const nextCollapsed = !sidebar.classList.contains('collapsed');
+      applyDesktopSidebarState(nextCollapsed, { persist: true });
+    });
+  }
 
   const closeMobileSidebar = (restoreFocus = false) => {
     if (!sidebar) return;

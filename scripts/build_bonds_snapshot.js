@@ -263,15 +263,88 @@ const BOND_METADATA = [
     maturityDate: '2027-03-31'
   },
   {
+    symbol: 'S29E7',
+    cleanSymbol: 'S29E7',
+    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Ene-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0048313164',
+    ley: 'Nacional',
+    maturityDate: '2027-01-29',
+    pagoFinal: 111.685
+  },
+  {
+    symbol: 'S16F7',
+    cleanSymbol: 'S16F7',
+    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Feb-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0954434848',
+    ley: 'Nacional',
+    maturityDate: '2027-02-16',
+    pagoFinal: 105.668
+  },
+  {
+    symbol: 'S26F7',
+    cleanSymbol: 'S26F7',
+    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Feb-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0106200451',
+    ley: 'Nacional',
+    maturityDate: '2027-02-26',
+    pagoFinal: 108.368
+  },
+  {
+    symbol: 'S16A7',
+    cleanSymbol: 'S16A7',
+    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Abr-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0458962441',
+    ley: 'Nacional',
+    maturityDate: '2027-04-16',
+    pagoFinal: 109.865
+  },
+  {
+    symbol: 'S16L7',
+    cleanSymbol: 'S16L7',
+    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Jul-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0708949689',
+    ley: 'Nacional',
+    maturityDate: '2027-07-16',
+    pagoFinal: 120.444
+  },
+  {
+    symbol: 'S31G7',
+    cleanSymbol: 'S31G7',
+    description: 'Letra del Tesoro Nacional Capitalizable en Pesos (LECAP) Vto Ago-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0913222536',
+    ley: 'Nacional',
+    maturityDate: '2027-08-31',
+    pagoFinal: 124.487
+  },
+  {
     symbol: 'T15E7',
     cleanSymbol: 'T15E7',
     description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Ene-27',
     currency: 'ARS',
     settlementType: '2',
     category: 'lecap',
-    isin: 'ARARGE320G11',
+    isin: 'AR0350916307',
     ley: 'Nacional',
-    maturityDate: '2027-01-15'
+    maturityDate: '2027-01-15',
+    pagoFinal: 161.10
   },
   {
     symbol: 'T30A7',
@@ -280,9 +353,10 @@ const BOND_METADATA = [
     currency: 'ARS',
     settlementType: '2',
     category: 'lecap',
-    isin: 'ARARGE320G29',
+    isin: 'AR0224546884',
     ley: 'Nacional',
-    maturityDate: '2027-04-30'
+    maturityDate: '2027-04-30',
+    pagoFinal: 157.34
   },
   {
     symbol: 'T31Y7',
@@ -291,9 +365,22 @@ const BOND_METADATA = [
     currency: 'ARS',
     settlementType: '2',
     category: 'lecap',
-    isin: 'ARARGE320G37',
+    isin: 'AR0571277315',
     ley: 'Nacional',
-    maturityDate: '2027-05-31'
+    maturityDate: '2027-05-31',
+    pagoFinal: 151.56
+  },
+  {
+    symbol: 'T30J7',
+    cleanSymbol: 'T30J7',
+    description: 'Bono del Tesoro Nacional Capitalizable en Pesos (BONCAP) Vto Jun-27',
+    currency: 'ARS',
+    settlementType: '2',
+    category: 'lecap',
+    isin: 'AR0858697115',
+    ley: 'Nacional',
+    maturityDate: '2027-06-30',
+    pagoFinal: 156.04
   }
 ];
 
@@ -399,9 +486,10 @@ async function buildSnapshot() {
       denominationCcy: meta.currency,
       category: meta.category,
       description: meta.description,
-      codigoIsin: meta.isin,
-      ley: meta.ley,
+      codigoIsin: tech?.codigoIsin || meta.isin,
+      ley: tech?.ley || meta.ley,
       maturityDate: meta.maturityDate,
+      ...(meta.pagoFinal ? { pagoFinal: meta.pagoFinal } : {}),
       technicalSheet: tech,
       historicalSeries: validSeries
     };

@@ -32,11 +32,14 @@
       <div class="sidebar-header">
         <div class="brand">
           <i class="fa-solid fa-chart-line brand-icon" aria-hidden="true"></i>
-          <div>
+          <div class="brand-text">
             <h1 class="brand-title">Portal Financiero</h1>
             <span class="brand-subtitle">Datos y Estadísticas</span>
           </div>
         </div>
+        <button type="button" class="collapse-sidebar-btn" id="collapseSidebarBtn" aria-label="Contraer menú lateral" aria-expanded="true" title="Contraer menú lateral">
+          <i class="fa-solid fa-angles-left" aria-hidden="true"></i>
+        </button>
         <button type="button" class="close-sidebar-btn" id="closeSidebarBtn" aria-label="Cerrar menú">
           <i class="fa-solid fa-xmark" aria-hidden="true"></i>
         </button>
@@ -44,31 +47,31 @@
 
       <!-- Menú de Navegación Principal -->
       <nav class="sidebar-nav" aria-label="Navegación principal">
-        <button type="button" class="nav-tab-btn active" data-tab="bcra" aria-current="page">
+        <button type="button" class="nav-tab-btn active" data-tab="bcra" aria-current="page" title="Banco Central (BCRA)">
           <i class="fa-solid fa-building-columns" aria-hidden="true"></i>
           <span>Banco Central (BCRA)</span>
         </button>
-        <button type="button" class="nav-tab-btn" data-tab="indec">
+        <button type="button" class="nav-tab-btn" data-tab="indec" title="Inflación y Actividad">
           <i class="fa-solid fa-chart-area" aria-hidden="true"></i>
           <span>Inflación y Actividad</span>
         </button>
-        <button type="button" class="nav-tab-btn" data-tab="dolares">
+        <button type="button" class="nav-tab-btn" data-tab="dolares" title="Mercado de Cambios">
           <i class="fa-solid fa-dollar-sign" aria-hidden="true"></i>
           <span>Mercado de Cambios</span>
         </button>
-        <button type="button" class="nav-tab-btn" data-tab="byma">
+        <button type="button" class="nav-tab-btn" data-tab="byma" title="Bonos y Letras">
           <i class="fa-solid fa-money-bill-trend-up" aria-hidden="true"></i>
           <span>Bonos y Letras</span>
         </button>
-        <button type="button" class="nav-tab-btn" data-tab="comparador">
+        <button type="button" class="nav-tab-btn" data-tab="comparador" title="Comparador Bancario">
           <i class="fa-solid fa-scale-balanced" aria-hidden="true"></i>
           <span>Comparador Bancario</span>
         </button>
-        <button type="button" class="nav-tab-btn" data-tab="hipotecarios">
-          <i class="fa-solid fa-house-chimney-dollar" aria-hidden="true"></i>
+        <button type="button" class="nav-tab-btn" data-tab="hipotecarios" title="Préstamos Hipotecarios">
+          <i class="fa-solid fa-house-chimney" aria-hidden="true"></i>
           <span>Préstamos Hipotecarios</span>
         </button>
-        <button type="button" class="nav-tab-btn" data-tab="consultas">
+        <button type="button" class="nav-tab-btn" data-tab="consultas" title="Consultas Financieras">
           <i class="fa-solid fa-address-card" aria-hidden="true"></i>
           <span>Consultas Financieras</span>
         </button>
@@ -844,7 +847,7 @@
               </div>
               <div class="byma-table-wrapper">
                 <table class="byma-table" id="bymaTable">
-                  <thead>
+                  <thead id="bymaTableHead">
                     <tr>
                       <th scope="col">Especie / Ticker</th>
                       <th scope="col" class="text-right">Precio</th>
@@ -911,6 +914,30 @@
                         <i class="fa-solid fa-chart-simple" aria-hidden="true"></i>
                         <span>Sin serie histórica disponible para esta especie.</span>
                       </div>
+                    </div>
+                  </div>
+
+                  <!-- Métricas financieras específicas de Letras (LECAP / BONCAP) -->
+                  <div class="byma-lecap-metrics hidden" id="bymaLecapMetricsBox">
+                    <div class="lecap-metric-pill">
+                      <span class="detail-label">Fecha de Vencimiento</span>
+                      <span class="lecap-metric-val" id="lecapVencimientoVal">-</span>
+                      <span class="lecap-metric-sub" id="lecapDiasRestantesSub">-</span>
+                    </div>
+                    <div class="lecap-metric-pill">
+                      <span class="detail-label">Pago Final (c/100 VN)</span>
+                      <span class="lecap-metric-val" id="lecapPagoFinalVal">-</span>
+                      <span class="lecap-metric-sub">Liquidación al vencimiento</span>
+                    </div>
+                    <div class="lecap-metric-pill">
+                      <span class="detail-label">TNA Estimada</span>
+                      <span class="lecap-metric-val text-success" id="lecapTnaVal">-</span>
+                      <span class="lecap-metric-sub" id="lecapTemSub">TEM: -</span>
+                    </div>
+                    <div class="lecap-metric-pill">
+                      <span class="detail-label">TEA Estimada</span>
+                      <span class="lecap-metric-val text-success" id="lecapTeaVal">-</span>
+                      <span class="lecap-metric-sub">Tasa efectiva anual</span>
                     </div>
                   </div>
 
@@ -981,6 +1008,95 @@
               </div>
             </div>
           </div>
+
+          <!-- Simulador de Inversión y Flujo de Cobros por Fecha (debajo de todo) -->
+          <section class="main-card byma-simulator-card" id="bymaSimulatorCard" aria-label="Simulador de inversión y flujo de cobros">
+            <div class="byma-sim-header">
+              <div class="byma-sim-title-group">
+                <i class="fa-solid fa-calculator info-icon info-icon-byma" aria-hidden="true"></i>
+                <div>
+                  <h3>Simulador de Inversión y Flujo de Cobros — <span id="bymaSimSymbolTitle">-</span></h3>
+                  <p class="text-muted cell-xs" id="bymaSimPriceSubtitle">Calculá cuánto cobrarías en cada fecha futura según el capital a invertir o la cantidad de bonos/letras (VN).</p>
+                </div>
+              </div>
+              <div class="quick-ranges byma-sim-mode-toggle" id="bymaSimModeToggle">
+                <button type="button" class="range-btn active" id="btnBymaSimModoMonto" data-sim-mode="monto">
+                  <i class="fa-solid fa-sack-dollar" aria-hidden="true"></i> Por Monto a Invertir
+                </button>
+                <button type="button" class="range-btn" id="btnBymaSimModoNominales" data-sim-mode="nominales">
+                  <i class="fa-solid fa-layer-group" aria-hidden="true"></i> Por Cantidad (VN)
+                </button>
+              </div>
+            </div>
+
+            <div class="byma-sim-controls">
+              <div class="byma-sim-field">
+                <label for="bymaSimInput" id="bymaSimInputLabel">Monto a invertir (ARS)</label>
+                <input type="number" id="bymaSimInput" min="1" step="any" value="1000000" aria-label="Monto a invertir o cantidad de nominales">
+              </div>
+              <div class="byma-sim-field byma-sim-quick-wrap">
+                <span class="byma-sim-quick-label">Valores rápidos</span>
+                <div class="quick-ranges" id="bymaSimQuickAmounts">
+                  <button type="button" class="range-btn" data-quick-val="100000">$100 mil</button>
+                  <button type="button" class="range-btn" data-quick-val="500000">$500 mil</button>
+                  <button type="button" class="range-btn" data-quick-val="1000000">$1 M</button>
+                  <button type="button" class="range-btn" data-quick-val="5000000">$5 M</button>
+                </div>
+              </div>
+              <div class="byma-sim-field byma-sim-comision-field">
+                <label for="bymaSimComision">Comisión estimada</label>
+                <select id="bymaSimComision" aria-label="Comisión estimada del broker">
+                  <option value="0" selected>Sin comisión (0%)</option>
+                  <option value="0.5">0,50%</option>
+                  <option value="0.6">0,60%</option>
+                  <option value="1">1,00%</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="byma-sim-kpis">
+              <div class="byma-sim-kpi-box">
+                <span class="detail-label">Capital Invertido</span>
+                <strong class="byma-sim-kpi-val" id="bymaSimInvertido">-</strong>
+                <span class="byma-sim-kpi-sub" id="bymaSimInvertidoSub">-</span>
+              </div>
+              <div class="byma-sim-kpi-box">
+                <span class="detail-label">Cantidad Estimada (VN)</span>
+                <strong class="byma-sim-kpi-val" id="bymaSimNominales">-</strong>
+                <span class="byma-sim-kpi-sub" id="bymaSimNominalesSub">Cotización cada 100 VN</span>
+              </div>
+              <div class="byma-sim-kpi-box">
+                <span class="detail-label">Total a Cobrar</span>
+                <strong class="byma-sim-kpi-val text-success" id="bymaSimTotalCobrar">-</strong>
+                <span class="byma-sim-kpi-sub" id="bymaSimTotalCobrarSub">-</span>
+              </div>
+              <div class="byma-sim-kpi-box">
+                <span class="detail-label">Resultado / Rendimiento</span>
+                <strong class="byma-sim-kpi-val" id="bymaSimGanancia">-</strong>
+                <span class="byma-sim-kpi-sub" id="bymaSimGananciaSub">-</span>
+              </div>
+            </div>
+
+            <p class="byma-sim-nota" id="bymaSimNota">Seleccioná un bono o letra del panel superior para simular tu calendario de cobros.</p>
+
+            <div class="table-wrapper byma-sim-table-wrap">
+              <table class="data-table byma-sim-table" id="bymaSimFlowTable">
+                <thead>
+                  <tr>
+                    <th scope="col">Fecha de Cobro</th>
+                    <th scope="col">Concepto</th>
+                    <th scope="col" class="text-right">Pago c/100 VN</th>
+                    <th scope="col" class="text-right">Cobro Estimado</th>
+                    <th scope="col" class="text-right">Cobro Acumulado</th>
+                  </tr>
+                </thead>
+                <tbody id="bymaSimFlowBody">
+                  <tr><td colspan="5" class="text-center text-muted py-3">Seleccioná una especie para ver el flujo simulado.</td></tr>
+                </tbody>
+                <tfoot id="bymaSimFlowFoot"></tfoot>
+              </table>
+            </div>
+          </section>
         </div>
 
         <!-- ========================================== -->
@@ -1010,7 +1126,7 @@
                     <i class="fa-solid fa-mobile-screen-button" aria-hidden="true"></i> Billeteras &amp; Cuentas Remuneradas
                   </button>
                   <button type="button" class="range-btn" id="btnShowHipotecarios">
-                    <i class="fa-solid fa-house-chimney-dollar" aria-hidden="true"></i> Préstamos Hipotecarios UVA
+                    <i class="fa-solid fa-house-chimney" aria-hidden="true"></i> Préstamos Hipotecarios UVA
                   </button>
                   <button type="button" class="range-btn" id="btnShowCajasAhorro">
                     <i class="fa-solid fa-vault" aria-hidden="true"></i> Cajas de Ahorro
@@ -1289,7 +1405,7 @@
               <!-- Vista Préstamos Hipotecarios UVA -->
               <div class="comparador-subview hidden" id="subviewHipotecarios">
                 <div class="info-card-header" style="margin-bottom: 15px;">
-                  <i class="fa-solid fa-house-chimney-dollar info-icon info-icon-dolares" aria-hidden="true"></i>
+                  <i class="fa-solid fa-house-chimney info-icon info-icon-dolares" aria-hidden="true"></i>
                   <div>
                     <h3 style="margin: 0;">Comparador y Simulador de Préstamos Hipotecarios UVA</h3>
                     <p style="color: var(--text-secondary); margin: 5px 0 0 0; font-size: 13.5px;">

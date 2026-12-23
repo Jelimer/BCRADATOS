@@ -18,10 +18,125 @@ const PRIORITY_MAP = new Map([
   ['AL30', 0], ['AL30D', 1], ['GD30', 2], ['GD30D', 3],
   ['AE38', 4], ['AE38D', 5], ['AL35', 6], ['AL35D', 7],
   ['GD35', 8], ['GD35D', 9], ['AL29', 10], ['AL29D', 11],
-  ['GD29', 12], ['GD29D', 13], ['TX28', 14], ['DICP', 15], ['PARP', 16]
+  ['GD29', 12], ['GD29D', 13], ['TX28', 14], ['DICP', 15], ['PARP', 16],
+  ['S29E7', 17], ['S16F7', 18], ['S26F7', 19], ['S16A7', 20], ['S16L7', 21], ['S31G7', 22],
+  ['T15E7', 23], ['T30A7', 24], ['T31Y7', 25], ['T30J7', 26]
 ]);
 
+// Metadatos oficiales verificados de pago final por cada 100 VN y vencimiento para LECAPs / BONCAPs
+const LECAP_BONCAP_META = {
+  S29E7: { maturityDate: '2027-01-29', pagoFinal: 111.685, tipo: 'LECAP' },
+  S16F7: { maturityDate: '2027-02-16', pagoFinal: 105.668, tipo: 'LECAP' },
+  S26F7: { maturityDate: '2027-02-26', pagoFinal: 108.368, tipo: 'LECAP' },
+  S16A7: { maturityDate: '2027-04-16', pagoFinal: 109.865, tipo: 'LECAP' },
+  S16L7: { maturityDate: '2027-07-16', pagoFinal: 120.444, tipo: 'LECAP' },
+  S31G7: { maturityDate: '2027-08-31', pagoFinal: 124.487, tipo: 'LECAP' },
+  T15E7: { maturityDate: '2027-01-15', pagoFinal: 161.10, tipo: 'BONCAP' },
+  T30A7: { maturityDate: '2027-04-30', pagoFinal: 157.34, tipo: 'BONCAP' },
+  T31Y7: { maturityDate: '2027-05-31', pagoFinal: 151.56, tipo: 'BONCAP' },
+  T30J7: { maturityDate: '2027-06-30', pagoFinal: 156.04, tipo: 'BONCAP' }
+};
+
 const BYMA_PAGE_SIZE = 50;
+
+function formatShortDate(isoDate) {
+  if (!isoDate) return '-';
+  const parts = String(isoDate).slice(0, 10).split('-');
+  if (parts.length !== 3) return String(isoDate);
+  return `${parts[2]}/${parts[1]}/${parts[0].slice(2)}`;
+}
+
+function parseTemFromInterestText(text) {
+  if (!text) return null;
+  const match = String(text).match(/(\d+(?:[.,]\d+)?)\s*%/);
+  if (!match) return null;
+  const val = parseFloat(match[1].replace(',', '.'));
+  return Number.isFinite(val) && val > 0 && val < 25 ? val : null;
+}
+
+export function computeBymaVariationPct(bond) {
+  if (!bond || typeof bond !== 'object') return 0;
+  const imb = Number(bond.imbalance);
+  if (Number.isFinite(imb) && imb !== 0) {
+    return imb * 100;
+  }
+  const trade = Number(bond.trade || 0);
+  const prev = Number(bond.previousSettlementPrice || 0);
+  if (trade > 0 && prev > 0 && trade !== prev) {
+    return ((trade - prev) / prev) * 100;
+  }
+  const directVar = Number(bond.variation);
+  if (Number.isFinite(directVar) && directVar !== 0) {
+    return directVar;
+  }
+  return 0;
+}
+
+export function isLecapOrBoncapBond(bond) {
+  if (!bond) return false;
+  const sym = String(typeof bond === 'string' ? bond : (bond.symbol || '')).toUpperCase().trim();
+  if (!sym) return false;
+  if (typeof bond === 'object' && bond.category === 'lecap') return true;
+  if (LECAP_BONCAP_META[sym]) return true;
+  return /^S\d{2}[A-Z]\d$/i.test(sym) || /^T\d{2}[A-Z]\d$/i.test(sym);
+}
+
+export function computeLecapMetrics(bond, hoyIso = getTodayIsoLocal(), techSheet = null) {
+  if (!bond) return null;
+  const sym = String(bond.symbol || '').toUpperCase().trim();
+  const meta = LECAP_BONCAP_META[sym] || null;
+  const matRaw = bond.maturityDate || techSheet?.fechaVencimiento || meta?.maturityDate || '';
+  const maturityDate = matRaw ? String(matRaw).slice(0, 10) : '';
+  const price = Number(bond.trade || bond.previousSettlementPrice || 0);
+
+  let pagoFinal = Number(bond.pagoFinal || meta?.pagoFinal || 0);
+  if (pagoFinal <= 0 && techSheet && maturityDate) {
+    const emRaw = techSheet.fechaEmision ? String(techSheet.fechaEmision).slice(0, 10) : '';
+    const temEmision = parseTemFromInterestText(techSheet.interes);
+    if (emRaw && temEmision) {
+      const emMs = Date.parse(`${emRaw}T00:00:00Z`);
+      const matMs = Date.parse(`${maturityDate}T00:00:00Z`);
+      if (Number.isFinite(emMs) && Number.isFinite(matMs) && matMs > emMs) {
+        const months = (matMs - emMs) / (30.4375 * 86400000);
+        pagoFinal = Number((100 * Math.pow(1 + temEmision / 100, months)).toFixed(3));
+      }
+    }
+  }
+
+  let daysToMaturity = Number.isFinite(Number(bond.daysToMaturity)) ? Number(bond.daysToMaturity) : null;
+  if (maturityDate) {
+    const matMs = Date.parse(`${maturityDate}T00:00:00Z`);
+    const todayMs = Date.parse(`${hoyIso}T00:00:00Z`);
+    if (Number.isFinite(matMs) && Number.isFinite(todayMs)) {
+      daysToMaturity = Math.round((matMs - todayMs) / 86400000);
+    }
+  }
+
+  let tna = Number.isFinite(Number(bond.tna)) ? Number(bond.tna) : null;
+  let tea = Number.isFinite(Number(bond.tea)) ? Number(bond.tea) : null;
+  let tem = Number.isFinite(Number(bond.tem)) ? Number(bond.tem) : null;
+
+  if (price > 0 && pagoFinal > 0 && daysToMaturity !== null && daysToMaturity > 0) {
+    const ratio = pagoFinal / price;
+    tna = Number((((ratio - 1) * (365 / daysToMaturity)) * 100).toFixed(2));
+    tea = Number(((Math.pow(ratio, 365 / daysToMaturity) - 1) * 100).toFixed(2));
+    tem = Number(((Math.pow(ratio, 30 / daysToMaturity) - 1) * 100).toFixed(2));
+  } else if (daysToMaturity !== null && daysToMaturity <= 0) {
+    tna = null;
+    tea = null;
+    tem = null;
+  }
+
+  return {
+    symbol: sym,
+    maturityDate,
+    daysToMaturity,
+    pagoFinal: pagoFinal > 0 ? pagoFinal : null,
+    tna,
+    tea,
+    tem
+  };
+}
 
 export const tabByma = {
   initialized: false,
@@ -127,6 +242,59 @@ export const tabByma = {
               const bond = this._bondBySymbol.get(sym) || appState.byma.bonds.find(b => b.symbol === sym);
               if (bond) this.handleSelectBond(bond, tr);
             }
+          });
+        }
+
+        // Controles del Simulador de Inversión y Flujo de Cobros
+        const simModeToggle = document.getElementById('bymaSimModeToggle');
+        if (simModeToggle) {
+          simModeToggle.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-sim-mode]');
+            if (!btn) return;
+            const mode = btn.getAttribute('data-sim-mode');
+            if (mode !== 'monto' && mode !== 'nominales') return;
+            appState.byma.simMode = mode;
+            this.syncSimulatorControlsUI();
+            this.renderInvestmentSimulator();
+          });
+        }
+
+        const simInput = document.getElementById('bymaSimInput');
+        if (simInput) {
+          simInput.addEventListener('input', () => {
+            const val = parseFloat(simInput.value);
+            if (appState.byma.simMode === 'nominales') {
+              appState.byma.simQuantity = Number.isFinite(val) && val >= 0 ? val : 0;
+            } else {
+              appState.byma.simAmount = Number.isFinite(val) && val >= 0 ? val : 0;
+            }
+            this.renderInvestmentSimulator();
+          });
+        }
+
+        const simQuickWrap = document.getElementById('bymaSimQuickAmounts');
+        if (simQuickWrap) {
+          simQuickWrap.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-quick-val]');
+            if (!btn) return;
+            const val = parseFloat(btn.getAttribute('data-quick-val'));
+            if (!Number.isFinite(val) || val <= 0) return;
+            if (appState.byma.simMode === 'nominales') {
+              appState.byma.simQuantity = val;
+            } else {
+              appState.byma.simAmount = val;
+            }
+            if (simInput) simInput.value = String(val);
+            this.renderInvestmentSimulator();
+          });
+        }
+
+        const simComision = document.getElementById('bymaSimComision');
+        if (simComision) {
+          simComision.addEventListener('change', () => {
+            const val = parseFloat(simComision.value);
+            appState.byma.simCommission = Number.isFinite(val) && val >= 0 ? val : 0;
+            this.renderInvestmentSimulator();
           });
         }
 
@@ -299,6 +467,8 @@ export const tabByma = {
   },
 
   renderTable() {
+    const tableEl = document.getElementById('bymaTable');
+    const thead = document.getElementById('bymaTableHead');
     const tbody = document.getElementById('bymaTableBody');
     const badge = document.getElementById('bymaCountBadge');
     const pagBar = document.getElementById('bymaPaginationBar');
@@ -310,6 +480,29 @@ export const tabByma = {
 
     const query = (appState.byma.searchQuery || '').toUpperCase().trim();
     const category = appState.byma.category || 'all';
+    const isLecapTab = category === 'lecap';
+    const hoyIso = getTodayIsoLocal();
+
+    if (tableEl) {
+      tableEl.classList.toggle('is-lecap-mode', isLecapTab);
+    }
+    if (thead) {
+      thead.innerHTML = isLecapTab
+        ? `<tr>
+            <th scope="col">Letra</th>
+            <th scope="col" class="text-right">Precio</th>
+            <th scope="col" class="text-right">Var %</th>
+            <th scope="col" class="text-right">Vto.</th>
+            <th scope="col" class="text-right">TNA</th>
+            <th scope="col" class="text-right">TEA</th>
+          </tr>`
+        : `<tr>
+            <th scope="col">Especie / Ticker</th>
+            <th scope="col" class="text-right">Precio</th>
+            <th scope="col" class="text-right">Var %</th>
+            <th scope="col" class="text-right">Volumen</th>
+          </tr>`;
+    }
 
     const filtered = appState.byma.bonds.filter(b => {
       // Filtrar por categoría
@@ -317,11 +510,10 @@ export const tabByma = {
         const isUsd = b.category === 'soberano_usd' || /^(AL|GD|AE)[0-9]{2}D?$/i.test(b.symbol);
         if (!isUsd) return false;
       } else if (category === 'soberano_cer') {
-        const isCer = b.category === 'soberano_cer' || /^(TX|DICP|PARP|TO|T2)[0-9]*/i.test(b.symbol);
+        const isCer = b.category === 'soberano_cer' || /^(TX|TZX|DICP|PARP|TO|T2)[0-9]*/i.test(b.symbol);
         if (!isCer) return false;
-      } else if (category === 'lecap') {
-        const isLecap = b.category === 'lecap' || b.symbol.startsWith('S') || b.symbol.startsWith('B');
-        if (!isLecap) return false;
+      } else if (isLecapTab) {
+        if (!isLecapOrBoncapBond(b)) return false;
       }
 
       // Filtrar por búsqueda de texto
@@ -335,25 +527,36 @@ export const tabByma = {
       return true;
     });
 
-    // Ordenamiento representativo O(1): prioridad oficial -> volumen descendente -> alfabético
-    filtered.sort((a, b) => {
-      const pA = PRIORITY_MAP.get(a.symbol);
-      const pB = PRIORITY_MAP.get(b.symbol);
-      if (pA !== undefined && pB !== undefined) return pA - pB;
-      if (pA !== undefined) return -1;
-      if (pB !== undefined) return 1;
-      const volA = Number(a.volumeAmount || a.tradeVolume || 0);
-      const volB = Number(b.volumeAmount || b.tradeVolume || 0);
-      if (volA !== volB) return volB - volA;
-      return a.symbol < b.symbol ? -1 : (a.symbol > b.symbol ? 1 : 0);
-    });
+    if (isLecapTab) {
+      // En Letras (LECAP/BONCAP) ordenar por fecha de vencimiento ascendente (curva de tasas)
+      filtered.sort((a, b) => {
+        const mA = (computeLecapMetrics(a, hoyIso)?.maturityDate) || '9999-12-31';
+        const mB = (computeLecapMetrics(b, hoyIso)?.maturityDate) || '9999-12-31';
+        if (mA !== mB) return mA < mB ? -1 : 1;
+        return a.symbol < b.symbol ? -1 : (a.symbol > b.symbol ? 1 : 0);
+      });
+    } else {
+      // Ordenamiento representativo O(1): prioridad oficial -> volumen descendente -> alfabético
+      filtered.sort((a, b) => {
+        const pA = PRIORITY_MAP.get(a.symbol);
+        const pB = PRIORITY_MAP.get(b.symbol);
+        if (pA !== undefined && pB !== undefined) return pA - pB;
+        if (pA !== undefined) return -1;
+        if (pB !== undefined) return 1;
+        const volA = Number(a.volumeAmount || a.tradeVolume || 0);
+        const volB = Number(b.volumeAmount || b.tradeVolume || 0);
+        if (volA !== volB) return volB - volA;
+        return a.symbol < b.symbol ? -1 : (a.symbol > b.symbol ? 1 : 0);
+      });
+    }
 
     if (badge) {
       badge.textContent = `${filtered.length} especie${filtered.length === 1 ? '' : 's'} encontrada${filtered.length === 1 ? '' : 's'}`;
     }
 
+    const colCount = isLecapTab ? 6 : 4;
     if (filtered.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron especies con los filtros aplicados.</td></tr>';
+      tbody.innerHTML = `<tr><td colspan="${colCount}" class="text-center py-4 text-muted">No se encontraron especies con los filtros aplicados.</td></tr>`;
       if (pagBar) pagBar.classList.add('hidden');
       return;
     }
@@ -382,28 +585,55 @@ export const tabByma = {
 
     pageItems.forEach(b => {
       const tr = document.createElement('tr');
-      const varPct = (b.imbalance || 0) * 100;
-      const varClass = varPct > 0 ? 'text-success' : (varPct < 0 ? 'text-danger' : 'text-muted');
-      const varText = varPct !== 0 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
+      const varPct = computeBymaVariationPct(b);
+      const varClass = varPct > 0.005
+        ? 'text-success byma-var-pos'
+        : (varPct < -0.005 ? 'text-danger byma-var-neg' : 'text-muted byma-var-flat');
+      const varText = Math.abs(varPct) >= 0.005 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
 
       const isUsd = b.denominationCcy === 'USD' || b.symbol.endsWith('D');
       const ccySymbol = isUsd ? 'US$' : '$';
-      const formattedPrice = `${ccySymbol} ${formatValue(b.trade)}`;
+      const refPrice = Number(b.trade || b.previousSettlementPrice || 0);
+      const formattedPrice = `${ccySymbol} ${formatValue(refPrice)}`;
       const safeSymbol = escapeHtml(b.symbol);
+      const lecapMeta = isLecapOrBoncapBond(b) ? computeLecapMetrics(b, hoyIso) : null;
 
       tr.setAttribute('data-symbol', b.symbol);
       tr.className = selectedSymbol === b.symbol ? 'byma-row active' : 'byma-row';
-      tr.innerHTML = `
-        <td>
-          <div class="byma-symbol-cell">
-            <span class="font-bold byma-symbol-text">${safeSymbol}</span>
-            <span class="byma-ccy-pill ${isUsd ? 'ccy-usd' : 'ccy-ars'}">${isUsd ? 'USD' : 'ARS'}</span>
-          </div>
-        </td>
-        <td class="text-right font-medium cell-sm">${formattedPrice}</td>
-        <td class="text-right font-semibold ${varClass}">${varText}</td>
-        <td class="text-right text-muted cell-xs">${formatValueCompact(b.volumeAmount || b.tradeVolume)}</td>
-      `;
+
+      if (isLecapTab) {
+        const vtoTxt = lecapMeta?.maturityDate ? formatShortDate(lecapMeta.maturityDate) : '-';
+        const tnaTxt = lecapMeta?.tna !== null && lecapMeta?.tna !== undefined ? `${lecapMeta.tna.toFixed(1)}%` : '-';
+        const teaTxt = lecapMeta?.tea !== null && lecapMeta?.tea !== undefined ? `${lecapMeta.tea.toFixed(1)}%` : '-';
+        tr.innerHTML = `
+          <td>
+            <div class="byma-symbol-cell">
+              <span class="font-bold byma-symbol-text">${safeSymbol}</span>
+            </div>
+          </td>
+          <td class="text-right font-medium cell-sm">${formattedPrice}</td>
+          <td class="text-right font-semibold ${varClass}">${varText}</td>
+          <td class="text-right text-muted cell-xs">${escapeHtml(vtoTxt)}</td>
+          <td class="text-right font-semibold text-success">${escapeHtml(tnaTxt)}</td>
+          <td class="text-right font-semibold text-success">${escapeHtml(teaTxt)}</td>
+        `;
+      } else {
+        const inlineLecap = lecapMeta && lecapMeta.maturityDate
+          ? `<span class="byma-lecap-inline-meta">Vto ${escapeHtml(formatShortDate(lecapMeta.maturityDate))}${lecapMeta.tna !== null ? ` • TNA ${lecapMeta.tna.toFixed(1)}% • TEA ${lecapMeta.tea.toFixed(1)}%` : ''}</span>`
+          : '';
+        tr.innerHTML = `
+          <td>
+            <div class="byma-symbol-cell">
+              <span class="font-bold byma-symbol-text">${safeSymbol}</span>
+              <span class="byma-ccy-pill ${isUsd ? 'ccy-usd' : 'ccy-ars'}">${isUsd ? 'USD' : 'ARS'}</span>
+            </div>
+            ${inlineLecap}
+          </td>
+          <td class="text-right font-medium cell-sm">${formattedPrice}</td>
+          <td class="text-right font-semibold ${varClass}">${varText}</td>
+          <td class="text-right text-muted cell-xs">${formatValueCompact(b.volumeAmount || b.tradeVolume)}</td>
+        `;
+      }
 
       fragment.appendChild(tr);
     });
@@ -455,16 +685,21 @@ export const tabByma = {
       priceDisplayEl.textContent = `${ccyPrefix} ${formatValue(bond.trade)}`;
     }
     if (varDisplayEl) {
-      const varPct = (bond.imbalance || 0) * 100;
-      varDisplayEl.className = varPct > 0 ? 'text-success font-semibold' : (varPct < 0 ? 'text-danger font-semibold' : 'text-muted font-semibold');
-      varDisplayEl.textContent = varPct !== 0 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
+      const varPct = computeBymaVariationPct(bond);
+      varDisplayEl.className = varPct > 0.005
+        ? 'byma-var-display text-success font-semibold'
+        : (varPct < -0.005 ? 'byma-var-display text-danger font-semibold' : 'byma-var-display text-muted font-semibold');
+      varDisplayEl.textContent = Math.abs(varPct) >= 0.005 ? `${varPct > 0 ? '+' : ''}${varPct.toFixed(2)}%` : '0.00%';
     }
     if (descEl) {
       descEl.textContent = bond.description || 'Título Público Soberano';
     }
 
-    // Flujo de fondos inmediato (sincrónico)
+    // Métricas específicas de Letras (LECAP/BONCAP), flujo y simulador inmediatos
+    this.renderLecapMetrics(bond);
     this.renderCashFlow(bond.symbol);
+    this.syncSimulatorControlsUI();
+    this.renderInvestmentSimulator();
 
     // Ficha técnica y gráfico histórico en paralelo con guarda de secuencia
     await Promise.all([
@@ -527,6 +762,10 @@ export const tabByma = {
       }
       if (amortEl) amortEl.textContent = info.formaAmortizacion || 'Al vencimiento (Bullet).';
       if (interesEl) interesEl.textContent = info.interes || 'Esquema de cupones no especificado.';
+      if (isLecapOrBoncapBond(bond)) {
+        this.renderLecapMetrics(bond, info);
+        this.renderInvestmentSimulator(info);
+      }
     } else {
       if (isinEl) isinEl.textContent = bond.codigoIsin || '-';
       if (monedaEl) monedaEl.textContent = bond.denominationCcy || '-';
@@ -842,18 +1081,519 @@ export const tabByma = {
       }
     }
 
-    if (clean.startsWith('S') || clean.startsWith('B')) {
+    if (clean.startsWith('S') || clean.startsWith('B') || /^T\d{2}[A-Z]\d$/i.test(clean)) {
       const bondInfo = appState.byma.bonds.find(b => b.symbol === symbol);
-      const maturity = bondInfo?.maturityDate ? String(bondInfo.maturityDate).split('T')[0] : '';
+      const metrics = bondInfo ? computeLecapMetrics(bondInfo, hoyIso) : null;
+      const maturity = (metrics?.maturityDate || (bondInfo?.maturityDate ? String(bondInfo.maturityDate).split('T')[0] : ''));
       if (maturity && maturity >= hoyIso) {
+        const pagoTxt = metrics?.pagoFinal
+          ? `$${formatValue(metrics.pagoFinal)} c/100 VN`
+          : '100% (Liquidación al Vencimiento)';
         flows.push({
           fecha: formatDate(maturity),
           concepto: 'Amortización + Rendimiento Capitalizable',
-          monto: '100% (Liquidación al Vencimiento)'
+          monto: pagoTxt
         });
       }
     }
 
     return flows;
+  },
+
+  renderLecapMetrics(bond, techSheet = null) {
+    const box = document.getElementById('bymaLecapMetricsBox');
+    if (!box) return;
+    if (!bond || !isLecapOrBoncapBond(bond)) {
+      box.classList.add('hidden');
+      return;
+    }
+
+    const metrics = computeLecapMetrics(bond, getTodayIsoLocal(), techSheet);
+    if (!metrics || !metrics.maturityDate) {
+      box.classList.add('hidden');
+      return;
+    }
+
+    box.classList.remove('hidden');
+    const vtoEl = document.getElementById('lecapVencimientoVal');
+    const diasEl = document.getElementById('lecapDiasRestantesSub');
+    const pagoEl = document.getElementById('lecapPagoFinalVal');
+    const tnaEl = document.getElementById('lecapTnaVal');
+    const teaEl = document.getElementById('lecapTeaVal');
+    const temEl = document.getElementById('lecapTemSub');
+
+    if (vtoEl) vtoEl.textContent = formatDate(metrics.maturityDate);
+    if (diasEl) {
+      diasEl.textContent = metrics.daysToMaturity !== null
+        ? (metrics.daysToMaturity > 0 ? `Faltan ${metrics.daysToMaturity} días` : 'Vencida')
+        : '-';
+    }
+    if (pagoEl) pagoEl.textContent = metrics.pagoFinal ? `$ ${formatValue(metrics.pagoFinal)}` : 'Al vencimiento';
+    if (tnaEl) tnaEl.textContent = metrics.tna !== null ? `${metrics.tna.toFixed(2)}%` : '-';
+    if (teaEl) teaEl.textContent = metrics.tea !== null ? `${metrics.tea.toFixed(2)}%` : '-';
+    if (temEl) temEl.textContent = metrics.tem !== null ? `TEM: ${metrics.tem.toFixed(2)}%` : 'TEM: -';
+  },
+
+  /**
+   * Construye los flujos futuros numéricos por cada 100 VN para el Simulador de Inversión.
+   * Devuelve { paymentCcy, isCerAdjusted, items: [{ fechaIso, fecha, concepto, pagoPor100Vn }] }.
+   */
+  getStructuredCashFlow(bond, hoyIso = getTodayIsoLocal(), techSheet = null) {
+    if (!bond || !bond.symbol) return { paymentCcy: 'ARS', isCerAdjusted: false, items: [] };
+    const clean = String(bond.symbol)
+      .toUpperCase()
+      .replace(/\s+(24HS|CI|48HS|72HS)$/i, '')
+      .replace(/[DCXYZ]$/i, '');
+
+    const buildStepUpUsd = (schedule) => {
+      const items = [];
+      let residual = 100;
+      schedule.forEach((step) => {
+        if (step.fecha < hoyIso) {
+          residual = Math.max(0, Number((residual - step.amort).toFixed(6)));
+          return;
+        }
+        const intPer100 = Number(((residual * (step.tasaAnual / 100)) / 2).toFixed(4));
+        const amortPer100 = Number(step.amort.toFixed(4));
+        const f = formatDate(step.fecha);
+        if (intPer100 > 0) {
+          items.push({ fechaIso: step.fecha, fecha: f, concepto: 'Renta (Interés)', pagoPor100Vn: intPer100 });
+        }
+        if (amortPer100 > 0) {
+          items.push({ fechaIso: step.fecha, fecha: f, concepto: 'Amortización Capital', pagoPor100Vn: amortPer100 });
+        }
+        residual = Math.max(0, Number((residual - step.amort).toFixed(6)));
+      });
+      return { paymentCcy: 'USD', isCerAdjusted: false, items };
+    };
+
+    // Bonares y Globales 2030 (Res. 381/2020): 1ra cuota 4% Jul-24, 12 cuotas 8% Ene-25..Jul-30
+    if (clean === 'AL30' || clean === 'GD30') {
+      const sched = [
+        { fecha: '2024-07-09', amort: 4, tasaAnual: 0.75 },
+        { fecha: '2025-01-09', amort: 8, tasaAnual: 0.75 },
+        { fecha: '2025-07-09', amort: 8, tasaAnual: 0.75 },
+        { fecha: '2026-01-09', amort: 8, tasaAnual: 0.75 },
+        { fecha: '2026-07-09', amort: 8, tasaAnual: 0.75 },
+        { fecha: '2027-01-09', amort: 8, tasaAnual: 0.75 },
+        { fecha: '2027-07-09', amort: 8, tasaAnual: 0.75 },
+        { fecha: '2028-01-09', amort: 8, tasaAnual: 1.75 },
+        { fecha: '2028-07-09', amort: 8, tasaAnual: 1.75 },
+        { fecha: '2029-01-09', amort: 8, tasaAnual: 1.75 },
+        { fecha: '2029-07-09', amort: 8, tasaAnual: 1.75 },
+        { fecha: '2030-01-09', amort: 8, tasaAnual: 1.75 },
+        { fecha: '2030-07-09', amort: 8, tasaAnual: 1.75 }
+      ];
+      return buildStepUpUsd(sched);
+    }
+
+    // Bonares y Globales 2029: 10 cuotas de 10% Ene-25..Jul-29, interés 1% anual
+    if (clean === 'AL29' || clean === 'GD29') {
+      const sched = [];
+      for (let y = 2025; y <= 2029; y++) {
+        sched.push({ fecha: `${y}-01-09`, amort: 10, tasaAnual: 1.0 });
+        sched.push({ fecha: `${y}-07-09`, amort: 10, tasaAnual: 1.0 });
+      }
+      return buildStepUpUsd(sched);
+    }
+
+    // Bonares y Globales 2038: 22 cuotas semestrales desde Jul-27 a Ene-38, interés 5% anual desde Jul-24
+    if (clean === 'AE38' || clean === 'GD38') {
+      const sched = [];
+      for (let y = 2027; y <= 2038; y++) {
+        if (y === 2027) {
+          sched.push({ fecha: '2027-01-09', amort: 0, tasaAnual: 5.0 });
+          sched.push({ fecha: '2027-07-09', amort: 100 / 22, tasaAnual: 5.0 });
+        } else if (y === 2038) {
+          sched.push({ fecha: '2038-01-09', amort: 100 / 22, tasaAnual: 5.0 });
+        } else {
+          sched.push({ fecha: `${y}-01-09`, amort: 100 / 22, tasaAnual: 5.0 });
+          sched.push({ fecha: `${y}-07-09`, amort: 100 / 22, tasaAnual: 5.0 });
+        }
+      }
+      return buildStepUpUsd(sched);
+    }
+
+    // Bonares y Globales 2035: 10 cuotas semestrales 10% desde Ene-31 a Jul-35
+    if (clean === 'AL35' || clean === 'GD35') {
+      const sched = [];
+      for (let y = 2027; y <= 2035; y++) {
+        const rate = y < 2028 ? 4.125 : (y === 2028 ? 4.125 : 4.75);
+        const rateH2 = y < 2027 ? 4.125 : (y === 2027 ? 4.125 : (y === 2028 ? 4.75 : 5.0));
+        sched.push({ fecha: `${y}-01-09`, amort: y >= 2031 ? 10 : 0, tasaAnual: y >= 2029 ? 5.0 : rate });
+        sched.push({ fecha: `${y}-07-09`, amort: y >= 2031 ? 10 : 0, tasaAnual: y >= 2029 ? 5.0 : rateH2 });
+      }
+      return buildStepUpUsd(sched);
+    }
+
+    // Global 2046: 44 cuotas semestrales de 2.2727% desde Ene-25 a Jul-46
+    if (clean === 'GD46') {
+      const sched = [];
+      for (let y = 2025; y <= 2046; y++) {
+        const rate = y <= 2027 ? 4.125 : (y <= 2029 ? 4.375 : 5.0);
+        sched.push({ fecha: `${y}-01-09`, amort: 100 / 44, tasaAnual: rate });
+        sched.push({ fecha: `${y}-07-09`, amort: 100 / 44, tasaAnual: rate });
+      }
+      return buildStepUpUsd(sched);
+    }
+
+    // Letras y Bonos Capitalizables en Pesos (LECAP / BONCAP)
+    if (isLecapOrBoncapBond(bond)) {
+      const metrics = computeLecapMetrics(bond, hoyIso, techSheet);
+      if (metrics && metrics.maturityDate && metrics.maturityDate >= hoyIso && metrics.pagoFinal > 0) {
+        return {
+          paymentCcy: 'ARS',
+          isCerAdjusted: false,
+          lecapMetrics: metrics,
+          items: [{
+            fechaIso: metrics.maturityDate,
+            fecha: formatDate(metrics.maturityDate),
+            concepto: 'Amortización + Interés Capitalizado (Vencimiento)',
+            pagoPor100Vn: metrics.pagoFinal
+          }]
+        };
+      }
+      return { paymentCcy: 'ARS', isCerAdjusted: false, lecapMetrics: metrics, items: [] };
+    }
+
+    // Bonos ajustados por CER (estimación a CER vigente / base precio actual)
+    const refPx = Number(bond.trade || bond.previousSettlementPrice || 0);
+    if (clean === 'TX28' && refPx > 0) {
+      const items = [];
+      if ('2027-11-09' >= hoyIso) {
+        items.push({ fechaIso: '2027-11-09', fecha: '09/11/2027', concepto: 'Amortización Cuota 1 (50% + CER)', pagoPor100Vn: Number((refPx * 0.51).toFixed(2)) });
+      }
+      if ('2028-11-09' >= hoyIso) {
+        items.push({ fechaIso: '2028-11-09', fecha: '09/11/2028', concepto: 'Amortización Final (50% + CER)', pagoPor100Vn: Number((refPx * 0.51).toFixed(2)) });
+      }
+      return { paymentCcy: 'ARS', isCerAdjusted: true, items };
+    }
+
+    if ((clean === 'TZX28' || clean === 'TZXM7') && refPx > 0) {
+      const mat = bond.maturityDate ? String(bond.maturityDate).slice(0, 10) : (clean === 'TZX28' ? '2028-06-30' : '2027-03-31');
+      if (mat >= hoyIso) {
+        return {
+          paymentCcy: 'ARS',
+          isCerAdjusted: true,
+          items: [{
+            fechaIso: mat,
+            fecha: formatDate(mat),
+            concepto: 'Amortización Única Cero Cupón + CER',
+            pagoPor100Vn: Number((refPx * 1.05).toFixed(2))
+          }]
+        };
+      }
+    }
+
+    return { paymentCcy: bond.denominationCcy === 'USD' ? 'USD' : 'ARS', isCerAdjusted: false, items: [] };
+  },
+
+  resolveImpliedMepRate() {
+    const ind = appState.byma.indicadores;
+    if (ind && Number(ind.mepAl30) > 0) return Number(ind.mepAl30);
+    const al30 = this._bondBySymbol.get('AL30');
+    const al30d = this._bondBySymbol.get('AL30D');
+    if (al30 && al30d && Number(al30.trade) > 0 && Number(al30d.trade) > 0) {
+      return Number(al30.trade) / Number(al30d.trade);
+    }
+    if (appState.dolares?.live?.mep > 0) return Number(appState.dolares.live.mep);
+    return 0;
+  },
+
+  syncSimulatorControlsUI() {
+    const bond = appState.byma.selectedBond;
+    const mode = appState.byma.simMode || 'monto';
+    const isUsdQuote = Boolean(bond && (bond.denominationCcy === 'USD' || String(bond.symbol || '').endsWith('D')));
+
+    const btnMonto = document.getElementById('btnBymaSimModoMonto');
+    const btnNom = document.getElementById('btnBymaSimModoNominales');
+    const inputLabel = document.getElementById('bymaSimInputLabel');
+    const inputEl = document.getElementById('bymaSimInput');
+    const quickWrap = document.getElementById('bymaSimQuickAmounts');
+
+    if (btnMonto) btnMonto.classList.toggle('active', mode === 'monto');
+    if (btnNom) btnNom.classList.toggle('active', mode === 'nominales');
+
+    if (inputLabel) {
+      if (mode === 'nominales') {
+        inputLabel.textContent = 'Cantidad de bonos / letras (VN)';
+      } else {
+        inputLabel.textContent = isUsdQuote ? 'Monto a invertir (US$)' : 'Monto a invertir (ARS)';
+      }
+    }
+
+    if (inputEl) {
+      if (mode === 'nominales') {
+        inputEl.value = String(appState.byma.simQuantity || 1000);
+      } else {
+        if (isUsdQuote && (appState.byma.simAmount || 0) >= 100000) {
+          appState.byma.simAmount = 1000;
+        } else if (!isUsdQuote && (appState.byma.simAmount || 0) <= 5000) {
+          appState.byma.simAmount = 1000000;
+        }
+        inputEl.value = String(appState.byma.simAmount || (isUsdQuote ? 1000 : 1000000));
+      }
+    }
+
+    if (quickWrap) {
+      const presets = mode === 'nominales'
+        ? [
+            { val: 100, label: '100 VN' },
+            { val: 1000, label: '1.000 VN' },
+            { val: 10000, label: '10.000 VN' },
+            { val: 100000, label: '100.000 VN' }
+          ]
+        : (isUsdQuote
+            ? [
+                { val: 500, label: 'US$ 500' },
+                { val: 1000, label: 'US$ 1.000' },
+                { val: 5000, label: 'US$ 5.000' },
+                { val: 10000, label: 'US$ 10.000' }
+              ]
+            : [
+                { val: 100000, label: '$100 mil' },
+                { val: 500000, label: '$500 mil' },
+                { val: 1000000, label: '$1 M' },
+                { val: 5000000, label: '$5 M' }
+              ]);
+      quickWrap.innerHTML = presets
+        .map((p) => `<button type="button" class="range-btn" data-quick-val="${p.val}">${escapeHtml(p.label)}</button>`)
+        .join('');
+    }
+  },
+
+  simulateInvestment(bond, {
+    mode = appState.byma.simMode || 'monto',
+    amount = appState.byma.simAmount || 1000000,
+    quantity = appState.byma.simQuantity || 1000,
+    commissionPct = appState.byma.simCommission || 0,
+    hoyIso = getTodayIsoLocal(),
+    techSheet = null
+  } = {}) {
+    if (!bond) return null;
+    const pricePer100 = Number(bond.trade || bond.previousSettlementPrice || 0);
+    if (pricePer100 <= 0) return null;
+
+    const isUsdQuote = bond.denominationCcy === 'USD' || String(bond.symbol || '').endsWith('D');
+    const quoteCcy = isUsdQuote ? 'USD' : 'ARS';
+    const pricePerUnit = pricePer100 / 100;
+    const commFactor = 1 + Math.max(0, Number(commissionPct) || 0) / 100;
+
+    let nominales = 0;
+    let totalInvested = 0;
+    let netInvested = 0;
+
+    if (mode === 'nominales') {
+      nominales = Math.max(0, Math.floor(Number(quantity) || 0));
+      netInvested = nominales * pricePerUnit;
+      totalInvested = netInvested * commFactor;
+    } else {
+      const targetGross = Math.max(0, Number(amount) || 0);
+      const netBudget = targetGross / commFactor;
+      nominales = Math.floor(netBudget / pricePerUnit);
+      netInvested = nominales * pricePerUnit;
+      totalInvested = netInvested * commFactor;
+    }
+
+    const structured = this.getStructuredCashFlow(bond, hoyIso, techSheet);
+    const paymentCcy = structured.paymentCcy;
+    const mepRate = this.resolveImpliedMepRate();
+
+    let cumulative = 0;
+    const rows = structured.items.map((item) => {
+      const cobro = (nominales / 100) * item.pagoPor100Vn;
+      cumulative += cobro;
+      return {
+        ...item,
+        cobro,
+        acumulado: cumulative
+      };
+    });
+
+    const totalCobrar = cumulative;
+    // Calcular ganancia comparable en la misma moneda (o convirtiendo ARS->USD vía MEP si compra ARS y cobra USD)
+    let gainAmount = null;
+    let gainPct = null;
+    let gainCcy = paymentCcy;
+    let investedInPaymentCcy = totalInvested;
+
+    if (rows.length > 0 && totalInvested > 0) {
+      if (quoteCcy === paymentCcy) {
+        gainAmount = totalCobrar - totalInvested;
+        gainPct = (gainAmount / totalInvested) * 100;
+        gainCcy = paymentCcy;
+      } else if (quoteCcy === 'ARS' && paymentCcy === 'USD' && mepRate > 0) {
+        investedInPaymentCcy = totalInvested / mepRate;
+        gainAmount = totalCobrar - investedInPaymentCcy;
+        gainPct = investedInPaymentCcy > 0 ? (gainAmount / investedInPaymentCcy) * 100 : null;
+        gainCcy = 'USD';
+      }
+    }
+
+    return {
+      symbol: bond.symbol,
+      mode,
+      quoteCcy,
+      paymentCcy,
+      isCerAdjusted: Boolean(structured.isCerAdjusted),
+      lecapMetrics: structured.lecapMetrics || null,
+      pricePer100,
+      commissionPct: Math.max(0, Number(commissionPct) || 0),
+      nominales,
+      netInvested,
+      totalInvested,
+      investedInPaymentCcy,
+      mepRate,
+      totalCobrar,
+      gainAmount,
+      gainPct,
+      gainCcy,
+      rows
+    };
+  },
+
+  renderInvestmentSimulator(techSheet = null) {
+    const bond = appState.byma.selectedBond;
+    const symTitle = document.getElementById('bymaSimSymbolTitle');
+    const priceSub = document.getElementById('bymaSimPriceSubtitle');
+    const elInvertido = document.getElementById('bymaSimInvertido');
+    const elInvertidoSub = document.getElementById('bymaSimInvertidoSub');
+    const elNominales = document.getElementById('bymaSimNominales');
+    const elNominalesSub = document.getElementById('bymaSimNominalesSub');
+    const elTotal = document.getElementById('bymaSimTotalCobrar');
+    const elTotalSub = document.getElementById('bymaSimTotalCobrarSub');
+    const elGanancia = document.getElementById('bymaSimGanancia');
+    const elGananciaSub = document.getElementById('bymaSimGananciaSub');
+    const elNota = document.getElementById('bymaSimNota');
+    const tbody = document.getElementById('bymaSimFlowBody');
+    const tfoot = document.getElementById('bymaSimFlowFoot');
+
+    if (!tbody) return;
+
+    const sim = this.simulateInvestment(bond, { techSheet });
+    if (!sim) {
+      if (symTitle) symTitle.textContent = bond?.symbol || '-';
+      if (elInvertido) elInvertido.textContent = '-';
+      if (elNominales) elNominales.textContent = '-';
+      if (elTotal) elTotal.textContent = '-';
+      if (elGanancia) elGanancia.textContent = '-';
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Sin cotización disponible para simular esta especie.</td></tr>';
+      if (tfoot) tfoot.innerHTML = '';
+      return;
+    }
+
+    const fmtMoney = (val, ccy) => `${ccy === 'USD' ? 'US$' : '$'} ${formatValue(val)}`;
+
+    if (symTitle) symTitle.textContent = sim.symbol;
+    if (priceSub) {
+      priceSub.textContent = `Cotización actual cada 100 VN: ${fmtMoney(sim.pricePer100, sim.quoteCcy)} • Cobro en ${sim.paymentCcy === 'USD' ? 'Dólares (USD)' : 'Pesos (ARS)'}`;
+    }
+
+    if (elInvertido) elInvertido.textContent = fmtMoney(sim.totalInvested, sim.quoteCcy);
+    if (elInvertidoSub) {
+      if (sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD' && sim.mepRate > 0) {
+        elInvertidoSub.textContent = `≈ ${fmtMoney(sim.investedInPaymentCcy, 'USD')} a MEP $${formatValue(sim.mepRate)}`;
+      } else {
+        elInvertidoSub.textContent = sim.commissionPct > 0
+          ? `Incluye ${sim.commissionPct.toFixed(2)}% de comisión`
+          : 'Sin comisiones aplicadas';
+      }
+    }
+
+    if (elNominales) elNominales.textContent = `${Math.round(sim.nominales).toLocaleString('es-AR')} VN`;
+    if (elNominalesSub) {
+      elNominalesSub.textContent = `Precio c/100 VN: ${fmtMoney(sim.pricePer100, sim.quoteCcy)}`;
+    }
+
+    if (sim.rows.length > 0) {
+      if (elTotal) elTotal.textContent = fmtMoney(sim.totalCobrar, sim.paymentCcy);
+      if (elTotalSub) {
+        if (sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD' && sim.mepRate > 0) {
+          elTotalSub.textContent = `≈ ${fmtMoney(sim.totalCobrar * sim.mepRate, 'ARS')} en ${sim.rows.length} pagos`;
+        } else {
+          elTotalSub.textContent = `Distribuido en ${sim.rows.length} ${sim.rows.length === 1 ? 'pago al vencimiento' : 'cobros futuros'}`;
+        }
+      }
+
+      if (elGanancia) {
+        if (sim.gainAmount !== null) {
+          const sign = sim.gainAmount >= 0 ? '+' : '';
+          elGanancia.textContent = `${sign}${fmtMoney(sim.gainAmount, sim.gainCcy)}`;
+          elGanancia.className = `byma-sim-kpi-val ${sim.gainAmount >= 0 ? 'text-success' : 'text-danger'}`;
+        } else {
+          elGanancia.textContent = '-';
+          elGanancia.className = 'byma-sim-kpi-val';
+        }
+      }
+      if (elGananciaSub) {
+        if (sim.gainPct !== null) {
+          const baseTxt = `${sim.gainPct >= 0 ? '+' : ''}${sim.gainPct.toFixed(2)}% directo`;
+          if (sim.lecapMetrics?.tna !== null && sim.lecapMetrics?.tna !== undefined) {
+            elGananciaSub.textContent = `${baseTxt} • TNA ${sim.lecapMetrics.tna.toFixed(2)}% / TEA ${sim.lecapMetrics.tea.toFixed(2)}%`;
+          } else {
+            elGananciaSub.textContent = sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD'
+              ? `${baseTxt} medido en USD (MEP)`
+              : baseTxt;
+          }
+        } else {
+          elGananciaSub.textContent = '-';
+        }
+      }
+    } else {
+      if (elTotal) elTotal.textContent = 'Sin flujo cargado';
+      if (elTotalSub) elTotalSub.textContent = 'Consultá la ficha técnica';
+      if (elGanancia) {
+        elGanancia.textContent = '-';
+        elGanancia.className = 'byma-sim-kpi-val';
+      }
+      if (elGananciaSub) elGananciaSub.textContent = '-';
+    }
+
+    if (elNota) {
+      if (sim.isCerAdjusted) {
+        elNota.textContent = 'Nota: Especie ajustada por CER. Los cobros estimados están expresados a moneda constante actual y se actualizarán adicionalmente por la inflación (CER) hasta cada fecha de pago.';
+      } else if (sim.lecapMetrics?.maturityDate) {
+        elNota.textContent = `Nota: Letra/Bono capitalizable en pesos con vencimiento el ${formatDate(sim.lecapMetrics.maturityDate)} (${sim.lecapMetrics.daysToMaturity > 0 ? `en ${sim.lecapMetrics.daysToMaturity} días` : 'vencida'}). Pago único al vencimiento de $${formatValue(sim.lecapMetrics.pagoFinal)} cada 100 VN.`;
+      } else if (sim.quoteCcy === 'ARS' && sim.paymentCcy === 'USD') {
+        elNota.textContent = 'Nota: Comprás en pesos (ARS), pero los cupones y amortizaciones de este bono soberano se cobran en dólares billete (USD) según capital residual.';
+      } else {
+        elNota.textContent = 'Nota: Simulación orientativa basada en la cotización actual cada 100 VN y el calendario oficial de pagos futuros.';
+      }
+    }
+
+    tbody.innerHTML = '';
+    if (tfoot) tfoot.innerHTML = '';
+
+    if (sim.rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Esta especie no tiene un calendario de cupones futuros estandarizado para simular cobros.</td></tr>';
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    sim.rows.forEach((r) => {
+      const tr = document.createElement('tr');
+      const isAmort = /Amortizaci/i.test(r.concepto);
+      tr.innerHTML = `
+        <td class="font-medium">${escapeHtml(r.fecha)}</td>
+        <td>${escapeHtml(r.concepto)}</td>
+        <td class="text-right text-muted">${escapeHtml(fmtMoney(r.pagoPor100Vn, sim.paymentCcy))}</td>
+        <td class="text-right font-bold ${isAmort ? 'byma-amort-cell' : 'text-success'}">${escapeHtml(fmtMoney(r.cobro, sim.paymentCcy))}</td>
+        <td class="text-right font-semibold">${escapeHtml(fmtMoney(r.acumulado, sim.paymentCcy))}</td>
+      `;
+      fragment.appendChild(tr);
+    });
+    tbody.appendChild(fragment);
+
+    if (tfoot) {
+      const totalPor100 = sim.rows.reduce((acc, r) => acc + r.pagoPor100Vn, 0);
+      tfoot.innerHTML = `
+        <tr>
+          <td colspan="2">Total Proyectado (${sim.rows.length} ${sim.rows.length === 1 ? 'pago' : 'pagos'})</td>
+          <td class="text-right">${escapeHtml(fmtMoney(totalPor100, sim.paymentCcy))}</td>
+          <td class="text-right text-success">${escapeHtml(fmtMoney(sim.totalCobrar, sim.paymentCcy))}</td>
+          <td class="text-right text-success">${escapeHtml(fmtMoney(sim.totalCobrar, sim.paymentCcy))}</td>
+        </tr>
+      `;
+    }
   }
 };

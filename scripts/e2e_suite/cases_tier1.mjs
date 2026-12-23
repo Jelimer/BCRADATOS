@@ -880,7 +880,7 @@ export const TIER1_CASES = [
       }
 
       assert(counts.soberano_usd.symbols.every((s) => /^(AL|GD|AE)\d{2}D?$/i.test(s)), `Non-USD bond in soberano_usd: ${counts.soberano_usd.symbols}`);
-      assert(counts.lecap.symbols.every((s) => /^[SB]/.test(s)), `Non-LECAP in lecap: ${counts.lecap.symbols}`);
+      assert(counts.lecap.symbols.every((s) => /^[SBT]/i.test(s)), `Non-LECAP/BONCAP in lecap: ${counts.lecap.symbols}`);
       assert(counts.all.symbols.length >= counts.soberano_usd.symbols.length, 'Expected all >= soberano_usd');
       cdp.assertNoGlobalViolations();
     }
@@ -979,6 +979,82 @@ export const TIER1_CASES = [
       assert(st.price.startsWith('US$'), `Expected US$ prefix, got ${st.price}`);
       assert(st.isin && st.isin !== '-', 'Expected ISIN populated');
       assert(st.cfRows > 0, 'Expected AL30 future cash flows');
+      cdp.assertNoGlobalViolations();
+    }
+  },
+  {
+    id: 'E5-T1-06',
+    tier: 1,
+    area: 'E5',
+    title: 'Desktop collapsible sidebar, red negative Var %, LECAP TNA/TEA/Vto & BYMA investment simulator',
+    async run(cdp, ctx) {
+      await cdp.clearBrowserState(ctx.baseUrl);
+      await cdp.setViewport(1440, 900);
+
+      // 1. Desktop sidebar collapse / expand + persistence
+      const beforeW = await cdp.evalInPage(() => document.getElementById('sidebar')?.getBoundingClientRect().width || 0);
+      await cdp.click('#collapseSidebarBtn');
+      await sleep(320);
+      const collapsedSt = await cdp.evalInPage(() => ({
+        hasClass: document.getElementById('sidebar')?.classList.contains('collapsed'),
+        width: document.getElementById('sidebar')?.getBoundingClientRect().width || 0,
+        expanded: document.getElementById('collapseSidebarBtn')?.getAttribute('aria-expanded'),
+        stored: localStorage.getItem('sidebar_collapsed')
+      }));
+      assert(collapsedSt.hasClass && collapsedSt.width < beforeW - 100, `Sidebar did not collapse: before=${beforeW}, after=${JSON.stringify(collapsedSt)}`);
+      assert(collapsedSt.expanded === 'false' && collapsedSt.stored === 'true', `Sidebar aria/storage mismatch: ${JSON.stringify(collapsedSt)}`);
+      await cdp.click('#collapseSidebarBtn');
+      await sleep(320);
+
+      // 2. Open BYMA tab and verify negative Var % is rendered in red
+      await cdp.click('.nav-tab-btn[data-tab="byma"]');
+      await cdp.waitForFunction(() => document.querySelectorAll('#bymaTableBody tr[data-symbol]').length > 0, { timeout: 20000 });
+      const negInfo = await cdp.evalInPage(() => {
+        const negCell = document.querySelector('#bymaTableBody td.byma-var-neg');
+        if (!negCell) return null;
+        return { text: negCell.textContent.trim(), color: getComputedStyle(negCell).color };
+      });
+      if (negInfo) {
+        const rgb = negInfo.color.match(/\d+/g)?.map(Number) || [];
+        assert(rgb.length >= 3 && rgb[0] > 180 && rgb[0] > rgb[1] * 1.4, `Expected reddish color for negative Var % (${negInfo.text}), got ${negInfo.color}`);
+      }
+
+      // 3. Switch to Letras (LECAP) -> verify Vto., TNA, TEA columns and metrics strip
+      await cdp.click('#bymaCategoryFilters button[data-cat="lecap"]');
+      await sleep(150);
+      const lecapTbl = await cdp.evalInPage(() => {
+        const headers = [...document.querySelectorAll('#bymaTableHead th')].map((th) => th.textContent.trim());
+        const firstRow = document.querySelector('#bymaTableBody tr[data-symbol]');
+        const cells = firstRow ? [...firstRow.querySelectorAll('td')].map((td) => td.textContent.trim()) : [];
+        return { headers, sym: firstRow?.getAttribute('data-symbol'), cells };
+      });
+      assert(lecapTbl.headers.includes('Vto.') && lecapTbl.headers.includes('TNA') && lecapTbl.headers.includes('TEA'), `Missing LECAP columns: ${JSON.stringify(lecapTbl.headers)}`);
+      assert(lecapTbl.cells.length === 6 && lecapTbl.cells[4].includes('%') && lecapTbl.cells[5].includes('%'), `Invalid LECAP TNA/TEA cells: ${JSON.stringify(lecapTbl)}`);
+
+      // Click first LECAP and verify metrics box + investment simulator
+      await cdp.click(`#bymaTableBody tr[data-symbol="${lecapTbl.sym}"]`);
+      await sleep(200);
+      const simLecap = await cdp.evalInPage(() => ({
+        metricsVisible: !document.getElementById('bymaLecapMetricsBox')?.classList.contains('hidden'),
+        tna: document.getElementById('lecapTnaVal')?.textContent?.trim(),
+        tea: document.getElementById('lecapTeaVal')?.textContent?.trim(),
+        vto: document.getElementById('lecapVencimientoVal')?.textContent?.trim(),
+        simTotal: document.getElementById('bymaSimTotalCobrar')?.textContent?.trim(),
+        simRows: document.querySelectorAll('#bymaSimFlowBody tr').length
+      }));
+      assert(simLecap.metricsVisible && simLecap.tna.includes('%') && simLecap.tea.includes('%') && simLecap.vto !== '-', `LECAP metrics missing: ${JSON.stringify(simLecap)}`);
+      assert(simLecap.simRows === 1 && simLecap.simTotal.includes('$'), `LECAP simulator flow invalid: ${JSON.stringify(simLecap)}`);
+
+      // 4. Switch to nominales mode and recalculate
+      await cdp.click('#btnBymaSimModoNominales');
+      await sleep(100);
+      await cdp.fill('#bymaSimInput', '50000');
+      await sleep(150);
+      const simNom = await cdp.evalInPage(() => ({
+        nominales: document.getElementById('bymaSimNominales')?.textContent?.trim(),
+        total: document.getElementById('bymaSimTotalCobrar')?.textContent?.trim()
+      }));
+      assert(simNom.nominales.includes('50.000') && simNom.total !== simLecap.simTotal, `Simulator nominales mode did not recalculate: ${JSON.stringify(simNom)}`);
       cdp.assertNoGlobalViolations();
     }
   },

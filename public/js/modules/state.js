@@ -203,7 +203,11 @@ export const appState = {
     chartRange: '6M', // '1M', '3M', '6M', '1A', 'all'
     marketOpen: false,
     isFallback: false,
-    indicadores: null
+    indicadores: null,
+    simMode: 'monto', // 'monto' | 'nominales'
+    simAmount: 1000000,
+    simQuantity: 1000,
+    simCommission: 0
   },
 
   // Módulo COMPARADOR BANCARIO
