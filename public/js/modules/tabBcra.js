@@ -100,11 +100,22 @@ export function formatOverviewCardValue(val, format) {
   return formatValue(num);
 }
 
-export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9' } = {}) {
+function formatSparkShortDate(iso, referenceIso = '') {
+  const s = String(iso || '').slice(0, 10);
+  if (s.length < 10) return '';
+  const dd = s.slice(8, 10);
+  const mm = s.slice(5, 7);
+  const yy = s.slice(2, 4);
+  const refYear = String(referenceIso || '').slice(0, 4);
+  return refYear && s.slice(0, 4) !== refYear ? `${dd}/${mm}/${yy}` : `${dd}/${mm}`;
+}
+
+export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9', format = '' } = {}) {
   const W = 420;
-  const H = 76;
-  const padX = 8;
-  const padY = 8;
+  const H = 120;
+  const padX = 12;
+  const padYTop = 28;
+  const padYBottom = 28;
   const gradId = `ovGrad_${String(id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   if (!Array.isArray(points) || points.length < 2) {
@@ -113,38 +124,89 @@ export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9' } = {}) 
     </svg>`;
   }
 
-  // Muestrear suavemente a <= 80 puntos preservando extremos
-  let sampled = points;
-  if (points.length > 80) {
-    sampled = [];
-    const step = (points.length - 1) / 79;
-    for (let i = 0; i < 80; i++) {
-      sampled.push(points[Math.min(points.length - 1, Math.round(i * step))]);
-    }
+  // Ubicar extremos exactos sobre la serie completa del plazo elegido
+  let minIdxFull = 0;
+  let maxIdxFull = 0;
+  for (let i = 1; i < points.length; i++) {
+    const v = points[i][1];
+    if (v <= points[minIdxFull][1]) minIdxFull = i;
+    if (v >= points[maxIdxFull][1]) maxIdxFull = i;
   }
 
-  let minV = Infinity;
-  let maxV = -Infinity;
-  for (let i = 0; i < sampled.length; i++) {
-    const v = sampled[i][1];
-    if (v < minV) minV = v;
-    if (v > maxV) maxV = v;
+  // Muestrear suavemente a <= 80 puntos preservando SIEMPRE extremos exactos (MÍN y MÁX) y bordes
+  let sampled = points;
+  if (points.length > 80) {
+    const idxSet = new Set([0, points.length - 1, minIdxFull, maxIdxFull]);
+    const step = (points.length - 1) / 77;
+    for (let i = 0; i < 78; i++) {
+      idxSet.add(Math.min(points.length - 1, Math.round(i * step)));
+    }
+    sampled = [...idxSet].sort((a, b) => a - b).map((idx) => points[idx]);
   }
+
+  let minSampledIdx = 0;
+  let maxSampledIdx = 0;
+  for (let i = 1; i < sampled.length; i++) {
+    const v = sampled[i][1];
+    if (v <= sampled[minSampledIdx][1]) minSampledIdx = i;
+    if (v >= sampled[maxSampledIdx][1]) maxSampledIdx = i;
+  }
+
+  const minV = sampled[minSampledIdx][1];
+  const maxV = sampled[maxSampledIdx][1];
   const span = maxV - minV;
   const usableW = W - padX * 2;
-  const usableH = H - padY * 2;
+  const usableH = H - padYTop - padYBottom;
 
   const coords = sampled.map((pt, idx) => {
     const x = padX + (idx / (sampled.length - 1)) * usableW;
     const norm = span > 0 ? (pt[1] - minV) / span : 0.5;
-    const y = padY + (1 - norm) * usableH;
+    const y = padYTop + (1 - norm) * usableH;
     return [Number(x.toFixed(1)), Number(y.toFixed(1))];
   });
 
   const lineD = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c[0]},${c[1]}`).join(' ');
   const firstC = coords[0];
   const lastC = coords[coords.length - 1];
-  const areaD = `${lineD} L${lastC[0]},${H} L${firstC[0]},${H} Z`;
+  const areaBottomY = H - padYBottom + 10;
+  const areaD = `${lineD} L${lastC[0]},${areaBottomY} L${firstC[0]},${areaBottomY} Z`;
+
+  let extremaGuidesSvg = '';
+  let extremaOverlayHtml = '';
+  if (span > 0) {
+    const maxC = coords[maxSampledIdx];
+    const minC = coords[minSampledIdx];
+    const maxPt = sampled[maxSampledIdx];
+    const minPt = sampled[minSampledIdx];
+    const refIso = sampled[sampled.length - 1][0];
+
+    const maxXPct = (maxC[0] / W) * 100;
+    const maxYPct = (maxC[1] / H) * 100;
+    const minXPct = (minC[0] / W) * 100;
+    const minYPct = (minC[1] / H) * 100;
+
+    const maxAlignClass = maxXPct <= 22 ? 'align-left' : (maxXPct >= 78 ? 'align-right' : '');
+    const minAlignClass = minXPct <= 22 ? 'align-left' : (minXPct >= 78 ? 'align-right' : '');
+    const maxBadgeStyle = maxAlignClass ? '' : `left:${maxXPct.toFixed(1)}%;transform:translateX(-50%);`;
+    const minBadgeStyle = minAlignClass ? '' : `left:${minXPct.toFixed(1)}%;transform:translateX(-50%);`;
+
+    const maxValText = escapeHtml(formatOverviewCardValue(maxPt[1], format));
+    const minValText = escapeHtml(formatOverviewCardValue(minPt[1], format));
+    const maxShortDate = escapeHtml(formatSparkShortDate(maxPt[0], refIso));
+    const minShortDate = escapeHtml(formatSparkShortDate(minPt[0], refIso));
+
+    extremaGuidesSvg = `
+      <line class="sparkline-guide-max" x1="${maxC[0]}" y1="${padYTop - 6}" x2="${maxC[0]}" y2="${maxC[1]}" stroke-dasharray="2 2" stroke-width="1" vector-effect="non-scaling-stroke" />
+      <line class="sparkline-guide-min" x1="${minC[0]}" y1="${minC[1]}" x2="${minC[0]}" y2="${H - padYBottom + 6}" stroke-dasharray="2 2" stroke-width="1" vector-effect="non-scaling-stroke" />
+    `;
+
+    extremaOverlayHtml = `<div class="spark-extrema-layer" aria-hidden="true">
+      <span class="spark-extrema-dot spark-dot-max" style="left:${maxXPct.toFixed(2)}%;top:${maxYPct.toFixed(2)}%;"></span>
+      <span class="spark-extrema-dot spark-dot-min" style="left:${minXPct.toFixed(2)}%;top:${minYPct.toFixed(2)}%;"></span>
+      <span class="spark-extrema-badge spark-badge-max ${maxAlignClass}" style="${maxBadgeStyle}">MÁX ${maxValText}<span class="spark-extrema-date"> · ${maxShortDate}</span></span>
+      <span class="spark-extrema-badge spark-badge-min ${minAlignClass}" style="${minBadgeStyle}">MÍN ${minValText}<span class="spark-extrema-date"> · ${minShortDate}</span></span>
+    </div>`;
+  }
 
   return `<svg class="overview-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
     <defs>
@@ -154,11 +216,12 @@ export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9' } = {}) 
       </linearGradient>
     </defs>
     <line x1="${padX}" y1="${firstC[1]}" x2="${W - padX}" y2="${firstC[1]}" stroke="${color}" stroke-opacity="0.22" stroke-dasharray="3 3" stroke-width="1" vector-effect="non-scaling-stroke" />
+    ${extremaGuidesSvg}
     <path d="${areaD}" fill="url(#${gradId})" />
     <path class="sparkline-path" d="${lineD}" stroke="${color}" vector-effect="non-scaling-stroke" />
     <circle class="sparkline-dot-halo" cx="${lastC[0]}" cy="${lastC[1]}" r="6.5" fill="${color}" />
-    <circle cx="${lastC[0]}" cy="${lastC[1]}" r="3.3" fill="${color}" />
-  </svg>`;
+    <circle cx="${lastC[0]}" cy="${lastC[1]}" r="3.2" fill="${color}" />
+  </svg>${extremaOverlayHtml}`;
 }
 
 function normalizeSearchText(str) {
@@ -419,6 +482,7 @@ export const tabBcra = {
         const pt = entry.points[idx];
         hoverEl.textContent = `${formatDate(pt[0])}: ${formatOverviewCardValue(pt[1], entry.format)}`;
         hoverEl.classList.add('visible');
+        wrap.classList.add('is-hovering');
       });
 
       this.dom.bcraOverviewGrid.addEventListener('mouseout', (e) => {
@@ -427,6 +491,7 @@ export const tabBcra = {
         if (e.relatedTarget && wrap.contains(e.relatedTarget)) return;
         const hoverEl = wrap.querySelector('.overview-spark-hover');
         if (hoverEl) hoverEl.classList.remove('visible');
+        wrap.classList.remove('is-hovering');
       });
     }
 
@@ -1347,7 +1412,7 @@ export const tabBcra = {
       const varIdStr = String(item.idVariable);
       this._overviewFilteredMap.set(varIdStr, { points: activePts, format: item.format });
 
-      const sparkSvg = buildSparklineSvg(activePts, { id: varIdStr, color: accentHex });
+      const sparkSvg = buildSparklineSvg(activePts, { id: varIdStr, color: accentHex, format: item.format });
       const formattedVal = formatOverviewCardValue(displayVal, item.format);
       const minMaxText = (minVal !== null && maxVal !== null)
         ? `Mín ${formatOverviewCardValue(minVal, item.format)} • Máx ${formatOverviewCardValue(maxVal, item.format)}`

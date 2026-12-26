@@ -95,10 +95,13 @@ describe('Resumen Monetario General BCRA (Tarjetas Iniciales, Sparklines y Filtr
       ['2026-10-01', 100],
       ['2026-11-01', 110],
       ['2026-12-01', 120]
-    ], { id: '1', color: '#10b981' });
+    ], { id: '1', color: '#10b981', format: 'ars' });
     assert.ok(svg.includes('<svg') && svg.includes('linearGradient') && svg.includes('class="sparkline-path"'));
     assert.ok(svg.includes('vector-effect="non-scaling-stroke"'));
     assert.ok(svg.includes('sparkline-dot-halo'));
+    assert.ok(svg.includes('spark-badge-max') && svg.includes('MÁX $120,00'), 'Debe marcar el MÁX dinámico sobre el gráfico');
+    assert.ok(svg.includes('spark-badge-min') && svg.includes('MÍN $100,00'), 'Debe marcar el MÍN dinámico sobre el gráfico');
+    assert.ok(svg.includes('spark-dot-max') && svg.includes('spark-dot-min'), 'Debe incluir los puntos de MÁX y MÍN sobre la curva');
 
     const emptySvg = buildSparklineSvg([], { id: '2' });
     assert.ok(emptySvg.includes('<svg') && emptySvg.includes('<line'));

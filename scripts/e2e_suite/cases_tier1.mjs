@@ -493,13 +493,18 @@ export const TIER1_CASES = [
         return {
           cards: document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length,
           svgs: document.querySelectorAll('#bcraOverviewGrid .overview-sparkline-svg').length,
+          maxBadges: document.querySelectorAll('#bcraOverviewGrid .spark-badge-max').length,
+          minBadges: document.querySelectorAll('#bcraOverviewGrid .spark-badge-min').length,
           gridCols,
           badge: document.getElementById('bcraOverviewRangeBadge')?.textContent?.trim(),
-          firstDelta: document.querySelector('#bcraOverviewGrid .overview-card[data-id="1"] .overview-delta-pill')?.textContent?.trim()
+          firstDelta: document.querySelector('#bcraOverviewGrid .overview-card[data-id="1"] .overview-delta-pill')?.textContent?.trim(),
+          firstMaxText: document.querySelector('#bcraOverviewGrid .overview-card[data-id="1"] .spark-badge-max')?.textContent?.trim() || ''
         };
       });
       assert(initial.cards === 16 && initial.svgs === 16, `Expected 16 cards & 16 SVG sparklines: ${JSON.stringify(initial)}`);
       assert(initial.gridCols === 4, `Expected 4 cards per row on desktop, got ${initial.gridCols}`);
+      assert(initial.maxBadges >= 12 && initial.minBadges >= 12, `Expected MÁX/MÍN markers on sparklines: ${JSON.stringify(initial)}`);
+      assert(initial.firstMaxText.includes('MÁX'), `Expected MÁX label on card #1, got ${initial.firstMaxText}`);
       assert(initial.badge.includes('3M'), `Expected default 3M range badge, got ${initial.badge}`);
 
       // Test 9M and YtD quick ranges + custom manual dates
