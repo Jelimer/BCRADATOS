@@ -1100,7 +1100,9 @@ export const tabConsultas = {
           scale: 2,
           useCORS: true,
           logging: false,
-          ignoreElements: (el) => el.id === 'btnCapturarPantallaDeudor'
+          ignoreElements: (el) =>
+            el.id === 'btnCapturarPantallaDeudor' ||
+            (el !== container && el.classList?.contains('hidden'))
         });
 
         canvas.toBlob((blob) => {

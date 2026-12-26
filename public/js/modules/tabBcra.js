@@ -101,15 +101,15 @@ export function formatOverviewCardValue(val, format) {
 }
 
 export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9' } = {}) {
-  const W = 220;
-  const H = 54;
-  const padX = 4;
-  const padY = 6;
+  const W = 420;
+  const H = 76;
+  const padX = 8;
+  const padY = 8;
   const gradId = `ovGrad_${String(id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   if (!Array.isArray(points) || points.length < 2) {
     return `<svg class="overview-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-      <line x1="${padX}" y1="${H / 2}" x2="${W - padX}" y2="${H / 2}" stroke="${color}" stroke-opacity="0.35" stroke-dasharray="4 4" stroke-width="1.5" />
+      <line x1="${padX}" y1="${H / 2}" x2="${W - padX}" y2="${H / 2}" stroke="${color}" stroke-opacity="0.35" stroke-dasharray="4 4" stroke-width="1.5" vector-effect="non-scaling-stroke" />
     </svg>`;
   }
 
@@ -153,11 +153,11 @@ export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9' } = {}) 
         <stop offset="100%" stop-color="${color}" stop-opacity="0.01" />
       </linearGradient>
     </defs>
-    <line x1="${padX}" y1="${firstC[1]}" x2="${W - padX}" y2="${firstC[1]}" stroke="${color}" stroke-opacity="0.22" stroke-dasharray="3 3" stroke-width="1" />
+    <line x1="${padX}" y1="${firstC[1]}" x2="${W - padX}" y2="${firstC[1]}" stroke="${color}" stroke-opacity="0.22" stroke-dasharray="3 3" stroke-width="1" vector-effect="non-scaling-stroke" />
     <path d="${areaD}" fill="url(#${gradId})" />
-    <path class="sparkline-path" d="${lineD}" stroke="${color}" />
-    <circle class="sparkline-dot-halo" cx="${lastC[0]}" cy="${lastC[1]}" r="5.5" fill="${color}" />
-    <circle cx="${lastC[0]}" cy="${lastC[1]}" r="2.7" fill="${color}" />
+    <path class="sparkline-path" d="${lineD}" stroke="${color}" vector-effect="non-scaling-stroke" />
+    <circle class="sparkline-dot-halo" cx="${lastC[0]}" cy="${lastC[1]}" r="6.5" fill="${color}" />
+    <circle cx="${lastC[0]}" cy="${lastC[1]}" r="3.3" fill="${color}" />
   </svg>`;
 }
 

@@ -487,13 +487,19 @@ export const TIER1_CASES = [
         { timeout: 25000, message: 'Expected 16 overview cards on initial screen' }
       );
 
-      const initial = await cdp.evalInPage(() => ({
-        cards: document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length,
-        svgs: document.querySelectorAll('#bcraOverviewGrid .overview-sparkline-svg').length,
-        badge: document.getElementById('bcraOverviewRangeBadge')?.textContent?.trim(),
-        firstDelta: document.querySelector('#bcraOverviewGrid .overview-card[data-id="1"] .overview-delta-pill')?.textContent?.trim()
-      }));
+      const initial = await cdp.evalInPage(() => {
+        const grid = document.getElementById('bcraOverviewGrid');
+        const gridCols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0;
+        return {
+          cards: document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length,
+          svgs: document.querySelectorAll('#bcraOverviewGrid .overview-sparkline-svg').length,
+          gridCols,
+          badge: document.getElementById('bcraOverviewRangeBadge')?.textContent?.trim(),
+          firstDelta: document.querySelector('#bcraOverviewGrid .overview-card[data-id="1"] .overview-delta-pill')?.textContent?.trim()
+        };
+      });
       assert(initial.cards === 16 && initial.svgs === 16, `Expected 16 cards & 16 SVG sparklines: ${JSON.stringify(initial)}`);
+      assert(initial.gridCols === 4, `Expected 4 cards per row on desktop, got ${initial.gridCols}`);
       assert(initial.badge.includes('3M'), `Expected default 3M range badge, got ${initial.badge}`);
 
       // Test 9M and YtD quick ranges + custom manual dates
@@ -676,7 +682,10 @@ export const TIER1_CASES = [
 
       await cdp.clearRecordedDownloads();
       await cdp.click('#btnDownloadIndecChart');
-      await sleep(250);
+      await cdp.waitForFunction(
+        () => (window.__e2eDownloads || []).length >= 1,
+        { timeout: 5000, message: 'Timed out waiting for INDEC PNG download' }
+      );
       const downloads = await cdp.getRecordedDownloads();
       assert(downloads.length === 1, `Expected 1 PNG download, got ${downloads.length}`);
       assert(/^indec_.*\.png$/i.test(downloads[0].filename), `Unexpected PNG filename: ${downloads[0].filename}`);
@@ -841,9 +850,15 @@ export const TIER1_CASES = [
 
       await cdp.clearRecordedDownloads();
       await cdp.click('#exportDolaresCsvBtn');
-      await sleep(200);
+      await cdp.waitForFunction(
+        () => (window.__e2eDownloads || []).length >= 1,
+        { timeout: 5000, message: 'Timed out waiting for Dólares CSV download' }
+      );
       await cdp.click('#btnDownloadDolaresChart');
-      await sleep(250);
+      await cdp.waitForFunction(
+        () => (window.__e2eDownloads || []).length >= 2,
+        { timeout: 5000, message: 'Timed out waiting for Dólares PNG download' }
+      );
 
       const downloads = await cdp.getRecordedDownloads();
       assert(downloads.length === 2, `Expected 2 downloads (CSV + PNG), got ${downloads.length}`);

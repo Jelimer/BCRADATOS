@@ -43,6 +43,7 @@ describe('Resumen Monetario General BCRA (Tarjetas Iniciales, Sparklines y Filtr
     assert.ok(INDEX_HTML.includes('id="bcraOverviewGrid"'), 'Falta grilla #bcraOverviewGrid');
     assert.ok(INDEX_HTML.includes('id="btnBackToBcraOverview"'), 'Falta botón #btnBackToBcraOverview');
     assert.ok(STYLE_CSS.includes('.overview-card'), 'Faltan estilos .overview-card');
+    assert.ok(STYLE_CSS.includes('repeat(4, minmax(0, 1fr))'), 'La grilla de escritorio debe mostrar 4 tarjetas por fila');
     assert.ok(STYLE_CSS.includes('@keyframes sparklineDraw'), 'Falta animación de sparkline');
   });
 
@@ -96,6 +97,7 @@ describe('Resumen Monetario General BCRA (Tarjetas Iniciales, Sparklines y Filtr
       ['2026-12-01', 120]
     ], { id: '1', color: '#10b981' });
     assert.ok(svg.includes('<svg') && svg.includes('linearGradient') && svg.includes('class="sparkline-path"'));
+    assert.ok(svg.includes('vector-effect="non-scaling-stroke"'));
     assert.ok(svg.includes('sparkline-dot-halo'));
 
     const emptySvg = buildSparklineSvg([], { id: '2' });
