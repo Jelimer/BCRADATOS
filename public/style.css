@@ -521,50 +521,520 @@ body .icon-moon { display: block; }
   min-height: calc(100vh - 81px);
 }
 
-/* Welcome Screen */
+/* Welcome Screen — Resumen Monetario General (BCRA) */
 .welcome-screen {
   flex: 1;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
 }
 
-.welcome-card {
-  max-width: 480px;
-  text-align: center;
-  padding: 40px;
-  background-color: var(--card-bg);
-  backdrop-filter: blur(var(--glass-blur));
+.bcra-overview-hero {
+  background: var(--card-bg);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);
+  padding: 20px 24px;
   box-shadow: var(--card-shadow);
-  transition: transform var(--transition-normal);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  position: relative;
+  overflow: hidden;
 }
 
-.welcome-card:hover {
-  transform: translateY(-4px);
+.bcra-overview-hero::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #38bdf8, #818cf8, #ec4899, #10b981);
+  opacity: 0.85;
 }
 
-.welcome-icon {
-  font-size: 56px;
-  background: linear-gradient(135deg, var(--primary), var(--secondary));
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  margin-bottom: 24px;
+.bcra-overview-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
 }
 
-.welcome-card h3 {
+.bcra-overview-title-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.bcra-overview-icon-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+  color: #ffffff;
+  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  box-shadow: 0 8px 20px rgba(14, 165, 233, 0.25);
+  flex-shrink: 0;
+}
+
+.bcra-overview-heading {
   font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 700;
-  margin-bottom: 12px;
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--text-primary);
+  margin: 0 0 2px;
+  line-height: 1.2;
 }
 
-.welcome-card p {
+.bcra-overview-subtitle {
+  font-size: 12.5px;
   color: var(--text-secondary);
-  font-size: 15px;
-  line-height: 1.6;
-  margin-bottom: 24px;
+  margin: 0;
+}
+
+.bcra-overview-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.bcra-overview-ranges {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.bcra-overview-ranges .range-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.bcra-overview-dates {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bcra-ov-date-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.bcra-ov-date-field input[type="date"] {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.bcra-ov-date-field input[type="date"]:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-glow);
+}
+
+.bcra-overview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-color);
+}
+
+.bcra-overview-groups {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bcra-overview-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bcra-overview-period-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  padding: 4px 12px;
+}
+
+.bcra-overview-catalog-btn {
+  display: none;
+}
+
+@media (max-width: 992px) {
+  .bcra-overview-catalog-btn {
+    display: inline-flex;
+  }
+}
+
+.bcra-detail-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: -8px;
+}
+
+/* Grilla de Tarjetas Monetarias */
+.bcra-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
+  gap: 16px;
+  width: 100%;
+}
+
+.overview-card {
+  --card-accent: #0ea5e9;
+  --card-accent-soft: rgba(14, 165, 233, 0.14);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 18px 14px;
+  background-color: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  box-shadow: var(--card-shadow);
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  font-family: inherit;
+  overflow: hidden;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.22s ease,
+              border-color 0.22s ease;
+  animation: overviewCardIn 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.overview-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: var(--card-accent);
+  opacity: 0.7;
+  transition: opacity 0.24s ease, height 0.24s ease;
+}
+
+.overview-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at top right, var(--card-accent-soft), transparent 62%);
+  opacity: 0.5;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.overview-card:hover,
+.overview-card:focus-visible {
+  transform: translateY(-4px);
+  border-color: var(--card-accent);
+  box-shadow: 0 14px 28px -8px rgba(15, 23, 42, 0.22), 0 0 0 1px var(--card-accent-soft);
+}
+
+body.dark-theme .overview-card:hover,
+body.dark-theme .overview-card:focus-visible {
+  box-shadow: 0 16px 32px -10px rgba(0, 0, 0, 0.55), 0 0 20px var(--card-accent-soft);
+}
+
+.overview-card:hover::before {
+  opacity: 1;
+  height: 4px;
+}
+
+.overview-card:hover::after {
+  opacity: 0.9;
+}
+
+.overview-card[data-accent="emerald"] { --card-accent: #10b981; --card-accent-soft: rgba(16, 185, 129, 0.14); }
+.overview-card[data-accent="sky"]     { --card-accent: #0ea5e9; --card-accent-soft: rgba(14, 165, 233, 0.14); }
+.overview-card[data-accent="blue"]    { --card-accent: #3b82f6; --card-accent-soft: rgba(59, 130, 246, 0.14); }
+.overview-card[data-accent="rose"]    { --card-accent: #f43f5e; --card-accent-soft: rgba(244, 63, 94, 0.14); }
+.overview-card[data-accent="amber"]   { --card-accent: #f59e0b; --card-accent-soft: rgba(245, 158, 11, 0.14); }
+.overview-card[data-accent="violet"]  { --card-accent: #8b5cf6; --card-accent-soft: rgba(139, 92, 246, 0.14); }
+.overview-card[data-accent="indigo"]  { --card-accent: #6366f1; --card-accent-soft: rgba(99, 102, 241, 0.14); }
+.overview-card[data-accent="cyan"]    { --card-accent: #06b6d4; --card-accent-soft: rgba(6, 182, 212, 0.14); }
+.overview-card[data-accent="teal"]    { --card-accent: #14b8a6; --card-accent-soft: rgba(20, 184, 166, 0.14); }
+.overview-card[data-accent="orange"]  { --card-accent: #f97316; --card-accent-soft: rgba(249, 115, 22, 0.14); }
+.overview-card[data-accent="purple"]  { --card-accent: #a855f7; --card-accent-soft: rgba(168, 85, 247, 0.14); }
+.overview-card[data-accent="pink"]    { --card-accent: #ec4899; --card-accent-soft: rgba(236, 72, 153, 0.14); }
+
+@keyframes overviewCardIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.overview-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  z-index: 1;
+}
+
+.overview-card-id-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.overview-card-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background-color: var(--card-accent-soft);
+  color: var(--card-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+  transition: transform 0.24s ease;
+}
+
+.overview-card:hover .overview-card-icon {
+  transform: scale(1.08);
+}
+
+.overview-card-title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.25;
+  display: block;
+}
+
+.overview-card-date {
+  font-size: 11px;
+  color: var(--text-muted-aa);
+  display: block;
+  margin-top: 1px;
+}
+
+.overview-delta-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.overview-delta-pill.delta-up {
+  background: rgba(22, 163, 74, 0.14);
+  color: var(--text-success);
+}
+
+.overview-delta-pill.delta-down {
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--text-danger);
+}
+
+.overview-delta-pill.delta-flat {
+  background: var(--bg-primary);
+  color: var(--text-muted-aa);
+}
+
+.overview-card-value-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  z-index: 1;
+}
+
+.overview-card-value {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 800;
+  color: var(--text-primary);
+  letter-spacing: -0.3px;
+  line-height: 1.15;
+}
+
+.overview-card-unit {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted-aa);
+  text-transform: uppercase;
+}
+
+.overview-sparkline-wrap {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 64px;
+  border-radius: 8px;
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  padding: 4px 6px;
+  overflow: hidden;
+}
+
+.overview-sparkline-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.sparkline-path {
+  fill: none;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 600;
+  stroke-dashoffset: 600;
+  animation: sparklineDraw 0.8s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes sparklineDraw {
+  to { stroke-dashoffset: 0; }
+}
+
+.sparkline-dot-halo {
+  opacity: 0.32;
+  transition: opacity 0.2s ease;
+}
+
+.overview-card:hover .sparkline-dot-halo {
+  opacity: 0.65;
+}
+
+.overview-spark-hover {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.overview-spark-hover.visible {
+  opacity: 1;
+}
+
+.overview-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted-aa);
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-color);
+  position: relative;
+  z-index: 1;
+}
+
+.overview-card-cta {
+  font-weight: 700;
+  color: var(--card-accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: transform 0.2s ease;
+}
+
+.overview-card:hover .overview-card-cta {
+  transform: translateX(3px);
+}
+
+/* Skeleton animado durante carga inicial del resumen */
+.overview-card-skeleton {
+  min-height: 196px;
+  cursor: default;
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    var(--card-bg) 25%,
+    var(--bg-primary) 50%,
+    var(--card-bg) 75%
+  );
+  background-size: 200% 100%;
+  animation: overviewShimmer 1.6s infinite linear;
+}
+
+.hidden .overview-card-skeleton {
+  animation: none;
+}
+
+.overview-card-skeleton::before,
+.overview-card-skeleton::after {
+  display: none;
+}
+
+@keyframes overviewShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.overview-empty-state {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 36px 20px;
+  background: var(--card-bg);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-md);
+  color: var(--text-muted-aa);
+  font-size: 13.5px;
+}
+
+@media (max-width: 768px) {
+  .bcra-overview-hero {
+    padding: 16px;
+  }
+
+  .bcra-overview-controls {
+    width: 100%;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+
+  .bcra-overview-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Loading overlays */

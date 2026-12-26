@@ -475,6 +475,66 @@ export const TIER1_CASES = [
       cdp.assertNoGlobalViolations();
     }
   },
+  {
+    id: 'E2-T1-06',
+    tier: 1,
+    area: 'E2',
+    title: 'Initial BCRA overview renders 16 sparkline cards, 1M/9M/YtD/manual date filters & card drill-down',
+    async run(cdp, ctx) {
+      await cdp.clearBrowserState(ctx.baseUrl);
+      await cdp.waitForFunction(
+        () => document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length === 16,
+        { timeout: 25000, message: 'Expected 16 overview cards on initial screen' }
+      );
+
+      const initial = await cdp.evalInPage(() => ({
+        cards: document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length,
+        svgs: document.querySelectorAll('#bcraOverviewGrid .overview-sparkline-svg').length,
+        badge: document.getElementById('bcraOverviewRangeBadge')?.textContent?.trim(),
+        firstDelta: document.querySelector('#bcraOverviewGrid .overview-card[data-id="1"] .overview-delta-pill')?.textContent?.trim()
+      }));
+      assert(initial.cards === 16 && initial.svgs === 16, `Expected 16 cards & 16 SVG sparklines: ${JSON.stringify(initial)}`);
+      assert(initial.badge.includes('3M'), `Expected default 3M range badge, got ${initial.badge}`);
+
+      // Test 9M and YtD quick ranges + custom manual dates
+      await cdp.click('#overviewQuickRanges button[data-overview-range="270"]');
+      await sleep(100);
+      const badge9m = await cdp.evalInPage(() => document.getElementById('bcraOverviewRangeBadge')?.textContent?.trim());
+      assert(badge9m.includes('9M'), `Expected 9M badge, got ${badge9m}`);
+
+      await cdp.click('#overviewQuickRanges button[data-overview-range="ytd"]');
+      await sleep(100);
+      const ytdState = await cdp.evalInPage(() => ({
+        badge: document.getElementById('bcraOverviewRangeBadge')?.textContent?.trim(),
+        startVal: document.getElementById('overviewStartDate')?.value || ''
+      }));
+      assert(ytdState.badge.includes('YtD') && ytdState.startVal.endsWith('-01-01'), `Invalid YtD state: ${JSON.stringify(ytdState)}`);
+
+      // Filter by group 'tasas' -> 4 cards, then restore 'all' -> 16 cards
+      await cdp.click('#overviewGroupPills button[data-overview-group="tasas"]');
+      await sleep(100);
+      const tasasCount = await cdp.evalInPage(() => document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length);
+      assert(tasasCount === 4, `Expected 4 tasas cards, got ${tasasCount}`);
+      await cdp.click('#overviewGroupPills button[data-overview-group="all"]');
+      await sleep(100);
+
+      // Click card #1 -> opens full BCRA dashboard, then return via #btnBackToBcraOverview
+      await cdp.click('#bcraOverviewGrid .overview-card[data-id="1"]');
+      await cdp.waitForFunction(
+        () => !document.getElementById('dashboardContent')?.classList.contains('hidden') &&
+              document.getElementById('welcomeScreen')?.classList.contains('hidden'),
+        { timeout: 20000 }
+      );
+      await cdp.click('#btnBackToBcraOverview');
+      await sleep(150);
+      const backOk = await cdp.evalInPage(() =>
+        !document.getElementById('welcomeScreen')?.classList.contains('hidden') &&
+        document.getElementById('dashboardContent')?.classList.contains('hidden')
+      );
+      assert(backOk, 'Clicking #btnBackToBcraOverview should restore #welcomeScreen');
+      cdp.assertNoGlobalViolations();
+    }
+  },
 
   // =========================================================================
   // E3: Tab INDEC (5 cases)

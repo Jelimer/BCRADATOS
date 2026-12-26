@@ -211,7 +211,10 @@ function setupGlobalEventListeners() {
           if (appState.bcra.selectedVariable) {
             await tabBcra.handleVariableSelect(appState.bcra.selectedVariable);
           } else {
-            await tabBcra.fetchCatalog();
+            await Promise.all([
+              tabBcra.fetchCatalog(),
+              tabBcra.fetchOverview?.({ forceRefresh: true })
+            ]);
           }
         } else if (active === 'indec') {
           await tabIndec.fetchData?.();

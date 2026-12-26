@@ -571,15 +571,18 @@ export const TIER4_CASES = [
       await cdp.click('#btnShowSalarios');
       await sleep(150);
       await cdp.click('#btnDownloadIndecChart');
-      await sleep(250);
+      await cdp.waitForFunction(
+        () => (window.__e2eDownloads || []).some((d) => /^indec_.*\.png$/i.test(d.filename)),
+        { timeout: 4000, message: 'Timed out waiting for INDEC PNG blob download' }
+      );
 
       await cdp.click('#themeToggleBtn');
       await sleep(150);
 
       const downloads = await cdp.getRecordedDownloads();
       const isLight = await cdp.evalInPage(() => !document.body.classList.contains('dark-theme'));
-      assert(downloads.some((d) => /^bcra_.*\.csv$/i.test(d.filename)), 'Missing BCRA CSV download');
-      assert(downloads.some((d) => /^indec_.*\.png$/i.test(d.filename)), 'Missing INDEC PNG download');
+      assert(downloads.some((d) => /^bcra_.*\.csv$/i.test(d.filename)), `Missing BCRA CSV download: ${JSON.stringify(downloads)}`);
+      assert(downloads.some((d) => /^indec_.*\.png$/i.test(d.filename)), `Missing INDEC PNG download: ${JSON.stringify(downloads)}`);
       assert(isLight, 'Light theme toggle failed');
       cdp.assertNoGlobalViolations();
     }

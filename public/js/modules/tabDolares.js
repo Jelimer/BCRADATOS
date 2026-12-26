@@ -593,7 +593,7 @@ export const tabDolares = {
       }, LIVE_CLIENT_CACHE_TTL_MS);
 
       this.renderLiveCards();
-      tabCripto.updateDolarCriptoCard(criptoCardPayload);
+      await Promise.resolve(tabCripto.updateDolarCriptoCard(criptoCardPayload)).catch(() => {});
       this.applyDateInputsFromCache();
       this.renderChart();
       this.updateLiveTimestampUI(appState.dolares.liveFetchedAt, usedFallback);

@@ -535,6 +535,27 @@ function getFallbackIndecData(query = {}) {
 // 1. ENDPOINTS PROXY - BCRA ESTADÍSTICAS MONETARIAS
 // ==========================================
 
+const BCRA_OVERVIEW_FALLBACK_KEY = 'bcra:overview_resumen_fallback';
+
+const BCRA_OVERVIEW_SPECS = [
+  { idVariable: 1, title: 'Reservas Internacionales', group: 'cambiario', unit: 'M USD', format: 'usd_m', icon: 'fa-vault', accent: 'emerald' },
+  { idVariable: 4, title: 'Dólar Minorista (BNA)', group: 'cambiario', unit: 'ARS', format: 'ars', icon: 'fa-dollar-sign', accent: 'sky' },
+  { idVariable: 5, title: 'Dólar Mayorista (A3500)', group: 'cambiario', unit: 'ARS', format: 'ars', icon: 'fa-building-columns', accent: 'blue' },
+  { idVariable: 27, title: 'Inflación Mensual (IPC)', group: 'precios', unit: '%', format: 'pct', icon: 'fa-fire-flame-curved', accent: 'rose' },
+  { idVariable: 28, title: 'Inflación Interanual', group: 'precios', unit: '%', format: 'pct', icon: 'fa-chart-line', accent: 'amber' },
+  { idVariable: 29, title: 'Expectativa REM (12M)', group: 'precios', unit: '%', format: 'pct', icon: 'fa-bullseye', accent: 'violet' },
+  { idVariable: 7, title: 'Tasa BADLAR Privados', group: 'tasas', unit: '% TNA', format: 'pct', icon: 'fa-percent', accent: 'indigo' },
+  { idVariable: 44, title: 'Tasa TAMAR Privados', group: 'tasas', unit: '% TNA', format: 'pct', icon: 'fa-landmark', accent: 'cyan' },
+  { idVariable: 12, title: 'Plazo Fijo 30 Días', group: 'tasas', unit: '% TNA', format: 'pct', icon: 'fa-piggy-bank', accent: 'teal' },
+  { idVariable: 14, title: 'Préstamos Personales', group: 'tasas', unit: '% TNA', format: 'pct', icon: 'fa-hand-holding-dollar', accent: 'orange' },
+  { idVariable: 31, title: 'Unidad UVA', group: 'precios', unit: 'ARS', format: 'ars', icon: 'fa-house-chimney', accent: 'emerald' },
+  { idVariable: 30, title: 'Coeficiente CER', group: 'precios', unit: 'Índice', format: 'index', icon: 'fa-scale-balanced', accent: 'purple' },
+  { idVariable: 40, title: 'Índice Alquileres (ICL)', group: 'precios', unit: 'Índice', format: 'index', icon: 'fa-key', accent: 'pink' },
+  { idVariable: 15, title: 'Base Monetaria', group: 'monetarios', unit: 'M ARS', format: 'ars_m', icon: 'fa-coins', accent: 'amber' },
+  { idVariable: 21, title: 'Depósitos Totales', group: 'monetarios', unit: 'M ARS', format: 'ars_m', icon: 'fa-money-bill-transfer', accent: 'sky' },
+  { idVariable: 26, title: 'Préstamos Sector Privado', group: 'monetarios', unit: 'M ARS', format: 'ars_m', icon: 'fa-briefcase', accent: 'indigo' }
+];
+
 // Catálogo completo de todas las variables monetarias (TTL: 24h)
 app.get('/api/monetarias', cacheMiddleware('CATALOG'), async (req, res, next) => {
   try {
@@ -546,6 +567,133 @@ app.get('/api/monetarias', cacheMiddleware('CATALOG'), async (req, res, next) =>
     console.error('[BCRA Monetarias] Error en catálogo:', error.message);
     const { status, body } = formatUpstreamError(error, 'Error al obtener catálogo de variables monetarias del BCRA');
     res.status(status).json(body);
+  }
+});
+
+// Resumen consolidado de los 16 indicadores monetarios principales + series históricas para sparklines (TTL: 1h, SWR: 2h)
+app.get('/api/monetarias/resumen', cacheMiddleware('HISTORICAL_SERIES', { staleWhileRevalidate: true, staleTtlSeconds: 7200 }), async (req, res) => {
+  try {
+    const catalogData = await bcraCatalogService.getFullMonetariasCatalog().catch(() => ({ results: [] }));
+    const catalogMap = new Map();
+    const rawCatalog = Array.isArray(catalogData?.results) ? catalogData.results : [];
+    for (let i = 0; i < rawCatalog.length; i++) {
+      const item = rawCatalog[i];
+      if (item && item.idVariable !== undefined) {
+        catalogMap.set(Number(item.idVariable), item);
+      }
+    }
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const cutoffDailyMs = Date.parse(`${todayIso}T00:00:00Z`) - (400 * 86400000);
+    const cutoffDailyIso = new Date(cutoffDailyMs).toISOString().slice(0, 10);
+
+    const fetchSeriesForSpec = async (spec) => {
+      const catItem = catalogMap.get(spec.idVariable) || null;
+      let series = [];
+      try {
+        const resp = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/${spec.idVariable}`, {
+          params: { limit: 1200 },
+          timeout: httpClient.TIMEOUTS.LIVE_MARKET
+        }, { retries: 1 });
+        const rawResults = Array.isArray(resp.data?.results) ? resp.data.results : [];
+        const detalle = Array.isArray(rawResults[0]?.detalle) ? rawResults[0].detalle : rawResults;
+        const pts = [];
+        for (let i = 0; i < detalle.length; i++) {
+          const row = detalle[i];
+          const v = typeof row?.valor === 'number' ? row.valor : parseFloat(row?.valor);
+          const f = row?.fecha ? String(row.fecha).slice(0, 10) : '';
+          // Excluir fechas futuras pre-publicadas (ej. UVA/CER/ICL proyectados a +20 días)
+          if (f && f <= todayIso && Number.isFinite(v)) {
+            pts.push([f, v]);
+          }
+        }
+        pts.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+
+        // Conservar resolución diaria íntegra de los últimos 400 días y 1 punto por mes para historia más antigua
+        if (pts.length > 420) {
+          const compact = [];
+          let lastMonthKey = '';
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            if (p[0] >= cutoffDailyIso || i === 0 || i === pts.length - 1) {
+              compact.push(p);
+            } else {
+              const mk = p[0].slice(0, 7);
+              if (mk !== lastMonthKey) {
+                compact.push(p);
+                lastMonthKey = mk;
+              }
+            }
+          }
+          series = compact;
+        } else {
+          series = pts;
+        }
+      } catch (_) {
+        series = [];
+      }
+
+      const lastPt = series.length > 0 ? series[series.length - 1] : null;
+      const ultValor = lastPt ? lastPt[1] : (catItem?.ultValorInformado ?? null);
+      const ultFecha = lastPt ? lastPt[0] : (catItem?.ultFechaInformada ? String(catItem.ultFechaInformada).slice(0, 10) : null);
+
+      return {
+        idVariable: spec.idVariable,
+        title: spec.title,
+        descripcion: catItem?.descripcion || spec.title,
+        categoria: catItem?.categoria || 'Principales Variables',
+        group: spec.group,
+        unit: spec.unit,
+        format: spec.format,
+        icon: spec.icon,
+        accent: spec.accent,
+        ultValor,
+        ultFecha,
+        series
+      };
+    };
+
+    // Ejecutar en lotes paralelos de hasta 6 peticiones simultáneas para no saturar BCRA
+    const results = [];
+    const batchSize = 6;
+    for (let i = 0; i < BCRA_OVERVIEW_SPECS.length; i += batchSize) {
+      const batch = BCRA_OVERVIEW_SPECS.slice(i, i + batchSize);
+      const settled = await Promise.all(batch.map(fetchSeriesForSpec));
+      results.push(...settled);
+    }
+
+    const hasAnySeries = results.some((r) => r.series.length > 0);
+    if (!hasAnySeries) {
+      const fallback = cacheService.get(BCRA_OVERVIEW_FALLBACK_KEY);
+      if (fallback && Array.isArray(fallback.results) && fallback.results.length > 0) {
+        return res.json({ ...fallback, isFallback: true, cached: true });
+      }
+    }
+
+    const payload = {
+      status: 200,
+      updatedAt: new Date().toISOString(),
+      count: results.length,
+      isFallback: false,
+      results
+    };
+    if (hasAnySeries) {
+      cacheService.set(BCRA_OVERVIEW_FALLBACK_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+    }
+    res.json(payload);
+  } catch (error) {
+    console.warn('[BCRA Resumen] Error construyendo resumen monetario:', error.message);
+    const fallback = cacheService.get(BCRA_OVERVIEW_FALLBACK_KEY);
+    if (fallback) {
+      return res.json({ ...fallback, isFallback: true, cached: true });
+    }
+    res.json({
+      status: 200,
+      updatedAt: new Date().toISOString(),
+      count: 0,
+      isFallback: true,
+      results: []
+    });
   }
 });
 

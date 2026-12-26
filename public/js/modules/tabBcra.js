@@ -5,13 +5,161 @@
  * gráfico reactivo (línea/barra), tabla paginada y exportación a CSV.
  */
 
-import { fetchBcraCatalog, fetchMethodologyById, fetchBcraHistorical } from './api.js';
+import { fetchBcraCatalog, fetchBcraResumen, fetchMethodologyById, fetchBcraHistorical } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, shiftIsoDateDays } from './utils.js';
+import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
 import { maxMinLabelPlugin, lineShadowPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, showDataLoader, updateFreshnessBadge } from './ui.js';
 
 const BCRA_LIST_PAGE_SIZE = 150;
+
+const OVERVIEW_ACCENT_HEX = {
+  emerald: '#10b981',
+  sky: '#0ea5e9',
+  blue: '#3b82f6',
+  rose: '#f43f5e',
+  amber: '#f59e0b',
+  violet: '#8b5cf6',
+  indigo: '#6366f1',
+  cyan: '#06b6d4',
+  teal: '#14b8a6',
+  orange: '#f97316',
+  purple: '#a855f7',
+  pink: '#ec4899'
+};
+
+const OVERVIEW_RANGE_LABELS = {
+  '30': 'Último mes (1M)',
+  '90': 'Últimos 3 meses (3M)',
+  '180': 'Últimos 6 meses (6M)',
+  '270': 'Últimos 9 meses (9M)',
+  ytd: 'Acumulado del año (YtD)',
+  '365': 'Último año (1A)',
+  all: 'Histórico disponible (Todo)',
+  custom: 'Rango personalizado'
+};
+
+export function computeOverviewRangeBounds(rangeKey, latestIso = getTodayIsoLocal()) {
+  const safeLatest = String(latestIso || getTodayIsoLocal()).slice(0, 10);
+  if (!rangeKey || rangeKey === 'all') {
+    return { startIso: '', endIso: safeLatest };
+  }
+  if (rangeKey === 'ytd') {
+    return { startIso: `${safeLatest.slice(0, 4)}-01-01`, endIso: safeLatest };
+  }
+  const days = parseInt(rangeKey, 10);
+  if (Number.isFinite(days) && days > 0) {
+    return { startIso: shiftIsoDateDays(safeLatest, -days), endIso: safeLatest };
+  }
+  return { startIso: '', endIso: safeLatest };
+}
+
+export function filterOverviewSeries(series, startIso = '', endIso = '') {
+  if (!Array.isArray(series) || series.length === 0) return [];
+  const safeStart = String(startIso || '').slice(0, 10);
+  const safeEnd = String(endIso || '').slice(0, 10);
+
+  let firstIdx = 0;
+  if (safeStart) {
+    firstIdx = series.findIndex((p) => p[0] >= safeStart);
+    if (firstIdx === -1) return [];
+  }
+
+  const out = [];
+  for (let i = firstIdx; i < series.length; i++) {
+    const p = series[i];
+    if (safeEnd && p[0] > safeEnd) break;
+    out.push(p);
+  }
+
+  // En series mensuales (ej. IPC) dentro de rangos cortos (1M), incluir punto previo inmediato para mostrar tendencia
+  if (out.length === 1 && firstIdx > 0) {
+    out.unshift(series[firstIdx - 1]);
+  }
+  return out;
+}
+
+export function formatOverviewCardValue(val, format) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return '-';
+  if (format === 'usd_m') {
+    return `US$ ${Math.round(num).toLocaleString('es-AR')} M`;
+  }
+  if (format === 'ars_m') {
+    if (Math.abs(num) >= 1_000_000) {
+      return `$${(num / 1_000_000).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} B`;
+    }
+    return `$${Math.round(num).toLocaleString('es-AR')} M`;
+  }
+  if (format === 'ars') {
+    return `$${formatValue(num)}`;
+  }
+  if (format === 'pct') {
+    return `${num.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  }
+  return formatValue(num);
+}
+
+export function buildSparklineSvg(points, { id = '0', color = '#0ea5e9' } = {}) {
+  const W = 220;
+  const H = 54;
+  const padX = 4;
+  const padY = 6;
+  const gradId = `ovGrad_${String(id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+  if (!Array.isArray(points) || points.length < 2) {
+    return `<svg class="overview-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <line x1="${padX}" y1="${H / 2}" x2="${W - padX}" y2="${H / 2}" stroke="${color}" stroke-opacity="0.35" stroke-dasharray="4 4" stroke-width="1.5" />
+    </svg>`;
+  }
+
+  // Muestrear suavemente a <= 80 puntos preservando extremos
+  let sampled = points;
+  if (points.length > 80) {
+    sampled = [];
+    const step = (points.length - 1) / 79;
+    for (let i = 0; i < 80; i++) {
+      sampled.push(points[Math.min(points.length - 1, Math.round(i * step))]);
+    }
+  }
+
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (let i = 0; i < sampled.length; i++) {
+    const v = sampled[i][1];
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  const span = maxV - minV;
+  const usableW = W - padX * 2;
+  const usableH = H - padY * 2;
+
+  const coords = sampled.map((pt, idx) => {
+    const x = padX + (idx / (sampled.length - 1)) * usableW;
+    const norm = span > 0 ? (pt[1] - minV) / span : 0.5;
+    const y = padY + (1 - norm) * usableH;
+    return [Number(x.toFixed(1)), Number(y.toFixed(1))];
+  });
+
+  const lineD = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c[0]},${c[1]}`).join(' ');
+  const firstC = coords[0];
+  const lastC = coords[coords.length - 1];
+  const areaD = `${lineD} L${lastC[0]},${H} L${firstC[0]},${H} Z`;
+
+  return `<svg class="overview-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${color}" stop-opacity="0.32" />
+        <stop offset="100%" stop-color="${color}" stop-opacity="0.01" />
+      </linearGradient>
+    </defs>
+    <line x1="${padX}" y1="${firstC[1]}" x2="${W - padX}" y2="${firstC[1]}" stroke="${color}" stroke-opacity="0.22" stroke-dasharray="3 3" stroke-width="1" />
+    <path d="${areaD}" fill="url(#${gradId})" />
+    <path class="sparkline-path" d="${lineD}" stroke="${color}" />
+    <circle class="sparkline-dot-halo" cx="${lastC[0]}" cy="${lastC[1]}" r="5.5" fill="${color}" />
+    <circle cx="${lastC[0]}" cy="${lastC[1]}" r="2.7" fill="${color}" />
+  </svg>`;
+}
 
 function normalizeSearchText(str) {
   return String(str || '')
@@ -27,6 +175,7 @@ export const tabBcra = {
   _historicalAbortController: null,
   _methodologyAbortController: null,
   _variableById: new Map(),
+  _overviewFilteredMap: new Map(),
   _currentMethodology: null,
 
   // Cache de referencias al DOM del módulo BCRA
@@ -37,6 +186,7 @@ export const tabBcra = {
     this.cacheDomElements();
     this.setupEventListeners();
     this.fetchCatalog();
+    this.fetchOverview();
     this.initialized = true;
   },
 
@@ -82,7 +232,16 @@ export const tabBcra = {
       nextPageBtn: document.getElementById('nextPageBtn'),
       variableDescriptionBody: document.getElementById('variableDescriptionBody'),
       btnDownloadBcraChart: document.getElementById('btnDownloadBcraChart'),
-      kpiPeriodPills: document.getElementById('kpiPeriodPills')
+      kpiPeriodPills: document.getElementById('kpiPeriodPills'),
+      overviewQuickRanges: document.getElementById('overviewQuickRanges'),
+      overviewStartDate: document.getElementById('overviewStartDate'),
+      overviewEndDate: document.getElementById('overviewEndDate'),
+      btnApplyOverviewDates: document.getElementById('btnApplyOverviewDates'),
+      overviewGroupPills: document.getElementById('overviewGroupPills'),
+      bcraOverviewRangeBadge: document.getElementById('bcraOverviewRangeBadge'),
+      bcraOverviewSubtitle: document.getElementById('bcraOverviewSubtitle'),
+      bcraOverviewGrid: document.getElementById('bcraOverviewGrid'),
+      btnBackToBcraOverview: document.getElementById('btnBackToBcraOverview')
     };
   },
 
@@ -200,6 +359,79 @@ export const tabBcra = {
         appState.bcra.listDisplayLimit = (appState.bcra.listDisplayLimit || BCRA_LIST_PAGE_SIZE) + BCRA_LIST_PAGE_SIZE;
         this.renderVariablesList();
       });
+    }
+
+    // Controles del Resumen Monetario Inicial (1M, 3M, 6M, 9M, YtD, 1A, Todo + fechas manuales + grupos)
+    if (this.dom.overviewQuickRanges) {
+      this.dom.overviewQuickRanges.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-overview-range]');
+        if (!btn) return;
+        const rangeKey = btn.getAttribute('data-overview-range') || '90';
+        this.applyOverviewRange(rangeKey);
+      });
+    }
+
+    if (this.dom.btnApplyOverviewDates) {
+      this.dom.btnApplyOverviewDates.addEventListener('click', () => this.applyOverviewCustomDates());
+    }
+
+    const onOverviewDateEnter = (e) => {
+      if (e.key === 'Enter') this.applyOverviewCustomDates();
+    };
+    if (this.dom.overviewStartDate) this.dom.overviewStartDate.addEventListener('keydown', onOverviewDateEnter);
+    if (this.dom.overviewEndDate) this.dom.overviewEndDate.addEventListener('keydown', onOverviewDateEnter);
+
+    if (this.dom.overviewGroupPills) {
+      this.dom.overviewGroupPills.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-overview-group]');
+        if (!btn) return;
+        this.dom.overviewGroupPills.querySelectorAll('button[data-overview-group]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        appState.bcra.overviewGroup = btn.getAttribute('data-overview-group') || 'all';
+        this.renderOverviewCards();
+      });
+    }
+
+    if (this.dom.bcraOverviewGrid) {
+      this.dom.bcraOverviewGrid.addEventListener('click', (e) => {
+        const card = e.target.closest('.overview-card[data-id]');
+        if (!card) return;
+        const id = card.getAttribute('data-id');
+        if (!id) return;
+        const v = this._variableById.get(id)
+          || appState.bcra.variables.find(item => String(item.idVariable || item.id || item.codigo) === id)
+          || appState.bcra.overviewItems.find(item => String(item.idVariable) === id);
+        if (v) this.handleVariableSelect(v);
+      });
+
+      // Tooltip ligero interactivo al pasar el mouse sobre el mini-gráfico SVG
+      this.dom.bcraOverviewGrid.addEventListener('mousemove', (e) => {
+        const wrap = e.target.closest('.overview-sparkline-wrap[data-var-id]');
+        if (!wrap) return;
+        const varId = wrap.getAttribute('data-var-id');
+        const entry = this._overviewFilteredMap.get(varId);
+        const hoverEl = wrap.querySelector('.overview-spark-hover');
+        if (!entry || !entry.points || entry.points.length === 0 || !hoverEl) return;
+        const rect = wrap.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+        const idx = Math.min(entry.points.length - 1, Math.round(ratio * (entry.points.length - 1)));
+        const pt = entry.points[idx];
+        hoverEl.textContent = `${formatDate(pt[0])}: ${formatOverviewCardValue(pt[1], entry.format)}`;
+        hoverEl.classList.add('visible');
+      });
+
+      this.dom.bcraOverviewGrid.addEventListener('mouseout', (e) => {
+        const wrap = e.target.closest('.overview-sparkline-wrap[data-var-id]');
+        if (!wrap) return;
+        if (e.relatedTarget && wrap.contains(e.relatedTarget)) return;
+        const hoverEl = wrap.querySelector('.overview-spark-hover');
+        if (hoverEl) hoverEl.classList.remove('visible');
+      });
+    }
+
+    if (this.dom.btnBackToBcraOverview) {
+      this.dom.btnBackToBcraOverview.addEventListener('click', () => this.showOverview());
     }
   },
 
@@ -944,5 +1176,221 @@ export const tabBcra = {
       csvContent += `${d.date};${String(d.value).replace('.', ',')}\n`;
     });
     downloadBlob(csvContent, `bcra_${varId}.csv`, 'text/csv;charset=utf-8;');
+  },
+
+  showOverview() {
+    appState.bcra.selectedVariable = null;
+    if (this.dom.dashboardContent) this.dom.dashboardContent.classList.add('hidden');
+    if (this.dom.welcomeScreen) this.dom.welcomeScreen.classList.remove('hidden');
+    if (this.dom.selectedVariableNameTitle) {
+      this.dom.selectedVariableNameTitle.textContent = 'Estadísticas Monetarias (BCRA)';
+    }
+    if (this.dom.variablesList && typeof this.dom.variablesList.querySelectorAll === 'function') {
+      this.dom.variablesList.querySelectorAll('li.active').forEach(li => li.classList.remove('active'));
+    }
+    if (!appState.bcra.overviewItems || appState.bcra.overviewItems.length === 0) {
+      this.fetchOverview();
+    } else {
+      this.renderOverviewCards();
+    }
+  },
+
+  getOverviewLatestIso() {
+    const items = appState.bcra.overviewItems || [];
+    let latest = '';
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i]?.ultFecha ? String(items[i].ultFecha).slice(0, 10) : '';
+      if (f && f > latest) latest = f;
+    }
+    return latest || getTodayIsoLocal();
+  },
+
+  applyOverviewRange(rangeKey = '90') {
+    appState.bcra.overviewRange = rangeKey;
+    const latestIso = this.getOverviewLatestIso();
+    const bounds = computeOverviewRangeBounds(rangeKey, latestIso);
+    appState.bcra.overviewDateFrom = bounds.startIso;
+    appState.bcra.overviewDateTo = bounds.endIso;
+
+    if (this.dom.overviewQuickRanges && typeof this.dom.overviewQuickRanges.querySelectorAll === 'function') {
+      this.dom.overviewQuickRanges.querySelectorAll('button[data-overview-range]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-overview-range') === rangeKey);
+      });
+    }
+    if (this.dom.overviewStartDate) this.dom.overviewStartDate.value = bounds.startIso;
+    if (this.dom.overviewEndDate) this.dom.overviewEndDate.value = bounds.endIso;
+
+    this.renderOverviewCards();
+  },
+
+  applyOverviewCustomDates() {
+    const startVal = this.dom.overviewStartDate?.value || '';
+    const endVal = this.dom.overviewEndDate?.value || '';
+    if (!startVal || !endVal) {
+      showToast('Seleccioná las fechas Desde y Hasta para filtrar el resumen.', 'warning');
+      return;
+    }
+    if (startVal > endVal) {
+      showToast('La fecha Desde no puede ser posterior a Hasta.', 'warning');
+      return;
+    }
+    appState.bcra.overviewRange = 'custom';
+    appState.bcra.overviewDateFrom = startVal;
+    appState.bcra.overviewDateTo = endVal;
+    if (this.dom.overviewQuickRanges && typeof this.dom.overviewQuickRanges.querySelectorAll === 'function') {
+      this.dom.overviewQuickRanges.querySelectorAll('button[data-overview-range]').forEach((btn) => btn.classList.remove('active'));
+    }
+    this.renderOverviewCards();
+  },
+
+  async fetchOverview({ forceRefresh = false } = {}) {
+    if (!this.dom.bcraOverviewGrid) return;
+    const cached = !forceRefresh ? clientCache.get('bcra_overview_resumen') : null;
+    if (cached && Array.isArray(cached) && cached.length > 0) {
+      appState.bcra.overviewItems = cached;
+      this.applyOverviewRange(appState.bcra.overviewRange || '90');
+      return;
+    }
+
+    try {
+      const items = await fetchBcraResumen({ forceRefresh });
+      if (Array.isArray(items) && items.length > 0) {
+        appState.bcra.overviewItems = items;
+        clientCache.set('bcra_overview_resumen', items, 15 * 60 * 1000);
+        if (!appState.bcra.selectedVariable && appState.activeTab === 'bcra') {
+          this.applyOverviewRange(appState.bcra.overviewRange || '90');
+        }
+      } else if (!appState.bcra.selectedVariable && appState.activeTab === 'bcra') {
+        this.renderOverviewCards();
+      }
+    } catch (_) {
+      // Silencioso para no contaminar consola si el entorno simula error de catálogo
+      this.renderOverviewCards();
+    }
+  },
+
+  renderOverviewCards() {
+    const grid = this.dom.bcraOverviewGrid;
+    if (!grid) return;
+
+    const allItems = appState.bcra.overviewItems || [];
+    const activeGroup = appState.bcra.overviewGroup || 'all';
+    const rangeKey = appState.bcra.overviewRange || '90';
+    const startIso = appState.bcra.overviewDateFrom || '';
+    const endIso = appState.bcra.overviewDateTo || '';
+
+    if (this.dom.bcraOverviewRangeBadge) {
+      if (rangeKey === 'custom' && startIso && endIso) {
+        this.dom.bcraOverviewRangeBadge.textContent = `Período: ${formatDate(startIso)} – ${formatDate(endIso)}`;
+      } else {
+        this.dom.bcraOverviewRangeBadge.textContent = `Período: ${OVERVIEW_RANGE_LABELS[rangeKey] || 'Últimos 3 meses (3M)'}`;
+      }
+    }
+
+    const items = activeGroup === 'all'
+      ? allItems
+      : allItems.filter((it) => it.group === activeGroup);
+
+    if (this.dom.bcraOverviewSubtitle && allItems.length > 0) {
+      this.dom.bcraOverviewSubtitle.textContent = `${items.length} indicadores oficiales del BCRA visibles • Hacé clic en cualquier tarjeta para abrir el gráfico completo y su tabla.`;
+    }
+
+    grid.innerHTML = '';
+    this._overviewFilteredMap.clear();
+
+    if (items.length === 0) {
+      grid.innerHTML = '<div class="overview-empty-state">No hay indicadores disponibles para mostrar en este momento. Seleccioná una variable desde el catálogo izquierdo.</div>';
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    items.forEach((item, index) => {
+      const series = Array.isArray(item.series) ? item.series : [];
+      const filtered = filterOverviewSeries(series, startIso, endIso);
+      const activePts = filtered.length > 0 ? filtered : series.slice(-2);
+
+      const firstPt = activePts.length > 0 ? activePts[0] : null;
+      const lastPt = activePts.length > 0 ? activePts[activePts.length - 1] : null;
+      const displayVal = lastPt ? lastPt[1] : item.ultValor;
+      const displayDate = lastPt ? lastPt[0] : item.ultFecha;
+
+      let deltaText = '0,00%';
+      let deltaClass = 'delta-flat';
+      if (firstPt && lastPt && activePts.length >= 2) {
+        const diff = lastPt[1] - firstPt[1];
+        if (item.format === 'pct') {
+          if (Math.abs(diff) >= 0.005) {
+            deltaText = `${diff > 0 ? '+' : ''}${diff.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} p.p.`;
+            deltaClass = diff > 0 ? 'delta-up' : 'delta-down';
+          } else {
+            deltaText = '0,00 p.p.';
+          }
+        } else if (firstPt[1] !== 0) {
+          const pct = (diff / Math.abs(firstPt[1])) * 100;
+          if (Math.abs(pct) >= 0.005) {
+            deltaText = `${pct > 0 ? '+' : ''}${pct.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+            deltaClass = pct > 0 ? 'delta-up' : 'delta-down';
+          }
+        }
+      }
+
+      let minVal = null;
+      let maxVal = null;
+      for (let i = 0; i < activePts.length; i++) {
+        const v = activePts[i][1];
+        if (minVal === null || v < minVal) minVal = v;
+        if (maxVal === null || v > maxVal) maxVal = v;
+      }
+
+      const accentKey = OVERVIEW_ACCENT_HEX[item.accent] ? item.accent : 'sky';
+      const accentHex = OVERVIEW_ACCENT_HEX[accentKey];
+      const varIdStr = String(item.idVariable);
+      this._overviewFilteredMap.set(varIdStr, { points: activePts, format: item.format });
+
+      const sparkSvg = buildSparklineSvg(activePts, { id: varIdStr, color: accentHex });
+      const formattedVal = formatOverviewCardValue(displayVal, item.format);
+      const minMaxText = (minVal !== null && maxVal !== null)
+        ? `Mín ${formatOverviewCardValue(minVal, item.format)} • Máx ${formatOverviewCardValue(maxVal, item.format)}`
+        : 'Sin serie en el rango';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'overview-card';
+      btn.setAttribute('data-id', varIdStr);
+      btn.setAttribute('data-accent', accentKey);
+      btn.setAttribute('aria-label', `${item.title}: ${formattedVal} (${deltaText}). Abrir análisis detallado.`);
+      btn.style.animationDelay = `${Math.min(index * 32, 420)}ms`;
+
+      btn.innerHTML = `
+        <div class="overview-card-top">
+          <div class="overview-card-id-group">
+            <span class="overview-card-icon" aria-hidden="true">
+              <i class="fa-solid ${escapeHtml(item.icon || 'fa-chart-line')}"></i>
+            </span>
+            <div>
+              <span class="overview-card-title">${escapeHtml(item.title)}</span>
+              <span class="overview-card-date">${displayDate ? `Al ${escapeHtml(formatDate(displayDate))}` : 'BCRA'}</span>
+            </div>
+          </div>
+          <span class="overview-delta-pill ${deltaClass}">${escapeHtml(deltaText)}</span>
+        </div>
+        <div class="overview-card-value-row">
+          <strong class="overview-card-value">${escapeHtml(formattedVal)}</strong>
+          <span class="overview-card-unit">${escapeHtml(item.unit || '')}</span>
+        </div>
+        <div class="overview-sparkline-wrap" data-var-id="${escapeHtml(varIdStr)}">
+          ${sparkSvg}
+          <span class="overview-spark-hover" aria-hidden="true"></span>
+        </div>
+        <div class="overview-card-footer">
+          <span>${escapeHtml(minMaxText)}</span>
+          <span class="overview-card-cta">Ver detalle <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
+        </div>
+      `;
+
+      fragment.appendChild(btn);
+    });
+
+    grid.appendChild(fragment);
   }
 };

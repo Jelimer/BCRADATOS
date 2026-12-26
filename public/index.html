@@ -158,13 +158,76 @@
         <!-- PESTAÑA A: BANCO CENTRAL (BCRA)            -->
         <!-- ========================================== -->
         <div id="viewBcra" class="view-panel active">
-          <!-- Estado inicial: ninguna variable seleccionada -->
+          <!-- Estado inicial: Resumen General de Indicadores Monetarios -->
           <div class="welcome-screen" id="welcomeScreen">
-            <div class="welcome-card">
-              <i class="fa-solid fa-chart-pie welcome-icon animate-pulse" aria-hidden="true"></i>
-              <h3>Bienvenido al Panel del BCRA</h3>
-              <p>Selecciona una de las variables monetarias del panel izquierdo para explorar sus datos históricos, ver gráficos dinámicos y descargar la información.</p>
-              <button type="button" class="btn btn-primary" id="startBtn">Explorar catálogo</button>
+            <section class="bcra-overview-hero" aria-label="Resumen general de indicadores monetarios del BCRA">
+              <div class="bcra-overview-header">
+                <div class="bcra-overview-title-block">
+                  <div class="bcra-overview-title-row">
+                    <span class="bcra-overview-icon-badge" aria-hidden="true">
+                      <i class="fa-solid fa-building-columns"></i>
+                    </span>
+                    <div>
+                      <h3 class="bcra-overview-heading">Resumen Monetario General</h3>
+                      <p class="bcra-overview-subtitle" id="bcraOverviewSubtitle">Principales indicadores oficiales del BCRA de un vistazo • Hacé clic en cualquier tarjeta para abrir el análisis detallado.</p>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Controles arriba a la derecha: botones rápidos (1M..YtD..Todo) + fechas -->
+                <div class="bcra-overview-controls" id="bcraOverviewControls">
+                  <div class="quick-ranges bcra-overview-ranges" id="overviewQuickRanges" role="group" aria-label="Período del resumen monetario">
+                    <button type="button" class="range-btn" data-overview-range="30" title="Último mes">1M</button>
+                    <button type="button" class="range-btn active" data-overview-range="90" title="Últimos 3 meses">3M</button>
+                    <button type="button" class="range-btn" data-overview-range="180" title="Últimos 6 meses">6M</button>
+                    <button type="button" class="range-btn" data-overview-range="270" title="Últimos 9 meses">9M</button>
+                    <button type="button" class="range-btn" data-overview-range="ytd" title="Acumulado en lo que va del año">YtD</button>
+                    <button type="button" class="range-btn" data-overview-range="365" title="Último año">1A</button>
+                    <button type="button" class="range-btn" data-overview-range="all" title="Todo el histórico disponible">Todo</button>
+                  </div>
+                  <div class="bcra-overview-dates">
+                    <label class="bcra-ov-date-field">
+                      <span>Desde</span>
+                      <input type="date" id="overviewStartDate" aria-label="Fecha desde del resumen monetario">
+                    </label>
+                    <label class="bcra-ov-date-field">
+                      <span>Hasta</span>
+                      <input type="date" id="overviewEndDate" aria-label="Fecha hasta del resumen monetario">
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm btn-icon" id="btnApplyOverviewDates" title="Aplicar rango de fechas" aria-label="Aplicar rango de fechas al resumen">
+                      <i class="fa-solid fa-check" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="bcra-overview-toolbar">
+                <div class="quick-ranges bcra-overview-groups" id="overviewGroupPills" role="group" aria-label="Filtrar tarjetas por grupo temático">
+                  <button type="button" class="range-btn active" data-overview-group="all">Todos</button>
+                  <button type="button" class="range-btn" data-overview-group="cambiario">Cambiario y Reservas</button>
+                  <button type="button" class="range-btn" data-overview-group="precios">Precios e Índices</button>
+                  <button type="button" class="range-btn" data-overview-group="tasas">Tasas</button>
+                  <button type="button" class="range-btn" data-overview-group="monetarios">Agregados Monetarios</button>
+                </div>
+                <div class="bcra-overview-toolbar-right">
+                  <span class="bcra-overview-period-pill" id="bcraOverviewRangeBadge">Período: Últimos 3 meses</span>
+                  <button type="button" class="btn btn-primary btn-sm bcra-overview-catalog-btn" id="startBtn">
+                    <i class="fa-solid fa-list-ul" aria-hidden="true"></i> Explorar catálogo
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Grilla de Tarjetas con Mini-Gráficos Sparkline -->
+            <div class="bcra-overview-grid" id="bcraOverviewGrid" aria-live="polite">
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
             </div>
           </div>
           
@@ -176,6 +239,11 @@
           
           <!-- Panel de Datos Activo -->
           <div class="dashboard-grid hidden" id="dashboardContent">
+            <div class="bcra-detail-topbar">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnBackToBcraOverview">
+                <i class="fa-solid fa-table-cells-large" aria-hidden="true"></i> Volver al Resumen General
+              </button>
+            </div>
             
             <!-- Fila 1: Tarjetas de Métricas Rápidas (KPIs) -->
             <div class="kpi-row">

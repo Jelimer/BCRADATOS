@@ -82,6 +82,12 @@ export async function fetchBcraCatalog() {
   return Array.isArray(data) ? data : (data.results || data.data || []);
 }
 
+export async function fetchBcraResumen({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/monetarias/resumen', forceRefresh), { timeout: 25000 });
+  const data = await parseJsonResponse(res, 'Error al obtener resumen monetario del BCRA');
+  return Array.isArray(data?.results) ? data.results : [];
+}
+
 export async function fetchBcraMethodology() {
   const res = await fetchWithTimeout('/api/metodologia', { timeout: 22000 });
   const data = await parseJsonResponse(res, 'Error al obtener metodología técnica del BCRA');

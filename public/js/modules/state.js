@@ -137,6 +137,11 @@ export const appState = {
     kpiPeriodDays: 30,
     listDisplayLimit: 150,
     selectedCategory: '',
+    overviewItems: [],
+    overviewRange: '90', // '30', '90', '180', '270', 'ytd', '365', 'all', 'custom'
+    overviewDateFrom: '',
+    overviewDateTo: '',
+    overviewGroup: 'all',
     favorites: typeof localStorage !== 'undefined' ? JSON.parse(localStorage.getItem('favorites') || '[]') : []
   },
 
