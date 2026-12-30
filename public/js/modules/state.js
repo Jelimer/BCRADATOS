@@ -215,12 +215,16 @@ export const appState = {
     simCommission: 0,
     simDatePreset: 'all', // 'all' | '180' | '365' | '730' | '1095' | 'custom'
     simDateFrom: '',
-    simDateTo: ''
+    simDateTo: '',
+    riesgoPaisHist: null,
+    riesgoPaisHistAll: null,
+    riesgoPaisRange: '1A', // '3M' | '6M' | '1A' | 'Todo'
+    riesgoPaisChart: null
   },
 
   // Módulo COMPARADOR BANCARIO
   comparador: {
-    activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios'
+    activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios', 'cauciones'
     plazosFijos: [],
     plazosFijosPrecancelables: [],
     plazosFijosReferencias: null,
@@ -240,7 +244,11 @@ export const appState = {
     prestamos: [],
     prendarios: [],
     cuentasRemuneradas: [],
+    cuentasRemuneradasMoneda: 'ARS',
+    cuentasRemuneradasByMoneda: {},
+    billeterasChart: null,
     hipotecarios: [],
+    hipotecariosChart: null,
     hipoResumen: null,
     hipoDataSource: 'default_fallback',
     hipoFechaDDJJ: null,
@@ -248,6 +256,13 @@ export const appState = {
     hipoDestinoFilter: 'todos',
     valorUva: 2196.12,
     uvaSource: 'default_fallback',
+    cauciones: {
+      ars: [],
+      usd: [],
+      resumen: null
+    },
+    caucionesMoneda: 'ARS',
+    caucionesChart: null,
     sortState: {}
   },
 

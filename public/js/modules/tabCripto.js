@@ -8,6 +8,7 @@
 import { fetchCriptoYaDolar, fetchUsdtArsFallback, fetchFinanzasRendimientos } from './api.js';
 import { clientCache, appState } from './state.js';
 import { formatValue, escapeHtml } from './utils.js';
+import { registerChart, unregisterChart } from './charts.js';
 import { showToast } from './ui.js';
 
 export const tabCripto = {
@@ -107,31 +108,53 @@ export const tabCripto = {
   },
 
   /**
-   * Carga y renderiza la tabla de Billeteras Virtuales y Cuentas Remuneradas en el Comparador.
+   * Carga y renderiza la tabla y el gráfico comparativo de Billeteras Virtuales y Cuentas Remuneradas.
+   * Mantiene caché y estado aislados por moneda (`ARS`, `USDT`, `USD`).
    */
-  async loadRendimientos(filterQuery = '') {
+  async loadRendimientos(filterQuery = '', moneda = null, { forceRefresh = false } = {}) {
     const tbody = document.getElementById('cuentasRemuneradasTableBody');
     if (!tbody) return;
 
+    const activeMoneda = String(moneda || appState.comparador.cuentasRemuneradasMoneda || 'ARS').toUpperCase();
+    appState.comparador.cuentasRemuneradasMoneda = activeMoneda;
+
+    if (!appState.comparador.cuentasRemuneradasByMoneda || typeof appState.comparador.cuentasRemuneradasByMoneda !== 'object') {
+      appState.comparador.cuentasRemuneradasByMoneda = {};
+    }
+
+    const cacheKey = `finanzas_rendimientos_${activeMoneda}`;
+
     try {
-      let rendimientos = appState.comparador.cuentasRemuneradas;
+      let rendimientos = !forceRefresh ? appState.comparador.cuentasRemuneradasByMoneda[activeMoneda] : null;
 
       if (!rendimientos || rendimientos.length === 0) {
-        const cached = clientCache.get('finanzas_rendimientos_ars');
+        const cached = !forceRefresh ? clientCache.get(cacheKey) : null;
         if (cached && cached.length > 0) {
           rendimientos = cached;
         } else {
-          const res = await fetchFinanzasRendimientos('ARS');
+          const res = await fetchFinanzasRendimientos(activeMoneda, { forceRefresh });
           rendimientos = Array.isArray(res) ? res : (res.results || []);
-          clientCache.set('finanzas_rendimientos_ars', rendimientos, 10 * 60 * 1000); // 10 min TTL
+          if (rendimientos.length > 0) {
+            clientCache.set(cacheKey, rendimientos, 10 * 60 * 1000); // 10 min TTL
+          }
         }
-        appState.comparador.cuentasRemuneradas = rendimientos;
+        appState.comparador.cuentasRemuneradasByMoneda[activeMoneda] = rendimientos;
+      }
+
+      appState.comparador.cuentasRemuneradas = rendimientos;
+
+      // Sincronizar botones de moneda en el DOM si existen
+      const btnWrap = document.getElementById('billeterasMonedaBtns');
+      if (btnWrap && typeof btnWrap.querySelectorAll === 'function') {
+        btnWrap.querySelectorAll('button[data-moneda]').forEach((btn) => {
+          btn.classList.toggle('active', btn.getAttribute('data-moneda') === activeMoneda);
+        });
       }
 
       // Filtrar por término de búsqueda si existe
-      const term = filterQuery.toLowerCase().trim();
+      const term = String(filterQuery || '').toLowerCase().trim();
       let filtered = term
-        ? rendimientos.filter(item => 
+        ? rendimientos.filter(item =>
             (item.nombre && item.nombre.toLowerCase().includes(term)) ||
             (item.entidad && item.entidad.toLowerCase().includes(term))
           )
@@ -159,21 +182,24 @@ export const tabCripto = {
         });
       }
 
+      this.renderBilleterasChart(filtered, activeMoneda);
+
       tbody.innerHTML = '';
 
       if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron entidades o billeteras disponibles en este momento.</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron entidades o billeteras disponibles en ${escapeHtml(activeMoneda)} en este momento.</td></tr>`;
         return;
       }
 
+      const ccyPrefix = (activeMoneda === 'USD' || activeMoneda === 'USDT') ? 'US$' : '$';
       const fragment = document.createDocumentFragment();
       filtered.forEach(item => {
         const tr = document.createElement('tr');
         const apy = Number(item.apy || 0);
         const mensual = Number(item.rendimientoMensual || (apy / 12).toFixed(2));
-        const tope = item.topeBonificado 
-          ? `Hasta $${formatValue(item.topeBonificado)}` 
-          : 'Sin tope informado';
+        const tope = item.topeBonificado
+          ? `Hasta ${ccyPrefix}${formatValue(item.topeBonificado)}`
+          : (item.instrumento ? String(item.instrumento) : 'Sin tope informado');
         const nombreSafe = escapeHtml(item.nombre || item.entidad || 'Fintech');
         const topeSafe = escapeHtml(tope);
 
@@ -185,10 +211,10 @@ export const tabCripto = {
             </div>
           </td>
           <td class="text-right font-bold text-success">
-            ${apy.toFixed(2)}%
+            ${apy.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
           </td>
           <td class="text-right font-medium">
-            ${mensual.toFixed(2)}%
+            ${mensual.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
           </td>
           <td class="text-right text-muted cell-sm">
             ${topeSafe}
@@ -202,5 +228,102 @@ export const tabCripto = {
       tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-4">Error al sincronizar rendimientos de billeteras virtuales.</td></tr>';
       showToast('Error al obtener rendimientos de billeteras fintech.', 'warning');
     }
+  },
+
+  renderBilleterasChart(items = [], moneda = 'ARS') {
+    const canvas = document.getElementById('billeterasChart');
+    const card = document.getElementById('billeterasChartCard');
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    const topItems = [...(items || [])]
+      .filter((it) => Number(it.apy) > 0)
+      .sort((a, b) => Number(b.apy || 0) - Number(a.apy || 0))
+      .slice(0, 14);
+
+    if (topItems.length === 0) {
+      if (card) card.classList.add('hidden');
+      if (appState.comparador.billeterasChart) {
+        unregisterChart(appState.comparador.billeterasChart);
+        appState.comparador.billeterasChart = null;
+      }
+      return;
+    }
+
+    if (card) card.classList.remove('hidden');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const isDark = Boolean(document.body?.classList?.contains('dark-theme'));
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+    const barBg = isDark ? 'rgba(0, 240, 255, 0.65)' : 'rgba(2, 132, 199, 0.72)';
+    const barBorder = isDark ? '#00f0ff' : '#0284c7';
+
+    const labels = topItems.map((it) => it.nombre || it.entidad || 'Fintech');
+    const dataVals = topItems.map((it) => Number(Number(it.apy || 0).toFixed(2)));
+    const dsLabel = `TNA / TEA ${moneda} (%)`;
+
+    if (appState.comparador.billeterasChart) {
+      appState.comparador.billeterasChart.data.labels = labels;
+      const ds = appState.comparador.billeterasChart.data.datasets[0];
+      ds.label = dsLabel;
+      ds.data = dataVals;
+      ds.backgroundColor = barBg;
+      ds.borderColor = barBorder;
+      appState.comparador.billeterasChart.options.scales.x.ticks.color = textColor;
+      appState.comparador.billeterasChart.options.scales.x.grid.color = gridColor;
+      appState.comparador.billeterasChart.options.scales.y.ticks.color = textColor;
+      appState.comparador.billeterasChart.update('none');
+      return;
+    }
+
+    appState.comparador.billeterasChart = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [{
+          label: dsLabel,
+          data: dataVals,
+          backgroundColor: barBg,
+          borderColor: barBorder,
+          borderWidth: 1.5,
+          borderRadius: 6
+        }]
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: true, labels: { color: textColor, font: { family: 'Inter', size: 11 } } },
+          tooltip: {
+            backgroundColor: isDark ? '#0f172a' : '#ffffff',
+            titleColor: isDark ? '#f8fafc' : '#0f172a',
+            bodyColor: isDark ? '#94a3b8' : '#64748b',
+            borderColor: gridColor,
+            borderWidth: 1,
+            callbacks: {
+              label: (item) => ` ${item.dataset.label}: ${Number(item.raw).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { size: 11 },
+              callback: (v) => `${Number(v).toLocaleString('es-AR', { maximumFractionDigits: 1 })}%`
+            }
+          },
+          y: {
+            grid: { display: false },
+            ticks: { color: textColor, font: { size: 11 } }
+          }
+        }
+      }
+    });
+    registerChart(appState.comparador.billeterasChart);
   }
 };

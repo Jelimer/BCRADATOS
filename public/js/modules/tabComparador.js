@@ -17,11 +17,12 @@ import {
   fetchTarjetasCredito,
   fetchPrestamosPrendarios,
   fetchCajasAhorro,
+  fetchCauciones,
   fetchMercadoLive,
   fetchCotizacionesLive
 } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatDate, debounce, downloadBlob, escapeHtml, sanitizeUrl, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, sanitizeUrl, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 import { maxMinLabelPlugin, registerChart, unregisterChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { tabCripto } from './tabCripto.js';
@@ -85,8 +86,28 @@ export const tabComparador = {
   _lastSimKey: null,
   _tarjetasDisplayLimit: 100,
   _prendariosDisplayLimit: 100,
-  activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios'
+  activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios', 'cauciones'
   hipoFilter: 'todos',
+
+  _hasSubTabData(tab) {
+    if (tab === 'plazosFijos') return Array.isArray(appState.comparador.plazosFijos) && appState.comparador.plazosFijos.length > 0;
+    if (tab === 'comisiones') return Array.isArray(appState.comparador.comisiones) && appState.comparador.comisiones.length > 0;
+    if (tab === 'prestamos') return Array.isArray(appState.comparador.prestamos) && appState.comparador.prestamos.length > 0;
+    if (tab === 'hipotecarios') return Array.isArray(appState.comparador.hipotecarios) && appState.comparador.hipotecarios.length > 0;
+    if (tab === 'cajasAhorro') return Array.isArray(appState.comparador.cajasAhorro) && appState.comparador.cajasAhorro.length > 0;
+    if (tab === 'tarjetas') return Array.isArray(appState.comparador.tarjetas) && appState.comparador.tarjetas.length > 0;
+    if (tab === 'prendarios') return Array.isArray(appState.comparador.prendarios) && appState.comparador.prendarios.length > 0;
+    if (tab === 'cuentasRemuneradas') {
+      const m = appState.comparador.cuentasRemuneradasMoneda || 'ARS';
+      const byM = appState.comparador.cuentasRemuneradasByMoneda?.[m];
+      return (Array.isArray(byM) && byM.length > 0) || (m === 'ARS' && Array.isArray(appState.comparador.cuentasRemuneradas) && appState.comparador.cuentasRemuneradas.length > 0);
+    }
+    if (tab === 'cauciones') {
+      const c = appState.comparador.cauciones;
+      return Boolean(c && ((Array.isArray(c.ars) && c.ars.length > 0) || (Array.isArray(c.usd) && c.usd.length > 0)));
+    }
+    return false;
+  },
 
   async init(initialSubTab = null) {
     if (initialSubTab) {
@@ -96,24 +117,35 @@ export const tabComparador = {
 
     if (this.initialized) {
       this.applySubTabUI(this.activeTab);
-      if (this.activeTab === 'hipotecarios') {
+      if (!this._hasSubTabData(this.activeTab)) {
+        await this.ensureSubTabData(this.activeTab);
+      } else if (this.activeTab === 'hipotecarios') {
         this.updateUvaLabel();
         this.updateHipotecariosKpis();
         this.recalculateSimulator({ skipTable: true });
         this.renderHipotecarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
       } else {
         this.render();
-        if (this.activeTab === 'plazosFijos' && typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => {
-            if (appState.comparador.pfChart) appState.comparador.pfChart.resize();
-          });
+        if (this.activeTab === 'plazosFijos') {
+          if (!appState.comparador.plazosFijosHistorico?.diario?.length) {
+            this.ensurePlazosFijosHistorico({ forceRefresh: false });
+          }
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              if (appState.comparador.pfChart) appState.comparador.pfChart.resize();
+            });
+          }
         }
       }
       return;
     }
     if (this._initPromise) {
       this.applySubTabUI(this.activeTab);
-      return this._initPromise;
+      await this._initPromise;
+      if (!this._hasSubTabData(this.activeTab)) {
+        await this.ensureSubTabData(this.activeTab);
+      }
+      return;
     }
 
     this._initPromise = (async () => {
@@ -126,6 +158,7 @@ export const tabComparador = {
         const btnCajas = document.getElementById('btnShowCajasAhorro');
         const btnTarj = document.getElementById('btnShowTarjetas');
         const btnPrend = document.getElementById('btnShowPrendarios');
+        const btnCauciones = document.getElementById('btnShowCauciones');
 
         if (btnPf) btnPf.addEventListener('click', () => this.switchSubTab('plazosFijos'));
         if (btnCom) btnCom.addEventListener('click', () => this.switchSubTab('comisiones'));
@@ -135,6 +168,7 @@ export const tabComparador = {
         if (btnCajas) btnCajas.addEventListener('click', () => this.switchSubTab('cajasAhorro'));
         if (btnTarj) btnTarj.addEventListener('click', () => this.switchSubTab('tarjetas'));
         if (btnPrend) btnPrend.addEventListener('click', () => this.switchSubTab('prendarios'));
+        if (btnCauciones) btnCauciones.addEventListener('click', () => this.switchSubTab('cauciones'));
 
         const searchInput = document.getElementById('bankSearchInput');
         const clearSearchBtn = document.getElementById('clearBankSearchBtn');
@@ -260,6 +294,56 @@ export const tabComparador = {
         if (btnPfTrad) btnPfTrad.addEventListener('click', () => this.switchPfTableMode('tradicional'));
         if (btnPfUva) btnPfUva.addEventListener('click', () => this.switchPfTableMode('uva'));
 
+        // Billeteras & Cuentas Remuneradas: selector de moneda y descarga PNG
+        const billeterasMonedaBtns = document.getElementById('billeterasMonedaBtns');
+        if (billeterasMonedaBtns) {
+          billeterasMonedaBtns.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-moneda]');
+            if (!btn) return;
+            const moneda = btn.getAttribute('data-moneda') || 'ARS';
+            const filterText = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
+            tabCripto.loadRendimientos(filterText, moneda);
+          });
+        }
+        const btnDownloadBilleteras = document.getElementById('btnDownloadBilleterasChart');
+        if (btnDownloadBilleteras) {
+          btnDownloadBilleteras.addEventListener('click', () => {
+            downloadChartPNG(appState.comparador.billeterasChart, `billeteras_${appState.comparador.cuentasRemuneradasMoneda || 'ARS'}.png`);
+          });
+        }
+
+        // Hipotecarios: descarga PNG del gráfico comparativo Top 12
+        const btnDownloadHipo = document.getElementById('btnDownloadHipotecariosChart');
+        if (btnDownloadHipo) {
+          btnDownloadHipo.addEventListener('click', () => {
+            downloadChartPNG(appState.comparador.hipotecariosChart, 'hipotecarios_uva_top12.png');
+          });
+        }
+
+        // Cauciones: selector ARS/USD, CSV y descarga PNG
+        const caucionesMonedaBtns = document.getElementById('caucionesMonedaBtns');
+        if (caucionesMonedaBtns) {
+          caucionesMonedaBtns.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-caucion-moneda]');
+            if (!btn) return;
+            appState.comparador.caucionesMoneda = btn.getAttribute('data-caucion-moneda') || 'ARS';
+            caucionesMonedaBtns.querySelectorAll('button[data-caucion-moneda]').forEach((b) => {
+              b.classList.toggle('active', b === btn);
+            });
+            this.renderCauciones(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
+          });
+        }
+        const btnDownloadCauciones = document.getElementById('btnDownloadCaucionesChart');
+        if (btnDownloadCauciones) {
+          btnDownloadCauciones.addEventListener('click', () => {
+            downloadChartPNG(appState.comparador.caucionesChart, `cauciones_${appState.comparador.caucionesMoneda || 'ARS'}.png`);
+          });
+        }
+        const btnExportCaucionesCsv = document.getElementById('exportCaucionesCsvBtn');
+        if (btnExportCaucionesCsv) {
+          btnExportCaucionesCsv.addEventListener('click', () => this.exportCaucionesCsv());
+        }
+
         // Delegación única para botones "Requisitos" en tabla hipotecaria
         const hipoTbody = document.getElementById('hipotecariosTableBody');
         if (hipoTbody) {
@@ -281,7 +365,8 @@ export const tabComparador = {
           { tableId: 'prestamosTable', tabKey: 'prestamos', defaultKey: 'tna', defaultDir: 'asc' },
           { tableId: 'prendariosTable', tabKey: 'prendarios', defaultKey: 'tna', defaultDir: 'asc' },
           { tableId: 'cuentasRemuneradasTable', tabKey: 'cuentasRemuneradas', defaultKey: 'apy', defaultDir: 'desc' },
-          { tableId: 'hipotecariosTable', tabKey: 'hipotecarios', defaultKey: 'tnaClientes', defaultDir: 'asc' }
+          { tableId: 'hipotecariosTable', tabKey: 'hipotecarios', defaultKey: 'tnaClientes', defaultDir: 'asc' },
+          { tableId: 'caucionesTable', tabKey: 'cauciones', defaultKey: 'plazo', defaultDir: 'asc' }
         ];
 
         tableSortConfigs.forEach(({ tableId, tabKey, defaultKey, defaultDir }) => {
@@ -337,24 +422,31 @@ export const tabComparador = {
 
   async forceRefresh() {
     clientCache.delete('transparencia_comparador');
+    clientCache.delete('transparencia_plazos_fijos');
     clientCache.delete('plazos_fijos_historico');
+    clientCache.delete('transparencia_comisiones');
+    clientCache.delete('transparencia_prestamos');
+    clientCache.delete('transparencia_hipotecarios');
     clientCache.delete('transparencia_tarjetas');
     clientCache.delete('transparencia_prendarios');
     clientCache.delete('transparencia_cajas_ahorro');
+    clientCache.delete('finanzas_cauciones');
+    const activeMoneda = appState.comparador.cuentasRemuneradasMoneda || 'ARS';
+    clientCache.delete(`finanzas_rendimientos_${activeMoneda}`);
+    if (appState.comparador.cuentasRemuneradasByMoneda) {
+      delete appState.comparador.cuentasRemuneradasByMoneda[activeMoneda];
+    }
     this._lastHipoRenderKey = null;
     this._lastHipoKpisKey = null;
     this._lastSimKey = null;
     this._lastUvaLabelKey = null;
     await this.fetchData({ forceRefresh: true });
-    if (this.activeTab === 'tarjetas' || this.activeTab === 'prendarios' || this.activeTab === 'cajasAhorro') {
-      await this.ensureSubTabData(this.activeTab, { forceRefresh: true });
-    }
     this.recalculateSimulator({ skipTable: true });
     showToast('Datos del comparador y tasas actualizados.', 'success');
   },
 
   applySubTabUI(tab) {
-    const tabs = ['plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios'];
+    const tabs = ['plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios', 'cauciones'];
     const tabBtns = {
       plazosFijos: document.getElementById('btnShowPlazosFijos'),
       comisiones: document.getElementById('btnShowComisiones'),
@@ -363,7 +455,8 @@ export const tabComparador = {
       prestamos: document.getElementById('btnShowPrestamos'),
       prendarios: document.getElementById('btnShowPrendarios'),
       cuentasRemuneradas: document.getElementById('btnShowCuentasRemuneradas'),
-      hipotecarios: document.getElementById('btnShowHipotecarios')
+      hipotecarios: document.getElementById('btnShowHipotecarios'),
+      cauciones: document.getElementById('btnShowCauciones')
     };
 
     tabs.forEach(t => {
@@ -383,15 +476,226 @@ export const tabComparador = {
     this.activeTab = tab;
     appState.comparador.activeTab = tab;
     this.applySubTabUI(tab);
-    if (tab === 'cajasAhorro' || tab === 'tarjetas' || tab === 'prendarios') {
-      this.ensureSubTabData(tab);
-      return;
+    if (!this._hasSubTabData(tab) || tab === 'cuentasRemuneradas') {
+      return this.ensureSubTabData(tab);
+    }
+    if (tab === 'plazosFijos' && !appState.comparador.plazosFijosHistorico?.diario?.length) {
+      this.ensurePlazosFijosHistorico({ forceRefresh: false });
     }
     this.render();
+    return Promise.resolve();
   },
 
   async ensureSubTabData(tab, { forceRefresh = false } = {}) {
     const filterText = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
+
+    if (tab === 'plazosFijos') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_plazos_fijos') : null;
+      if (cached && Array.isArray(cached.plazosFijos) && cached.plazosFijos.length > 0) {
+        appState.comparador.plazosFijos = cached.plazosFijos;
+        appState.comparador.plazosFijosPrecancelables = cached.plazosFijosPrecancelables || [];
+        appState.comparador.plazosFijosReferencias = cached.plazosFijosReferencias || null;
+        appState.comparador.plazosFijosSource = cached.plazosFijosSource || 'argentinadatos';
+      } else {
+        let usedContingency = false;
+        const [pfPanelRes] = await Promise.allSettled([
+          fetchPlazosFijosPanel({ forceRefresh })
+        ]);
+        if (pfPanelRes.status === 'fulfilled' && Array.isArray(pfPanelRes.value?.tradicionales) && pfPanelRes.value.tradicionales.length > 0) {
+          appState.comparador.plazosFijos = pfPanelRes.value.tradicionales;
+          appState.comparador.plazosFijosPrecancelables = pfPanelRes.value.precancelablesUva || [];
+          appState.comparador.plazosFijosReferencias = pfPanelRes.value.referencias || null;
+          appState.comparador.plazosFijosSource = pfPanelRes.value.source || 'argentinadatos';
+        } else {
+          try {
+            const legacyPf = await fetchPlazosFijos({ forceRefresh });
+            const rawList = legacyPf?.results || legacyPf?.data || legacyPf;
+            if (Array.isArray(rawList) && rawList.length > 0) {
+              appState.comparador.plazosFijos = rawList;
+              appState.comparador.plazosFijosSource = 'bcra_legacy';
+            } else {
+              usedContingency = true;
+              appState.comparador.plazosFijos = this.getMockPlazosFijos();
+            }
+          } catch (err) {
+            console.warn('Usando contingencia para plazos fijos del comparador:', err?.message);
+            usedContingency = true;
+            appState.comparador.plazosFijos = this.getMockPlazosFijos();
+          }
+        }
+        clientCache.set('transparencia_plazos_fijos', {
+          plazosFijos: appState.comparador.plazosFijos,
+          plazosFijosPrecancelables: appState.comparador.plazosFijosPrecancelables,
+          plazosFijosReferencias: appState.comparador.plazosFijosReferencias,
+          plazosFijosSource: appState.comparador.plazosFijosSource
+        }, 5 * 60 * 1000);
+        if (usedContingency && !this._contingencyToastShown) {
+          this._contingencyToastShown = true;
+          showToast('Algunas tasas muestran valores de referencia por contingencia del BCRA.', 'warning');
+        }
+      }
+      await this.ensurePlazosFijosHistorico({ forceRefresh });
+      if (this.activeTab === 'plazosFijos') this.renderPlazosFijos(filterText);
+      return;
+    }
+
+    if (tab === 'comisiones') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_comisiones') : null;
+      if (Array.isArray(cached) && cached.length > 0) {
+        appState.comparador.comisiones = cached;
+      } else {
+        const tbody = document.getElementById('comisionesTableBody');
+        if (tbody && appState.comparador.comisiones.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">Cargando comisiones del BCRA...</td></tr>';
+        }
+        try {
+          const comRes = await fetchComisiones({ forceRefresh });
+          const rawList = comRes?.results || comRes?.data || comRes;
+          appState.comparador.comisiones = (Array.isArray(rawList) && rawList.length > 0)
+            ? rawList
+            : this.getMockComisiones();
+        } catch (err) {
+          console.warn('Usando contingencia para comisiones bancarias:', err?.message);
+          appState.comparador.comisiones = this.getMockComisiones();
+        }
+        clientCache.set('transparencia_comisiones', appState.comparador.comisiones, 5 * 60 * 1000);
+      }
+      if (this.activeTab === 'comisiones') this.renderComisiones(filterText);
+      return;
+    }
+
+    if (tab === 'prestamos') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_prestamos') : null;
+      if (Array.isArray(cached) && cached.length > 0) {
+        appState.comparador.prestamos = cached;
+      } else {
+        const tbody = document.getElementById('prestamosTableBody');
+        if (tbody && appState.comparador.prestamos.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">Cargando préstamos personales del BCRA...</td></tr>';
+        }
+        try {
+          const prestRes = await fetchPrestamos({ forceRefresh });
+          const rawList = prestRes?.results || prestRes?.data || prestRes;
+          appState.comparador.prestamos = (Array.isArray(rawList) && rawList.length > 0)
+            ? rawList
+            : this.getMockPrestamos();
+        } catch (err) {
+          console.warn('Usando contingencia para préstamos personales:', err?.message);
+          appState.comparador.prestamos = this.getMockPrestamos();
+        }
+        clientCache.set('transparencia_prestamos', appState.comparador.prestamos, 5 * 60 * 1000);
+      }
+      if (this.activeTab === 'prestamos') this.renderPrestamos(filterText);
+      return;
+    }
+
+    if (tab === 'hipotecarios') {
+      const cached = !forceRefresh ? clientCache.get('transparencia_hipotecarios') : null;
+      const needMep = !(appState.dolares?.live?.mep > 0) || forceRefresh;
+      if (cached && Array.isArray(cached.hipotecarios) && cached.hipotecarios.length > 0) {
+        appState.comparador.hipotecarios = cached.hipotecarios;
+        appState.comparador.hipoResumen = cached.hipoResumen || null;
+        appState.comparador.hipoDataSource = cached.hipoDataSource || 'default_fallback';
+        appState.comparador.hipoFechaDDJJ = cached.hipoFechaDDJJ || null;
+        appState.comparador.hipoTotalLineasUva = cached.hipoTotalLineasUva || 0;
+        appState.comparador.valorUva = cached.valorUva || 2196.12;
+        appState.comparador.uvaSource = cached.uvaSource || 'default_fallback';
+      } else {
+        const [hipoRes, mepRes] = await Promise.allSettled([
+          fetchHipotecarios({ forceRefresh }),
+          ...(needMep ? [fetchCotizacionesLive({ forceRefresh }).catch(() => fetchMercadoLive('mep', { forceRefresh }))] : [])
+        ]);
+        if (hipoRes.status === 'fulfilled') {
+          const hipoData = hipoRes.value;
+          const rawList = hipoData?.results || hipoData?.data || hipoData;
+          if (Array.isArray(rawList) && rawList.length > 0) {
+            appState.comparador.hipotecarios = rawList;
+            if (hipoData?.valorUvaReferencia) {
+              appState.comparador.valorUva = Number(hipoData.valorUvaReferencia) || 2196.12;
+            }
+            appState.comparador.uvaSource = hipoData?.uvaSource || 'default_fallback';
+            appState.comparador.hipoResumen = hipoData?.resumenMercado || null;
+            appState.comparador.hipoDataSource = hipoData?.dataSource || 'curated_fallback';
+            appState.comparador.hipoFechaDDJJ = hipoData?.fechaUltimaDDJJ || null;
+            appState.comparador.hipoTotalLineasUva = hipoData?.totalLineasUva || rawList.length;
+          } else {
+            appState.comparador.hipotecarios = this.getMockHipotecarios();
+            appState.comparador.uvaSource = 'default_fallback';
+            appState.comparador.hipoDataSource = 'curated_fallback';
+          }
+        } else {
+          console.warn('Usando contingencia para préstamos hipotecarios UVA:', hipoRes.reason?.message);
+          appState.comparador.hipotecarios = this.getMockHipotecarios();
+          appState.comparador.uvaSource = 'default_fallback';
+          appState.comparador.hipoDataSource = 'curated_fallback';
+        }
+        if (needMep && mepRes && mepRes.status === 'fulfilled') {
+          const rawMep = mepRes.value;
+          let parsedMep = 0;
+          if (rawMep?.live?.mep > 0) {
+            parsedMep = Number(rawMep.live.mep);
+          } else if (Array.isArray(rawMep) && rawMep.length > 0) {
+            const prices = rawMep
+              .map(r => parseFloat(r?.MEP_mark || r?.MEP_close || r?.mark || r?.close || r?.price || r?.valor || 0))
+              .filter(v => !isNaN(v) && v > 0)
+              .sort((a, b) => a - b);
+            if (prices.length > 0) parsedMep = prices[Math.floor(prices.length / 2)];
+          } else if (rawMep && typeof rawMep === 'object') {
+            parsedMep = parseFloat(rawMep.MEP_mark || rawMep.MEP_close || rawMep.price || rawMep.valor || rawMep.close || 0);
+          }
+          if (parsedMep > 0) appState.dolares.live.mep = parsedMep;
+        }
+        clientCache.set('transparencia_hipotecarios', {
+          hipotecarios: appState.comparador.hipotecarios,
+          hipoResumen: appState.comparador.hipoResumen,
+          hipoDataSource: appState.comparador.hipoDataSource,
+          hipoFechaDDJJ: appState.comparador.hipoFechaDDJJ,
+          hipoTotalLineasUva: appState.comparador.hipoTotalLineasUva,
+          valorUva: appState.comparador.valorUva,
+          uvaSource: appState.comparador.uvaSource
+        }, 5 * 60 * 1000);
+      }
+      this.updateUvaLabel();
+      this.updateHipotecariosKpis();
+      this.recalculateSimulator({ skipTable: true });
+      if (this.activeTab === 'hipotecarios') this.renderHipotecarios(filterText);
+      return;
+    }
+
+    if (tab === 'cuentasRemuneradas') {
+      await tabCripto.loadRendimientos(filterText, null, { forceRefresh });
+      return;
+    }
+
+    if (tab === 'cauciones') {
+      const cached = !forceRefresh ? clientCache.get('finanzas_cauciones') : null;
+      if (cached && ((cached.ars?.length > 0) || (cached.usd?.length > 0))) {
+        appState.comparador.cauciones = cached;
+        if (this.activeTab === 'cauciones') this.renderCauciones(filterText);
+        return;
+      }
+      const tbody = document.getElementById('caucionesTableBody');
+      if (tbody && !(appState.comparador.cauciones?.ars?.length || appState.comparador.cauciones?.usd?.length)) {
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">Cargando curva de cauciones bursátiles...</td></tr>';
+      }
+      try {
+        const res = await fetchCauciones({ forceRefresh });
+        const payload = {
+          ars: Array.isArray(res?.ars) ? res.ars : [],
+          usd: Array.isArray(res?.usd) ? res.usd : [],
+          resumen: res?.resumen || null
+        };
+        appState.comparador.cauciones = payload;
+        if (payload.ars.length > 0 || payload.usd.length > 0) {
+          clientCache.set('finanzas_cauciones', payload, 60 * 1000);
+        }
+      } catch (err) {
+        console.warn('[Comparador] Error cargando cauciones:', err.message);
+        appState.comparador.cauciones = { ars: [], usd: [], resumen: null };
+      }
+      if (this.activeTab === 'cauciones') this.renderCauciones(filterText);
+      return;
+    }
 
     if (tab === 'cajasAhorro') {
       const cached = !forceRefresh ? clientCache.get('transparencia_cajas_ahorro') : null;
@@ -492,186 +796,17 @@ export const tabComparador = {
     this._lastHipoKpisKey = null;
     this._lastSimKey = null;
     this._lastUvaLabelKey = null;
-    const cached = !forceRefresh ? clientCache.get('transparencia_comparador') : null;
-    if (cached) {
-      appState.comparador.plazosFijos = cached.plazosFijos || [];
-      appState.comparador.plazosFijosPrecancelables = cached.plazosFijosPrecancelables || [];
-      appState.comparador.plazosFijosReferencias = cached.plazosFijosReferencias || null;
-      appState.comparador.plazosFijosSource = cached.plazosFijosSource || 'argentinadatos';
-      appState.comparador.comisiones = cached.comisiones || [];
-      appState.comparador.prestamos = cached.prestamos || [];
-      appState.comparador.hipotecarios = cached.hipotecarios || [];
-      appState.comparador.hipoResumen = cached.hipoResumen || null;
-      appState.comparador.hipoDataSource = cached.hipoDataSource || 'default_fallback';
-      appState.comparador.hipoFechaDDJJ = cached.hipoFechaDDJJ || null;
-      appState.comparador.hipoTotalLineasUva = cached.hipoTotalLineasUva || 0;
-      appState.comparador.valorUva = cached.valorUva || 2196.12;
-      appState.comparador.uvaSource = cached.uvaSource || 'default_fallback';
-      this.updateUvaLabel();
-      this.updateHipotecariosKpis();
-      this.render();
-      this.ensurePlazosFijosHistorico({ forceRefresh: false });
-      return;
-    }
+    const targetTab = this.activeTab || 'plazosFijos';
 
     const loader = document.getElementById('loadingComparadorOverlay');
     if (loader) loader.classList.remove('hidden');
 
-    const needMep = !(appState.dolares?.live?.mep > 0) || forceRefresh;
-    const [pfPanelRes, comRes, prestRes, hipoRes, pfHistRes, mepRes] = await Promise.allSettled([
-      fetchPlazosFijosPanel({ forceRefresh }),
-      fetchComisiones({ forceRefresh }),
-      fetchPrestamos({ forceRefresh }),
-      fetchHipotecarios({ forceRefresh }),
-      fetchPlazosFijosHistorico({ forceRefresh }),
-      ...(needMep ? [fetchCotizacionesLive({ forceRefresh }).catch(() => fetchMercadoLive('mep', { forceRefresh }))] : [])
-    ]);
-
-    let usedContingency = false;
-
-    // 1. Plazos Fijos (panel consolidado 33 bancos + UVA precancelable; fallback a BCRA Transparencia)
-    if (pfPanelRes.status === 'fulfilled' && Array.isArray(pfPanelRes.value?.tradicionales) && pfPanelRes.value.tradicionales.length > 0) {
-      appState.comparador.plazosFijos = pfPanelRes.value.tradicionales;
-      appState.comparador.plazosFijosPrecancelables = pfPanelRes.value.precancelablesUva || [];
-      appState.comparador.plazosFijosReferencias = pfPanelRes.value.referencias || null;
-      appState.comparador.plazosFijosSource = pfPanelRes.value.source || 'argentinadatos';
-    } else {
-      try {
-        const legacyPf = await fetchPlazosFijos({ forceRefresh });
-        const rawList = legacyPf?.results || legacyPf?.data || legacyPf;
-        if (Array.isArray(rawList) && rawList.length > 0) {
-          appState.comparador.plazosFijos = rawList;
-          appState.comparador.plazosFijosSource = 'bcra_legacy';
-        } else {
-          usedContingency = true;
-          appState.comparador.plazosFijos = this.getMockPlazosFijos();
-        }
-      } catch (err) {
-        console.warn('Usando contingencia para plazos fijos del comparador:', err?.message);
-        usedContingency = true;
-        appState.comparador.plazosFijos = this.getMockPlazosFijos();
-      }
+    try {
+      await this.ensureSubTabData(targetTab, { forceRefresh });
+      updateFreshnessBadge('Comparador • Transparencia BCRA en vivo', false);
+    } finally {
+      if (loader) loader.classList.add('hidden');
     }
-
-    // 1b. Histórico de Plazos Fijos
-    if (pfHistRes.status === 'fulfilled' && Array.isArray(pfHistRes.value?.diario)) {
-      appState.comparador.plazosFijosHistorico = {
-        diario: pfHistRes.value.diario,
-        mensualVsInflacion: pfHistRes.value.mensualVsInflacion || [],
-        resumen: pfHistRes.value.resumen || null
-      };
-      clientCache.set('plazos_fijos_historico', appState.comparador.plazosFijosHistorico, 15 * 60 * 1000);
-    }
-
-    // 2. Comisiones
-    if (comRes.status === 'fulfilled') {
-      const rawList = comRes.value?.results || comRes.value?.data || comRes.value;
-      if (Array.isArray(rawList) && rawList.length > 0) {
-        appState.comparador.comisiones = rawList;
-      } else {
-        usedContingency = true;
-        appState.comparador.comisiones = this.getMockComisiones();
-      }
-    } else {
-      console.warn('Usando contingencia para comisiones bancarias:', comRes.reason?.message);
-      usedContingency = true;
-      appState.comparador.comisiones = this.getMockComisiones();
-    }
-
-    // 3. Préstamos Personales
-    if (prestRes.status === 'fulfilled') {
-      const rawList = prestRes.value?.results || prestRes.value?.data || prestRes.value;
-      if (Array.isArray(rawList) && rawList.length > 0) {
-        appState.comparador.prestamos = rawList;
-      } else {
-        usedContingency = true;
-        appState.comparador.prestamos = this.getMockPrestamos();
-      }
-    } else {
-      console.warn('Usando contingencia para préstamos personales:', prestRes.reason?.message);
-      usedContingency = true;
-      appState.comparador.prestamos = this.getMockPrestamos();
-    }
-
-    // 4. Préstamos Hipotecarios UVA (BCRA Transparencia en vivo + UVA live)
-    if (hipoRes.status === 'fulfilled') {
-      const hipoData = hipoRes.value;
-      const rawList = hipoData?.results || hipoData?.data || hipoData;
-      if (Array.isArray(rawList) && rawList.length > 0) {
-        appState.comparador.hipotecarios = rawList;
-        if (hipoData?.valorUvaReferencia) {
-          appState.comparador.valorUva = Number(hipoData.valorUvaReferencia) || 2196.12;
-        }
-        appState.comparador.uvaSource = hipoData?.uvaSource || 'default_fallback';
-        appState.comparador.hipoResumen = hipoData?.resumenMercado || null;
-        appState.comparador.hipoDataSource = hipoData?.dataSource || 'curated_fallback';
-        appState.comparador.hipoFechaDDJJ = hipoData?.fechaUltimaDDJJ || null;
-        appState.comparador.hipoTotalLineasUva = hipoData?.totalLineasUva || rawList.length;
-      } else {
-        usedContingency = true;
-        appState.comparador.hipotecarios = this.getMockHipotecarios();
-        appState.comparador.uvaSource = 'default_fallback';
-        appState.comparador.hipoDataSource = 'curated_fallback';
-      }
-    } else {
-      console.warn('Usando contingencia para préstamos hipotecarios UVA:', hipoRes.reason?.message);
-      usedContingency = true;
-      appState.comparador.hipotecarios = this.getMockHipotecarios();
-      appState.comparador.uvaSource = 'default_fallback';
-      appState.comparador.hipoDataSource = 'curated_fallback';
-    }
-
-    // 5. MEP en vivo para simulador hipotecario si se entró directo sin visitar Dólares
-    if (needMep && mepRes && mepRes.status === 'fulfilled') {
-      const rawMep = mepRes.value;
-      let parsedMep = 0;
-      if (rawMep?.live?.mep > 0) {
-        parsedMep = Number(rawMep.live.mep);
-      } else if (Array.isArray(rawMep) && rawMep.length > 0) {
-        const prices = rawMep
-          .map(r => parseFloat(r?.MEP_mark || r?.MEP_close || r?.mark || r?.close || r?.price || r?.valor || 0))
-          .filter(v => !isNaN(v) && v > 0)
-          .sort((a, b) => a - b);
-        if (prices.length > 0) {
-          parsedMep = prices[Math.floor(prices.length / 2)];
-        }
-      } else if (rawMep && typeof rawMep === 'object') {
-        parsedMep = parseFloat(rawMep.MEP_mark || rawMep.MEP_close || rawMep.price || rawMep.valor || rawMep.close || 0);
-      }
-      if (parsedMep > 0) {
-        appState.dolares.live.mep = parsedMep;
-      }
-    }
-
-    clientCache.set('transparencia_comparador', {
-      plazosFijos: appState.comparador.plazosFijos,
-      plazosFijosPrecancelables: appState.comparador.plazosFijosPrecancelables,
-      plazosFijosReferencias: appState.comparador.plazosFijosReferencias,
-      plazosFijosSource: appState.comparador.plazosFijosSource,
-      comisiones: appState.comparador.comisiones,
-      prestamos: appState.comparador.prestamos,
-      hipotecarios: appState.comparador.hipotecarios,
-      hipoResumen: appState.comparador.hipoResumen,
-      hipoDataSource: appState.comparador.hipoDataSource,
-      hipoFechaDDJJ: appState.comparador.hipoFechaDDJJ,
-      hipoTotalLineasUva: appState.comparador.hipoTotalLineasUva,
-      valorUva: appState.comparador.valorUva,
-      uvaSource: appState.comparador.uvaSource
-    }, 5 * 60 * 1000);
-
-    if (loader) loader.classList.add('hidden');
-    this.updateUvaLabel();
-    this.updateHipotecariosKpis();
-    updateFreshnessBadge(
-      usedContingency ? 'Comparador • Valores de referencia parciales' : 'Comparador • Transparencia BCRA en vivo',
-      usedContingency
-    );
-
-    if (usedContingency && !this._contingencyToastShown) {
-      this._contingencyToastShown = true;
-      showToast('Algunas tasas muestran valores de referencia por contingencia del BCRA.', 'warning');
-    }
-    this.render();
   },
 
   async ensurePlazosFijosHistorico({ forceRefresh = false } = {}) {
@@ -724,6 +859,8 @@ export const tabComparador = {
       tabCripto.loadRendimientos(filterText);
     } else if (this.activeTab === 'hipotecarios') {
       this.renderHipotecarios(filterText);
+    } else if (this.activeTab === 'cauciones') {
+      this.renderCauciones(filterText);
     }
   },
 
@@ -1431,6 +1568,7 @@ export const tabComparador = {
 
     const renderKey = `${filterText}|${this.hipoFilter}|${destinoFilter}|${sortCfg.key}:${sortCfg.dir}|${valorPropiedadUsd}|${ltv}|${plazoAnos}|${condicion}|${mepPrice}|${valorUva}|${hipoDigest}`;
     if (this._lastHipoRenderKey === renderKey && tbody.innerHTML.trim() !== '') {
+      this.renderHipotecariosChart(banksAll);
       return;
     }
     this._lastHipoRenderKey = renderKey;
@@ -1451,6 +1589,8 @@ export const tabComparador = {
 
       return true;
     });
+
+    this.renderHipotecariosChart(list.length > 0 ? list : banksAll);
 
     const valorPropiedadPesos = valorPropiedadUsd * mepPrice;
     const montoPrestamoPesos = valorPropiedadPesos * (ltv / 100);
@@ -1919,5 +2059,386 @@ export const tabComparador = {
         sitioWeb: 'https://www.bancociudad.com.ar'
       }
     ];
+  },
+
+  renderHipotecariosChart(banks = []) {
+    const canvas = document.getElementById('hipotecariosChart');
+    const card = document.getElementById('hipotecariosChartCard');
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    const top12 = [...(banks || [])]
+      .filter((b) => Number(b?.tnaClientes) > 0)
+      .sort((a, b) => Number(a.tnaClientes || 0) - Number(b.tnaClientes || 0))
+      .slice(0, 12);
+
+    if (top12.length === 0) {
+      if (card) card.classList.add('hidden');
+      if (appState.comparador.hipotecariosChart) {
+        unregisterChart(appState.comparador.hipotecariosChart);
+        appState.comparador.hipotecariosChart = null;
+      }
+      return;
+    }
+
+    if (card) card.classList.remove('hidden');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const isDark = Boolean(document.body?.classList?.contains('dark-theme'));
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+
+    const shortenBank = (name) => {
+      const s = String(name || 'Banco')
+        .replace(/Banco de la Nación Argentina/i, 'BNA')
+        .replace(/Banco de la Provincia de Buenos Aires/i, 'Provincia')
+        .replace(/Banco de la Provincia de Córdoba/i, 'Bancor')
+        .replace(/Banco de Galicia y Buenos Aires/i, 'Galicia')
+        .replace(/Banco Santander Argentina/i, 'Santander')
+        .replace(/Banco Credicoop Cooperativo Limitado/i, 'Credicoop')
+        .replace(/\s+S\.A\.$/i, '')
+        .replace(/^Banco\s+/i, '');
+      return s.length > 18 ? `${s.slice(0, 16)}…` : s;
+    };
+
+    const labels = top12.map((b) => shortenBank(b.entidad));
+    const fullNames = top12.map((b) => b.entidad);
+    const tnaCli = top12.map((b) => Number(Number(b.tnaClientes || 0).toFixed(2)));
+    const tnaNoCli = top12.map((b) => Number(Number(b.tnaNoClientes || 0).toFixed(2)));
+    const cftMax = top12.map((b) => Number(Number(b.cftMaximo || 0).toFixed(2)));
+
+    const datasets = [
+      {
+        label: 'TNA Clientes (%)',
+        data: tnaCli,
+        backgroundColor: isDark ? 'rgba(48, 209, 88, 0.75)' : 'rgba(22, 163, 74, 0.78)',
+        borderColor: isDark ? '#30d158' : '#16a34a',
+        borderWidth: 1,
+        borderRadius: 4
+      },
+      {
+        label: 'TNA No Clientes (%)',
+        data: tnaNoCli,
+        backgroundColor: isDark ? 'rgba(255, 159, 10, 0.72)' : 'rgba(217, 119, 6, 0.72)',
+        borderColor: isDark ? '#ff9f0a' : '#d97706',
+        borderWidth: 1,
+        borderRadius: 4
+      },
+      {
+        label: 'CFT Máx (%)',
+        data: cftMax,
+        backgroundColor: isDark ? 'rgba(10, 132, 255, 0.7)' : 'rgba(2, 132, 199, 0.72)',
+        borderColor: isDark ? '#0a84ff' : '#0284c7',
+        borderWidth: 1,
+        borderRadius: 4
+      }
+    ];
+
+    if (appState.comparador.hipotecariosChart) {
+      appState.comparador.hipotecariosChart.data.labels = labels;
+      appState.comparador.hipotecariosChart.data.datasets = datasets;
+      appState.comparador.hipotecariosChart._fullBankNames = fullNames;
+      appState.comparador.hipotecariosChart.options.scales.x.ticks.color = textColor;
+      appState.comparador.hipotecariosChart.options.scales.y.ticks.color = textColor;
+      appState.comparador.hipotecariosChart.options.scales.y.grid.color = gridColor;
+      appState.comparador.hipotecariosChart.update('none');
+      return;
+    }
+
+    const chart = new Chart(ctx, {
+      type: 'bar',
+      data: { labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: true, labels: { color: textColor, font: { family: 'Inter', size: 11 } } },
+          tooltip: {
+            backgroundColor: isDark ? '#0f172a' : '#ffffff',
+            titleColor: isDark ? '#f8fafc' : '#0f172a',
+            bodyColor: isDark ? '#94a3b8' : '#64748b',
+            borderColor: gridColor,
+            borderWidth: 1,
+            callbacks: {
+              title: (items) => {
+                const idx = items?.[0]?.dataIndex;
+                return chart._fullBankNames?.[idx] || items?.[0]?.label || '';
+              },
+              label: (item) => ` ${item.dataset.label}: ${Number(item.raw).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { display: false },
+            ticks: { color: textColor, font: { size: 10.5 } }
+          },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { size: 11 },
+              callback: (v) => `${Number(v).toLocaleString('es-AR', { maximumFractionDigits: 1 })}%`
+            }
+          }
+        }
+      }
+    });
+    chart._fullBankNames = fullNames;
+    appState.comparador.hipotecariosChart = chart;
+    registerChart(chart);
+  },
+
+  renderCauciones(filterText = '') {
+    const data = appState.comparador.cauciones || { ars: [], usd: [], resumen: null };
+    const resumen = data.resumen || {};
+    const moneda = appState.comparador.caucionesMoneda === 'USD' ? 'USD' : 'ARS';
+
+    const elCortaArs = document.getElementById('caucionKpiTasaCortaArs');
+    const elCortaArsSub = document.getElementById('caucionKpiTasaCortaArsSub');
+    const elMejorArs = document.getElementById('caucionKpiMejorArs');
+    const elMejorArsSub = document.getElementById('caucionKpiMejorArsSub');
+    const elVolArs = document.getElementById('caucionKpiVolumenArs');
+    const elVolArsSub = document.getElementById('caucionKpiVolumenArsSub');
+    const elUsd = document.getElementById('caucionKpiTasaUsd');
+    const elUsdSub = document.getElementById('caucionKpiTasaUsdSub');
+
+    if (elCortaArs) {
+      elCortaArs.textContent = Number(resumen.tasaCortaArs) > 0
+        ? `${Number(resumen.tasaCortaArs).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}% TNA`
+        : '-';
+    }
+    if (elCortaArsSub) {
+      elCortaArsSub.textContent = resumen.fechaOperacion
+        ? `${resumen.plazosArs || 0} plazos • Op. ${formatDate(resumen.fechaOperacion)}`
+        : 'Plazo más corto en pesos';
+    }
+    if (elMejorArs) {
+      elMejorArs.textContent = Number(resumen.mejorTasaArs) > 0
+        ? `${Number(resumen.mejorTasaArs).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}% TNA`
+        : '-';
+    }
+    if (elMejorArsSub) {
+      elMejorArsSub.textContent = `Curva de ${resumen.plazosArs || (data.ars?.length || 0)} plazos ARS`;
+    }
+    if (elVolArs) {
+      elVolArs.textContent = Number(resumen.volumenTotalArs) > 0
+        ? `$ ${formatValueCompact(resumen.volumenTotalArs)}`
+        : '-';
+    }
+    if (elVolArsSub) {
+      elVolArsSub.textContent = 'Monto contado operado ARS';
+    }
+    if (elUsd) {
+      const cortaU = Number(resumen.tasaCortaUsd || 0);
+      const mejorU = Number(resumen.mejorTasaUsd || 0);
+      elUsd.textContent = mejorU > 0
+        ? `${cortaU.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}% / ${mejorU.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`
+        : '-';
+    }
+    if (elUsdSub) {
+      const volU = Number(resumen.volumenTotalUsd || 0);
+      elUsdSub.textContent = volU > 0
+        ? `${resumen.plazosUsd || 0} plazos • Vol. US$ ${formatValueCompact(volU)}`
+        : 'Mercado en dólares';
+    }
+
+    const rawRows = moneda === 'USD' ? (data.usd || []) : (data.ars || []);
+    const filtered = rawRows.filter((r) => {
+      if (!filterText) return true;
+      return `${r.plazo} días ${r.fechaVencimiento || ''}`.toLowerCase().includes(filterText);
+    });
+
+    // Gráfico siempre muestra la curva ordenada por plazo ascendente
+    const curveRows = [...filtered].sort((a, b) => Number(a.plazo || 0) - Number(b.plazo || 0));
+    this.renderCaucionesChart(curveRows, moneda);
+
+    const tbody = document.getElementById('caucionesTableBody');
+    const badge = document.getElementById('caucionesCountBadge');
+    if (!tbody) return;
+
+    const sortCfg = appState.comparador.sortState?.cauciones || { key: 'plazo', dir: 'asc' };
+    const dir = sortCfg.dir === 'asc' ? 1 : -1;
+    const sorted = [...filtered].sort((a, b) => {
+      if (sortCfg.key === 'fechaVencimiento') {
+        return String(a.fechaVencimiento || '').localeCompare(String(b.fechaVencimiento || '')) * dir;
+      }
+      return (Number(a[sortCfg.key] || 0) - Number(b[sortCfg.key] || 0)) * dir;
+    });
+
+    if (badge) {
+      badge.textContent = `${sorted.length} plazo${sorted.length === 1 ? '' : 's'} en ${moneda}`;
+    }
+
+    if (sorted.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="text-center py-4 text-muted">No hay plazos de caución disponibles en ${escapeHtml(moneda)} en este momento.</td></tr>`;
+      return;
+    }
+
+    const ccyPrefix = moneda === 'USD' ? 'US$ ' : '$ ';
+    tbody.innerHTML = sorted.map((r) => {
+      const tasaAct = Number(r.tasaActual || 0);
+      const tasaMin = Number(r.tasaMinDia || 0);
+      const tasaMax = Number(r.tasaMaxDia || 0);
+      const monto = Number(r.montoContado || 0);
+      const vto = r.fechaVencimiento ? formatDate(r.fechaVencimiento) : '-';
+      return `<tr>
+        <td class="font-bold">${escapeHtml(r.plazo)} ${Number(r.plazo) === 1 ? 'día' : 'días'}</td>
+        <td class="text-right font-bold text-success">${tasaAct.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%</td>
+        <td class="text-right text-muted">${tasaMin > 0 ? tasaMin.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%' : '-'}</td>
+        <td class="text-right text-warning">${tasaMax > 0 ? tasaMax.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%' : '-'}</td>
+        <td class="text-right font-medium">${monto > 0 ? escapeHtml(ccyPrefix + formatValueCompact(monto)) : '-'}</td>
+        <td class="text-right text-muted">${escapeHtml(vto)}</td>
+      </tr>`;
+    }).join('');
+  },
+
+  renderCaucionesChart(rows = [], moneda = 'ARS') {
+    const canvas = document.getElementById('caucionesChart');
+    const card = document.getElementById('caucionesChartCard');
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      if (card) card.classList.add('hidden');
+      if (appState.comparador.caucionesChart) {
+        unregisterChart(appState.comparador.caucionesChart);
+        appState.comparador.caucionesChart = null;
+      }
+      return;
+    }
+
+    if (card) card.classList.remove('hidden');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const isDark = Boolean(document.body?.classList?.contains('dark-theme'));
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+    const mainColor = moneda === 'USD' ? (isDark ? '#00f0ff' : '#0284c7') : (isDark ? '#ffd60a' : '#d97706');
+
+    const labels = rows.map((r) => `${r.plazo}d`);
+    const actualVals = rows.map((r) => Number(r.tasaActual || 0));
+    const minVals = rows.map((r) => Number(r.tasaMinDia || 0));
+    const maxVals = rows.map((r) => Number(r.tasaMaxDia || 0));
+
+    const datasets = [
+      {
+        label: `Tasa Actual ${moneda} (%)`,
+        data: actualVals,
+        borderColor: mainColor,
+        backgroundColor: moneda === 'USD'
+          ? (isDark ? 'rgba(0, 240, 255, 0.14)' : 'rgba(2, 132, 199, 0.14)')
+          : (isDark ? 'rgba(255, 214, 10, 0.14)' : 'rgba(217, 119, 6, 0.14)'),
+        fill: true,
+        tension: 0.25,
+        borderWidth: 2.5,
+        pointRadius: rows.length > 40 ? 2 : 4,
+        pointHoverRadius: 6
+      },
+      {
+        label: 'Máx. Día (%)',
+        data: maxVals,
+        borderColor: isDark ? '#30d158' : '#16a34a',
+        backgroundColor: 'transparent',
+        borderDash: [4, 4],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        tension: 0.25
+      },
+      {
+        label: 'Mín. Día (%)',
+        data: minVals,
+        borderColor: isDark ? '#f43f5e' : '#dc2626',
+        backgroundColor: 'transparent',
+        borderDash: [4, 4],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        tension: 0.25
+      }
+    ];
+
+    if (appState.comparador.caucionesChart) {
+      appState.comparador.caucionesChart.data.labels = labels;
+      appState.comparador.caucionesChart.data.datasets = datasets;
+      appState.comparador.caucionesChart._rawRows = rows;
+      appState.comparador.caucionesChart._moneda = moneda;
+      appState.comparador.caucionesChart.options.scales.x.ticks.color = textColor;
+      appState.comparador.caucionesChart.options.scales.y.ticks.color = textColor;
+      appState.comparador.caucionesChart.options.scales.y.grid.color = gridColor;
+      appState.comparador.caucionesChart.update('none');
+      return;
+    }
+
+    const chart = new Chart(ctx, {
+      type: 'line',
+      data: { labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: true, labels: { color: textColor, font: { family: 'Inter', size: 11 } } },
+          tooltip: {
+            backgroundColor: isDark ? '#0f172a' : '#ffffff',
+            titleColor: isDark ? '#f8fafc' : '#0f172a',
+            bodyColor: isDark ? '#94a3b8' : '#64748b',
+            borderColor: gridColor,
+            borderWidth: 1,
+            callbacks: {
+              title: (items) => {
+                const idx = items?.[0]?.dataIndex;
+                const r = chart._rawRows?.[idx];
+                if (!r) return items?.[0]?.label || '';
+                const vtoTxt = r.fechaVencimiento ? ` • Vto. ${formatDate(r.fechaVencimiento)}` : '';
+                return `Plazo ${r.plazo} ${Number(r.plazo) === 1 ? 'día' : 'días'}${vtoTxt}`;
+              },
+              label: (item) => ` ${item.dataset.label}: ${Number(item.raw).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`,
+              afterBody: (items) => {
+                const idx = items?.[0]?.dataIndex;
+                const r = chart._rawRows?.[idx];
+                if (!r || !(Number(r.montoContado) > 0)) return '';
+                const pref = chart._moneda === 'USD' ? 'US$ ' : '$ ';
+                return `Volumen operado: ${pref}${formatValueCompact(r.montoContado)}`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { display: false },
+            ticks: { color: textColor, font: { size: 11 } }
+          },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { size: 11 },
+              callback: (v) => `${Number(v).toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 2 })}%`
+            }
+          }
+        }
+      }
+    });
+    chart._rawRows = rows;
+    chart._moneda = moneda;
+    appState.comparador.caucionesChart = chart;
+    registerChart(chart);
+  },
+
+  exportCaucionesCsv() {
+    const moneda = appState.comparador.caucionesMoneda === 'USD' ? 'USD' : 'ARS';
+    const data = appState.comparador.cauciones || { ars: [], usd: [] };
+    const rows = moneda === 'USD' ? (data.usd || []) : (data.ars || []);
+    if (!rows.length) {
+      showToast(`No hay datos de cauciones en ${moneda} para exportar.`, 'warning');
+      return;
+    }
+    const csv = [
+      'Moneda;Plazo Dias;Tasa Actual %;Minimo Dia %;Maximo Dia %;Volumen Contado;Fecha Operacion;Fecha Vencimiento',
+      ...rows.map((r) => `${moneda};${r.plazo};${r.tasaActual};${r.tasaMinDia};${r.tasaMaxDia};${r.montoContado};${r.fechaOperacion || ''};${r.fechaVencimiento || ''}`)
+    ].join('\n');
+    downloadBlob(csv, `cauciones_${moneda}.csv`, 'text/csv;charset=utf-8;');
+    showToast(`CSV de cauciones (${moneda}) descargado.`, 'success');
   }
 };

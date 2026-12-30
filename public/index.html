@@ -13,13 +13,15 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet"></noscript>
   <!-- Chart.js CDN (diferido y fijado a v4) -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js" defer></script>
-  <!-- FontAwesome Icons -->
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <!-- FontAwesome Icons (carga no bloqueante) -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
+  <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></noscript>
   <!-- CSS Stylesheet -->
-  <link rel="stylesheet" href="style.css?v=20261226-maxmin">
+  <link rel="stylesheet" href="style.css?v=20261230-r1r2r3">
 </head>
 <body class="dark-theme">
   <a href="#mainContent" class="skip-link">Ir al contenido principal</a>
@@ -968,12 +970,17 @@
                       <div class="section-title-sm" style="color: var(--theme-byma);">
                         <i class="fa-solid fa-chart-line" aria-hidden="true"></i> Evolución Histórica de Cotización
                       </div>
-                      <div class="quick-ranges" id="bymaChartRanges">
-                        <button type="button" class="range-btn" data-days="30">1M</button>
-                        <button type="button" class="range-btn" data-days="90">3M</button>
-                        <button type="button" class="range-btn active" data-days="180">6M</button>
-                        <button type="button" class="range-btn" data-days="365">1A</button>
-                        <button type="button" class="range-btn" data-days="all">Todo</button>
+                      <div class="byma-chart-controls-right">
+                        <div class="quick-ranges" id="bymaChartRanges">
+                          <button type="button" class="range-btn" data-days="30">1M</button>
+                          <button type="button" class="range-btn" data-days="90">3M</button>
+                          <button type="button" class="range-btn active" data-days="180">6M</button>
+                          <button type="button" class="range-btn" data-days="365">1A</button>
+                          <button type="button" class="range-btn" data-days="all">Todo</button>
+                        </div>
+                        <button type="button" class="btn btn-success btn-icon btn-sm" id="btnDownloadBymaChart" title="Descargar gráfico de bono en PNG" aria-label="Descargar gráfico de bono BYMA en PNG">
+                          <i class="fa-solid fa-download" aria-hidden="true"></i>
+                        </button>
                       </div>
                     </div>
                     <div class="chart-wrapper" style="height: 280px; position: relative;">
@@ -1076,6 +1083,36 @@
               </div>
             </div>
           </div>
+
+          <!-- Evolución Histórica de Riesgo País (EMBI+) -->
+          <section class="main-card byma-riesgo-card" id="bymaRiesgoPaisCard" aria-label="Evolución Histórica de Riesgo País EMBI+">
+            <div class="card-header-controls">
+              <div class="byma-sim-title-group">
+                <i class="fa-solid fa-earth-americas info-icon text-danger" aria-hidden="true"></i>
+                <div>
+                  <h3>Evolución Histórica de Riesgo País (EMBI+)</h3>
+                  <p class="text-muted cell-xs" id="bymaRiesgoHistSubtitle">Serie diaria de puntos básicos (JP Morgan / ArgentinaDatos)</p>
+                </div>
+              </div>
+              <div class="card-actions byma-riesgo-actions">
+                <div class="quick-ranges" id="bymaRiesgoPaisRanges" role="group" aria-label="Rango histórico de Riesgo País">
+                  <button type="button" class="range-btn" data-range="3M" aria-label="Ver últimos 3 meses de Riesgo País">3M</button>
+                  <button type="button" class="range-btn" data-range="6M" aria-label="Ver últimos 6 meses de Riesgo País">6M</button>
+                  <button type="button" class="range-btn active" data-range="1A" aria-label="Ver último año de Riesgo País">1A</button>
+                  <button type="button" class="range-btn" data-range="all" aria-label="Ver todo el histórico de Riesgo País">Todo</button>
+                </div>
+                <button type="button" class="btn btn-success btn-sm" id="exportRiesgoPaisCsvBtn" aria-label="Exportar serie de Riesgo País en CSV">
+                  <i class="fa-solid fa-file-csv" aria-hidden="true"></i> CSV
+                </button>
+                <button type="button" class="btn btn-success btn-icon btn-sm" id="btnDownloadRiesgoChart" title="Descargar gráfico de Riesgo País en PNG" aria-label="Descargar gráfico de Riesgo País en PNG">
+                  <i class="fa-solid fa-download" aria-hidden="true"></i>
+                </button>
+              </div>
+            </div>
+            <div class="chart-wrapper">
+              <canvas id="bymaRiesgoPaisChart"></canvas>
+            </div>
+          </section>
 
           <!-- Simulador de Inversión y Flujo de Cobros por Fecha (debajo de todo) -->
           <section class="main-card byma-simulator-card" id="bymaSimulatorCard" aria-label="Simulador de inversión y flujo de cobros">
@@ -1243,6 +1280,9 @@
                   </button>
                   <button type="button" class="range-btn" id="btnShowPrendarios">
                     <i class="fa-solid fa-car" aria-hidden="true"></i> Préstamos Prendarios
+                  </button>
+                  <button type="button" class="range-btn" id="btnShowCauciones" aria-label="Ver curva y tasas de cauciones bursátiles">
+                    <i class="fa-solid fa-chart-line" aria-hidden="true"></i> Cauciones Bursátiles
                   </button>
                 </div>
                 
@@ -1485,13 +1525,32 @@
 
               <!-- Vista Billeteras & Cuentas Remuneradas Fintech -->
               <div class="comparador-subview hidden" id="subviewCuentasRemuneradas">
-                <div class="info-card-header" style="margin-bottom: 15px;">
-                  <i class="fa-solid fa-mobile-screen-button info-icon info-icon-cripto" aria-hidden="true"></i>
-                  <h3>Rendimientos de Billeteras Virtuales y Cuentas Remuneradas (TNA / TEA)</h3>
+                <div class="card-header-controls" style="margin-bottom: 10px;">
+                  <div class="info-card-header">
+                    <i class="fa-solid fa-mobile-screen-button info-icon info-icon-cripto" aria-hidden="true"></i>
+                    <div>
+                      <h3 style="margin: 0;">Rendimientos de Billeteras Virtuales y Cuentas Remuneradas (TNA / TEA)</h3>
+                      <p class="comparador-desc" style="margin: 4px 0 0 0;">
+                        Comparador de tasas anuales estimadas (TNA / TEA) ofrecidas por las principales billeteras virtuales, fintech y cuentas remuneradas del país.
+                      </p>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <div class="quick-ranges" id="billeterasMonedaBtns" role="group" aria-label="Filtrar billeteras y cuentas por moneda">
+                      <button type="button" class="range-btn active" data-moneda="ARS" aria-label="Ver rendimientos en pesos argentinos ARS">ARS</button>
+                      <button type="button" class="range-btn" data-moneda="USDT" aria-label="Ver rendimientos en dólar cripto USDT">USDT</button>
+                      <button type="button" class="range-btn" data-moneda="USD" aria-label="Ver rendimientos en dólares USD">USD</button>
+                    </div>
+                    <button type="button" class="btn btn-success btn-icon btn-sm" id="btnDownloadBilleterasChart" title="Descargar gráfico de billeteras en PNG" aria-label="Descargar gráfico comparativo de billeteras en PNG">
+                      <i class="fa-solid fa-download" aria-hidden="true"></i>
+                    </button>
+                  </div>
                 </div>
-                <p class="comparador-desc">
-                  Comparador de tasas anuales estimadas (TNA / TEA) ofrecidas por las principales billeteras virtuales y fintech del país para saldos a la vista y fondos comunes de inversión Mercado de Dinero.
-                </p>
+                <div class="main-card comparador-chart-card" id="billeterasChartCard">
+                  <div class="chart-wrapper">
+                    <canvas id="billeterasChart"></canvas>
+                  </div>
+                </div>
                 <div class="table-wrapper">
                   <table class="data-table" id="cuentasRemuneradasTable">
                     <thead>
@@ -1643,6 +1702,21 @@
                       <h4 id="simIngresoRequerido" class="sim-metric-val text-warning">-</h4>
                       <span class="sim-metric-sub text-muted">Relación cuota/ingreso del 25%</span>
                     </div>
+                  </div>
+                </div>
+
+                <!-- Gráfico Comparativo Top 12 Bancos Hipotecarios UVA -->
+                <div class="main-card comparador-chart-card" id="hipotecariosChartCard">
+                  <div class="card-header-controls" style="margin-bottom: 10px;">
+                    <div class="section-title-sm" style="color: var(--theme-dolares);">
+                      <i class="fa-solid fa-chart-bar" aria-hidden="true"></i> Comparativa Top 12 Bancos: TNA Clientes vs. No Clientes vs. CFT Máximo (%)
+                    </div>
+                    <button type="button" class="btn btn-success btn-icon btn-sm" id="btnDownloadHipotecariosChart" title="Descargar gráfico de hipotecarios en PNG" aria-label="Descargar gráfico comparativo de préstamos hipotecarios en PNG">
+                      <i class="fa-solid fa-download" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                  <div class="chart-wrapper">
+                    <canvas id="hipotecariosChart"></canvas>
                   </div>
                 </div>
 
@@ -1813,6 +1887,109 @@
                 </div>
                 <div id="prendariosMoreWrap" class="comparador-more-wrap hidden">
                   <button type="button" id="btnPrendariosShowMore" class="btn btn-secondary btn-sm">Mostrar más líneas</button>
+                </div>
+              </div>
+
+              <!-- Vista Cauciones Bursátiles ARS / USD -->
+              <div class="comparador-subview hidden" id="subviewCauciones">
+                <div class="card-header-controls" style="margin-bottom: 10px;">
+                  <div class="info-card-header">
+                    <i class="fa-solid fa-chart-line info-icon info-icon-byma" aria-hidden="true"></i>
+                    <div>
+                      <h3 style="margin: 0;">Curva de Cauciones Bursátiles (BYMA / ArgentinaDatos)</h3>
+                      <p class="comparador-desc" style="margin: 4px 0 0 0;">
+                        Tasas nominales anuales (TNA) vigentes por plazo en días para colocaciones y colocadores en Pesos (ARS) y Dólares (USD).
+                      </p>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <div class="quick-ranges" id="caucionesMonedaBtns" role="group" aria-label="Seleccionar moneda de cauciones">
+                      <button type="button" class="range-btn active" data-caucion-moneda="ARS" aria-label="Ver curva de cauciones en pesos ARS">Pesos (ARS)</button>
+                      <button type="button" class="range-btn" data-caucion-moneda="USD" aria-label="Ver curva de cauciones en dólares USD">Dólares (USD)</button>
+                    </div>
+                    <button type="button" class="btn btn-success btn-sm" id="exportCaucionesCsvBtn" aria-label="Exportar tabla de cauciones en CSV">
+                      <i class="fa-solid fa-file-csv" aria-hidden="true"></i> CSV
+                    </button>
+                    <button type="button" class="btn btn-success btn-icon btn-sm" id="btnDownloadCaucionesChart" title="Descargar curva de cauciones en PNG" aria-label="Descargar gráfico de curva de cauciones en PNG">
+                      <i class="fa-solid fa-download" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- KPIs de Cauciones -->
+                <div class="kpi-row pf-kpi-row">
+                  <div class="kpi-card card-dolar-glow">
+                    <div class="kpi-icon-wrapper kpi-icon-amber">
+                      <i class="fa-solid fa-bolt" aria-hidden="true"></i>
+                    </div>
+                    <div class="kpi-info">
+                      <span class="kpi-label">Tasa Corta ARS (1 día)</span>
+                      <h4 class="kpi-value" id="caucionKpiTasaCortaArs">-</h4>
+                      <span class="kpi-subtext" id="caucionKpiTasaCortaArsSub">Plazo más corto en pesos</span>
+                    </div>
+                  </div>
+
+                  <div class="kpi-card card-dolar-glow">
+                    <div class="kpi-icon-wrapper kpi-icon-green">
+                      <i class="fa-solid fa-trophy" aria-hidden="true"></i>
+                    </div>
+                    <div class="kpi-info">
+                      <span class="kpi-label">Mejor TNA ARS</span>
+                      <h4 class="kpi-value" id="caucionKpiMejorArs">-</h4>
+                      <span class="kpi-subtext" id="caucionKpiMejorArsSub">Consultando plazos...</span>
+                    </div>
+                  </div>
+
+                  <div class="kpi-card card-dolar-glow">
+                    <div class="kpi-icon-wrapper kpi-icon-blue">
+                      <i class="fa-solid fa-sack-dollar" aria-hidden="true"></i>
+                    </div>
+                    <div class="kpi-info">
+                      <span class="kpi-label">Volumen Operado ARS</span>
+                      <h4 class="kpi-value" id="caucionKpiVolumenArs">-</h4>
+                      <span class="kpi-subtext" id="caucionKpiVolumenArsSub">Monto contado total</span>
+                    </div>
+                  </div>
+
+                  <div class="kpi-card card-dolar-glow">
+                    <div class="kpi-icon-wrapper kpi-icon-cyan">
+                      <i class="fa-solid fa-dollar-sign" aria-hidden="true"></i>
+                    </div>
+                    <div class="kpi-info">
+                      <span class="kpi-label">Caución USD (Corta / Máx)</span>
+                      <h4 class="kpi-value" id="caucionKpiTasaUsd">-</h4>
+                      <span class="kpi-subtext" id="caucionKpiTasaUsdSub">Mercado en dólares</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Gráfico de curva de rendimientos por plazo -->
+                <div class="main-card comparador-chart-card" id="caucionesChartCard">
+                  <div class="chart-wrapper">
+                    <canvas id="caucionesChart"></canvas>
+                  </div>
+                </div>
+
+                <div class="comparador-sub-meta">
+                  <span id="caucionesCountBadge" class="text-muted cell-xs">Cargando cauciones bursátiles...</span>
+                </div>
+
+                <div class="table-wrapper">
+                  <table class="data-table" id="caucionesTable">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="sortable-th" data-sort-key="plazo" aria-sort="ascending"><button type="button" class="th-sort-btn">Plazo (Días) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="tasaActual" aria-sort="none"><button type="button" class="th-sort-btn">Tasa Actual (%) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="tasaMinDia" aria-sort="none"><button type="button" class="th-sort-btn">Mín. Día (%) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="tasaMaxDia" aria-sort="none"><button type="button" class="th-sort-btn">Máx. Día (%) <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="montoContado" aria-sort="none"><button type="button" class="th-sort-btn">Volumen Operado <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                        <th scope="col" class="text-right sortable-th" data-sort-key="fechaVencimiento" aria-sort="none"><button type="button" class="th-sort-btn">Vencimiento <i class="fa-solid fa-sort sort-icon" aria-hidden="true"></i></button></th>
+                      </tr>
+                    </thead>
+                    <tbody id="caucionesTableBody">
+                      <!-- Datos dinámicos -->
+                    </tbody>
+                  </table>
                 </div>
               </div>
             </div>

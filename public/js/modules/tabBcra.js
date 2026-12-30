@@ -935,7 +935,7 @@ export const tabBcra = {
 
     const ctx = canvas.getContext('2d');
     const isDark = document.body.classList.contains('dark-theme');
-    const primaryColor = getComputedStyle(document.body).getPropertyValue('--primary').trim() || '#e31775';
+    const primaryColor = (typeof getComputedStyle === 'function' ? getComputedStyle(document.body)?.getPropertyValue?.('--primary')?.trim() : '') || (isDark ? '#f43f5e' : '#e31775');
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
 
@@ -970,12 +970,16 @@ export const tabBcra = {
       pointBorderWidths[i] = isExtremum ? 2.5 : 1;
     }
 
+    const themeGradientFactory = (chartCtx, dark) => {
+      const gradient = chartCtx.createLinearGradient(0, 0, 0, 350);
+      gradient.addColorStop(0, dark ? 'rgba(244, 63, 94, 0.4)' : 'rgba(227, 23, 117, 0.4)');
+      gradient.addColorStop(1, dark ? 'rgba(244, 63, 94, 0.0)' : 'rgba(227, 23, 117, 0.0)');
+      return gradient;
+    };
+
     let bgGradient = primaryColor;
     if (appState.bcra.chartType === 'line') {
-      const gradient = ctx.createLinearGradient(0, 0, 0, 350);
-      gradient.addColorStop(0, isDark ? 'rgba(244, 63, 94, 0.4)' : 'rgba(227, 23, 117, 0.4)');
-      gradient.addColorStop(1, isDark ? 'rgba(244, 63, 94, 0.0)' : 'rgba(227, 23, 117, 0.0)');
-      bgGradient = gradient;
+      bgGradient = themeGradientFactory(ctx, isDark);
     }
 
     const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
@@ -987,6 +991,7 @@ export const tabBcra = {
       ds.data = datasetValues;
       ds.borderColor = primaryColor;
       ds.backgroundColor = bgGradient;
+      ds._themeGradientFactory = appState.bcra.chartType === 'line' ? themeGradientFactory : null;
       ds.borderWidth = appState.bcra.chartType === 'line' ? 2.5 : 1;
       ds.fill = appState.bcra.chartType === 'line';
       ds.pointRadius = pointRadii;
@@ -1016,6 +1021,7 @@ export const tabBcra = {
           data: datasetValues,
           borderColor: primaryColor,
           backgroundColor: bgGradient,
+          _themeGradientFactory: appState.bcra.chartType === 'line' ? themeGradientFactory : null,
           borderWidth: appState.bcra.chartType === 'line' ? 2.5 : 1,
           fill: appState.bcra.chartType === 'line',
           pointRadius: pointRadii,
@@ -1057,7 +1063,7 @@ export const tabBcra = {
           }
         },
         scales: {
-          x: { grid: { display: false }, ticks: { color: textColor, maxTicksLimit: window.innerWidth < 600 ? 5 : 10 } },
+          x: { grid: { display: false }, ticks: { color: textColor, maxTicksLimit: typeof window !== 'undefined' && window.innerWidth < 600 ? 5 : 10 } },
           y: { grid: { color: gridColor }, ticks: { color: textColor, callback: value => formatValueCompact(value) } }
         }
       }

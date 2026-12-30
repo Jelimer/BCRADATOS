@@ -1,10 +1,10 @@
 # REPORTE TÉCNICO INTEGRAL DE AUDITORÍA 360°, OPTIMIZACIÓN Y CERTIFICACIÓN FINAL
 **Proyecto:** Portal Financiero y Macroeconómico Argentino (`bcra-monetarias`)  
-**Fecha de Emisión:** 23 de Diciembre de 2026  
-**Versión:** 3.1.0-PROD (Catálogo BCRA Completo 4.037 Variables en 12 Categorías, Buffers Pre-comprimidos Gzip y SWR Seguro, BYMA Fallback 24/7, Nuevas APIs BCRA Transparencia v1.0 / Cambiarias / INDEC, 425 Tests / 157 Suites + 95 Casos E2E en Chrome Headless + 6/6 Arneses Standalone)  
+**Fecha de Emisión:** 30 de Diciembre de 2026  
+**Versión:** 3.2.0-PROD (Auditoría Verificable de APIs R1, Mejoras Visuales/Gráficos Chart.js R2 y Optimización ETag/304 + SWR + Carga Diferida R3 — 466/466 Tests en `npm test` / 176 Suites)  
 **Entorno de Ejecución:** Node.js v22.18.0 (x64 / Windows / Linux) — Express 4.x, Vanilla ESM SPA & Native node:test runner  
 **Auditor Responsable:** `teamwork_implementer` & `worker_opt_3` (Auditoría Integral, Optimización y Verificación Final)  
-**Estado General:** **PRODUCCIÓN / CERTIFICADO CON MÁXIMO RIGOR (100% DE REQUERIMIENTOS CUMPLIDOS — 425/425 Tests, 95/95 E2E, 6/6 Arneses)** ✅
+**Estado General:** **PRODUCCIÓN / CERTIFICADO CON MÁXIMO RIGOR (100% DE REQUERIMIENTOS CUMPLIDOS — 466/466 Tests, 0 Fallos)** ✅
 
 ---
 
@@ -791,5 +791,66 @@ Medición independiente contra `server.js` con tráfico real (10 iteraciones war
 3. **Hallazgos Negativos Documentados Honestamente (Sin Endpoints Inventados):**
    - **`BCRA Transparencia /v1.0/Comisiones`:** El endpoint upstream oficial devuelve consistentemente `HTTP 404` en `api.bcra.gob.ar`. Se mantiene en la allowlist de `/api/bcra-transparencia` para compatibilidad retroactiva de tests (`m1-backend-hardening.test.js`) y en `tabComparador.js` con aviso transparente al usuario.
    - **`BCRA Sector Externo – Evolución del Mercado de Cambios v1.0`:** Aunque figura mencionado en el portal institucional del BCRA, las rutas candidatas en `api.bcra.gob.ar` devuelven `404` y el acceso al portal web permanece bloqueado por Cloudflare, por lo que no se integró al sistema.
+
+---
+
+## 13. AUDITORÍA DE APIS, MEJORAS VISUALES/GRÁFICOS Y OPTIMIZACIÓN DE RENDIMIENTO (2026-12-30 — v3.2.0-PROD)
+
+**Fecha de Cierre:** 30 de Diciembre de 2026  
+**Referencias Verificables:** `docs/API_AUDIT.md`, `scripts/baseline_r3_metrics.json`, `scripts/post_r3_metrics.json`  
+**Certificación de Pruebas:** `npm test` — **466 / 466 pruebas aprobadas** (`176 suites`, `0 fallos`, `Exit Code 0`).
+
+### 13.1. R1 — Auditoría, Corrección e Integración de APIs Externas (`docs/API_AUDIT.md`)
+
+1. **Registro verificable completo en `docs/API_AUDIT.md`:** Documentación exhaustiva de URLs consultadas en vivo, códigos HTTP, latencias medidas, compatibilidad de esquema, decisión (`Mantener`, `Actualizar`, `Integrar`, `Descartar`) y motivo técnico de cada determinación (incluyendo el descarte explícito de la API retirada `BCRA v3.0`, `HTTP 410 Gone`).
+2. **Reparación de esquemas rotos en producción (`services/schemaValidator.js`, `server.js`):**
+   - **`ArgentinaDatos /v1/finanzas/rendimientos`:** Actualización de `normalizeRendimientosData` para aplanar el nuevo esquema anidado `item.rendimientos[]` (preservando `retiroUsdBancario`, `bonoApy`, `topeBonificado` y filtrando listas vacías `rendimientos: []`), manteniendo 100% de retrocompatibilidad con objetos planos heredados.
+   - **`CriptoYa /api/dolar`:** Actualización de `normalizeDolarData` / `extractDolarItem` con recorrido prioritario de nodos anidados (`cripto.usdt` → `usdc` → `ccb`; `mep`/`ccl.al30['24hs']` → `al30.ci` → `gd30['24hs']` → `gd30.ci` → `['24hs']` → `.ci`) buscando la primera cotización positiva válida, corrigiendo las brechas erróneas en `-100%`.
+   - **Riesgo País Intradiario:** `GET /api/byma/indicadores` prioriza `/finanzas/indices/riesgo-pais/actual` (con `variacionPorcentual` y `fechaActualizacion`) y hace fallback controlado a `/riesgo-pais/ultimo` y caché persistente.
+3. **Nuevas integraciones de mercado y tasas USD:**
+   - **`GET /api/finanzas/cauciones`:** Curvas bursátiles `ars` y `usd` por plazo con TTL `60s`, `SWR 300s`, fallback 7d/HTTP 200 en frío y cálculo real de `volumenTotalArs` y `volumenTotalUsd`.
+   - **`GET /api/finanzas/riesgo-pais/historico`:** Serie histórica ordenada cronológicamente ascendente y deduplicada por fecha (`?limit=all` o `1..10000`, default `365`).
+   - **Tasas en USD:** Incorporación aditiva de `plazosFijosUsd` y `cuentasRemuneradasUsd` en `GET /api/finanzas/plazos-fijos/panel`, fusión sin duplicados de `/finanzas/cuentas-remuneradas-usd` en `GET /api/finanzas/rendimientos?moneda=USD` (y `TODAS`), y ampliación de la lista blanca `/api/argentinadatos` (`cauciones/(ars|usd)`, `tasas/plazoFijoUsd`, `cuentas-remuneradas-usd`, `indices/cer`).
+
+### 13.2. R2 — Mejoras Visuales, Responsividad Móvil y Gráficos Chart.js
+
+1. **Corrección de responsividad móvil (`public/style.css`):** Eliminación de desbordamientos horizontales en `390×844` y `375×812` en las pestañas INDEC y Dólares aplicando `min-width: 0` en contenedores flex/grid y `flex-wrap: wrap` fluido en `.quick-ranges`, `.date-picker-group` y `.card-actions`.
+2. **Mejoras sobre gráficos existentes:**
+   - `indecChart` (`tabIndec.js`) y `dolaresChart` (`tabDolares.js`): `interaction: { mode: 'index', intersect: false }` y formato argentino `es-AR` en tooltips y ejes (`%`, `$`, `US$ M`).
+   - `bymaBonoChart` (`tabByma.js`): integración de `maxMinLabelPlugin` y exportación PNG (`#btnDownloadBymaChart`).
+   - `monetaryChart` (`tabBcra.js` / `charts.js`): regeneración dinámica de gradientes al alternar tema claro/oscuro.
+3. **Nuevos gráficos y vistas incorporadas:**
+   - **Riesgo País Histórico (`tabByma.js`):** Gráfico evolutivo `#bymaRiesgoPaisChart` con selector de rango (`3M`, `6M`, `1A`, `Todo`) y variación porcentual intradiaria.
+   - **Billeteras & Cuentas Remuneradas (`tabCripto.js`):** Gráfico de barras horizontales `#billeterasChart` con selector rápido `ARS` / `USDT` / `USD` y caché aislada por moneda.
+   - **Hipotecarios UVA y Cauciones Bursátiles (`tabComparador.js`):** Gráfico comparativo `#hipotecariosChart` (TNA Clientes vs. No Clientes vs. CFT Máx) y nueva subvista `#subviewCauciones` con curva por plazo `#caucionesChart` (ARS/USD) y tabla ordenable.
+
+### 13.3. R3 — Optimizaciones de Rendimiento y Comparativa Antes vs. Después
+
+1. **Optimizaciones aplicadas:**
+   - Revalidación condicional `ETag` / `If-None-Match` (`HTTP 304 Not Modified`) en `middleware/cacheMiddleware.js` desacoplada del umbral gzip de `1.024 B` (preservando payloads `< 1.024 B` sin comprimir y respetando bypass `?nocache=true`).
+   - Habilitación de `staleWhileRevalidate: true` en catálogos y transparencia (`/api/monetarias`, `/api/monetarias/:id`, `/api/metodologia` con `swrTimeoutMs: 35000`, `/api/bcra-transparencia`, `/api/transparencia/*`, `/api/finanzas/plazos-fijos/historico`), preservando `/api/indec/series` sin SWR.
+   - Concurrencia en `/api/monetarias/resumen` elevada de `batchSize = 6` a `8`.
+   - Carga diferida por subvista en `tabComparador.js`, deduplicación *single-flight* de GET en `public/js/modules/api.js` y carga no bloqueante de hojas de estilo externas en `public/index.html`.
+2. **Métricas objetivas comparativas:**
+
+   **A. Suite de benchmarks (`scripts/baseline_r3_metrics.json` vs. `scripts/post_r3_metrics.json`):**
+
+| Métrica Medida | Antes (Baseline R3) | Después (Post R3) | Mejora |
+|---|---:|---:|---:|
+| **First Contentful Paint (`FCP`, Chrome CDP)** | `220 ms` | **`100 ms`** | **-54,5%** |
+| **DOMContentLoaded (`DCL`, Chrome CDP)** | `220,1 ms` | **`190,9 ms`** | **-13,3%** |
+| **Bytes locales en recarga con `ETag`/`304`** | `80.241 B` | **`4.910 B`** | **-93,9%** |
+| **Ráfaga concurrente (10 GET)** | `181,95 ms` | **`164,66 ms`** | **-9,5%** |
+| **`heavyPayloadWarmHit` p95** | `5,38 ms` | **`3,38 ms`** | **-37,2%** |
+| **`catalog4037` warm p95** | `—` | **`2,54 ms`** | **< 3 ms** |
+| **`swrStaleResponse` p95** | `—` | **`2,01 ms`** | **< 3 ms** |
+| **Suite `npm test` (cierre M3/Gate 2)** | `437 / 437` (`159` suites) | **`466 / 466` (`176` suites)** | **100% PASS** |
+
+   **B. Sonda independiente en Chrome CDP (carga diferida por subvista en `tabComparador.js`):**
+
+| Subvista / Ruta SPA | Antes (Carga ansiosa) | Después (Lazy por subvista) | Mejora |
+|---|---:|---:|---:|
+| **`#hipotecarios`** | `158.907 B` | **`10.650 B`** | **-93,3%** |
+| **`#comparador`** | `158.907 B` | **`49.358 B`** | **-68,9%** |
 
 

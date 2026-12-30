@@ -8,7 +8,7 @@
 
 import { fetchIndecSeries } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatDate, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { formatValue, formatValueCompact, formatDate, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
 import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 
@@ -707,11 +707,60 @@ export const tabIndec = {
     }
 
     const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
+    const metric = appState.indec.activeMetric;
+
+    const formatIndecTick = (v) => {
+      const num = Number(v);
+      if (!Number.isFinite(num)) return '-';
+      if (metric === 'ipc' || metric === 'emae') {
+        return `${num.toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
+      }
+      if (metric === 'salarios') {
+        return num.toLocaleString('es-AR', { minimumFractionDigits: 0, maximumFractionDigits: 1 });
+      }
+      if (metric === 'comercio') {
+        return `US$ ${formatValueCompact(num)} M`;
+      }
+      if (metric === 'canastas') {
+        return `$ ${formatValueCompact(num)}`;
+      }
+      return formatValueCompact(num);
+    };
+
+    const formatIndecTooltip = (ctxItem) => {
+      const val = ctxItem.raw;
+      const dsLabel = ctxItem.dataset?.label || '';
+      if (val === null || val === undefined || isNaN(val)) return ` ${dsLabel}: -`;
+      const num = Number(val);
+      let formatted;
+      if (metric === 'ipc' || metric === 'emae') {
+        formatted = `${num.toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
+      } else if (metric === 'salarios') {
+        formatted = num.toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      } else if (metric === 'comercio') {
+        formatted = `US$ ${formatValue(num)} M`;
+      } else if (metric === 'canastas') {
+        formatted = `$ ${formatValue(num)}`;
+      } else {
+        formatted = formatValue(num);
+      }
+      return ` ${dsLabel}: ${formatted}`;
+    };
 
     if (appState.indec.chart) {
       appState.indec.chart.data.labels = labels;
       appState.indec.chart.data.datasets = datasets;
       appState.indec.chart.options.animation = isLargeDataset ? false : undefined;
+      appState.indec.chart.options.interaction = { mode: 'index', intersect: false };
+      if (appState.indec.chart.options?.scales?.y?.ticks) {
+        appState.indec.chart.options.scales.y.ticks.callback = formatIndecTick;
+      }
+      if (appState.indec.chart.options?.plugins?.tooltip) {
+        appState.indec.chart.options.plugins.tooltip.callbacks = {
+          ...(appState.indec.chart.options.plugins.tooltip.callbacks || {}),
+          label: formatIndecTooltip
+        };
+      }
       appState.indec.chart.update(isLargeDataset ? 'none' : 'active');
       return;
     }
@@ -724,6 +773,10 @@ export const tabIndec = {
         responsive: true,
         maintainAspectRatio: false,
         animation: isLargeDataset ? false : undefined,
+        interaction: {
+          mode: 'index',
+          intersect: false
+        },
         plugins: {
           legend: { display: true, labels: { color: textColor, font: { family: 'Inter', size: 11 } } },
           tooltip: {
@@ -732,11 +785,20 @@ export const tabIndec = {
             bodyColor: isDark ? '#94a3b8' : '#64748b',
             borderColor: gridColor,
             borderWidth: 1,
+            callbacks: {
+              label: formatIndecTooltip
+            }
           }
         },
         scales: {
-          x: { grid: { display: false }, ticks: { color: textColor } },
-          y: { grid: { color: gridColor }, ticks: { color: textColor } }
+          x: { grid: { display: false }, ticks: { color: textColor, maxTicksLimit: typeof window !== 'undefined' && window.innerWidth < 600 ? 6 : 12 } },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              callback: formatIndecTick
+            }
+          }
         }
       }
     });

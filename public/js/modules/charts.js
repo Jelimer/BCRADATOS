@@ -269,13 +269,18 @@ export function updateChartThemeAll(isDark) {
       }
     }
 
-    // Actualizar colores dependientes del tema en datasets (ej. Dólar Oficial)
+    // Actualizar colores dependientes del tema en datasets (ej. Dólar Oficial y gradientes)
     if (chart.data?.datasets && Array.isArray(chart.data.datasets)) {
       chart.data.datasets.forEach(ds => {
         if (ds.label && ds.label.includes('Oficial')) {
           if (ds.borderColor === '#ffffff' || ds.borderColor === '#0f172a' || ds.borderColor === '#1e293b' || ds.borderColor === '#f8fafc') {
             ds.borderColor = isDark ? '#ffffff' : '#0f172a';
           }
+        }
+        if (chart.config?.type === 'line' && typeof ds._themeGradientFactory === 'function' && chart.ctx) {
+          try {
+            ds.backgroundColor = ds._themeGradientFactory(chart.ctx, isDark);
+          } catch (_) {}
         }
       });
     }

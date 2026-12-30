@@ -4,43 +4,71 @@
  * Incorpora timeout configurable, abort controller y normalización de errores.
  */
 
+const inFlightGetRequests = new Map();
+
 /**
- * Realiza un fetch con límite de tiempo (timeout) por AbortController.
+ * Realiza un fetch con límite de tiempo (timeout) por AbortController
+ * y deduplicación single-flight para peticiones GET concurrentes sin signal externo.
  * @param {string} resource 
  * @param {RequestInit & { timeout?: number }} [options={}] 
  * @returns {Promise<Response>}
  */
 export async function fetchWithTimeout(resource, options = {}) {
   const { timeout = 10000, signal: externalSignal, ...fetchOptions } = options;
-  const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), timeout);
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const key = typeof resource === 'string' ? resource : String(resource?.url || resource);
+  const canDeduplicate = method === 'GET' && !externalSignal && !fetchOptions.body && !fetchOptions.headers;
 
-  let onExternalAbort = null;
-  if (externalSignal) {
-    if (externalSignal.aborted) {
+  if (canDeduplicate && inFlightGetRequests.has(key)) {
+    const sharedRes = await inFlightGetRequests.get(key);
+    return typeof sharedRes?.clone === 'function' ? sharedRes.clone() : sharedRes;
+  }
+
+  const execute = async () => {
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), timeout);
+
+    let onExternalAbort = null;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timerId);
+        controller.abort();
+      } else {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const response = await fetch(resource, {
+        ...fetchOptions,
+        signal: controller.signal
+      });
       clearTimeout(timerId);
-      controller.abort();
-    } else {
-      onExternalAbort = () => controller.abort();
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      return response;
+    } catch (error) {
+      clearTimeout(timerId);
+      throw error;
+    } finally {
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
+  };
+
+  if (!canDeduplicate) {
+    return execute();
   }
 
-  try {
-    const response = await fetch(resource, {
-      ...fetchOptions,
-      signal: controller.signal
-    });
-    clearTimeout(timerId);
-    return response;
-  } catch (error) {
-    clearTimeout(timerId);
-    throw error;
-  } finally {
-    if (externalSignal && onExternalAbort) {
-      externalSignal.removeEventListener('abort', onExternalAbort);
+  const sharedPromise = execute().finally(() => {
+    if (inFlightGetRequests.get(key) === sharedPromise) {
+      inFlightGetRequests.delete(key);
     }
-  }
+  });
+  inFlightGetRequests.set(key, sharedPromise);
+
+  const res = await sharedPromise;
+  return typeof res?.clone === 'function' ? res.clone() : res;
 }
 
 /**
@@ -217,6 +245,13 @@ export async function fetchBymaIndicadores({ forceRefresh = false } = {}) {
   return await parseJsonResponse(res, 'Error al consultar indicadores de bonos');
 }
 
+export async function fetchRiesgoPaisHistorico({ limit = 365, forceRefresh = false } = {}) {
+  const safeLimit = limit === 'all' ? 'all' : Math.max(1, Math.min(10000, Number(limit) || 365));
+  const url = withNoCache(`/api/finanzas/riesgo-pais/historico?limit=${encodeURIComponent(String(safeLimit))}`, forceRefresh);
+  const res = await fetchWithTimeout(url, { timeout: 18000 });
+  return await parseJsonResponse(res, 'Error al consultar histórico de Riesgo País');
+}
+
 // ==========================================
 // 5. ENDPOINTS COMPARADOR (RÉGIMEN DE TRANSPARENCIA BCRA)
 // ==========================================
@@ -301,8 +336,13 @@ export async function fetchUsdtArsFallback() {
   return await parseJsonResponse(res, 'Error al obtener cotización de respaldo USDT/ARS');
 }
 
-export async function fetchFinanzasRendimientos(moneda = 'ARS') {
-  const url = moneda ? `/api/finanzas/rendimientos?moneda=${encodeURIComponent(moneda)}` : '/api/finanzas/rendimientos';
-  const res = await fetchWithTimeout(url, { timeout: 15000 });
+export async function fetchFinanzasRendimientos(moneda = 'ARS', { forceRefresh = false } = {}) {
+  const baseUrl = moneda ? `/api/finanzas/rendimientos?moneda=${encodeURIComponent(moneda)}` : '/api/finanzas/rendimientos';
+  const res = await fetchWithTimeout(withNoCache(baseUrl, forceRefresh), { timeout: 15000 });
   return await parseJsonResponse(res, 'Error al obtener rendimientos fintech');
+}
+
+export async function fetchCauciones({ forceRefresh = false } = {}) {
+  const res = await fetchWithTimeout(withNoCache('/api/finanzas/cauciones', forceRefresh), { timeout: 12000 });
+  return await parseJsonResponse(res, 'Error al obtener curva de cauciones bursátiles');
 }

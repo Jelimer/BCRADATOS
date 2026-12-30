@@ -114,6 +114,8 @@ const CRIPTOYA_FALLBACK_DOLAR_KEY = 'criptoya:last_valid_dolar';
 const CRIPTOYA_FALLBACK_BANCOS_KEY = 'criptoya:last_valid_bancos';
 const CRIPTOYA_FALLBACK_INDICADORES_KEY = 'criptoya:last_valid_indicadores';
 const FINANZAS_FALLBACK_RENDIMIENTOS_KEY = 'finanzas:last_valid_rendimientos';
+const FINANZAS_FALLBACK_CAUCIONES_KEY = 'finanzas:last_valid_cauciones';
+const FINANZAS_FALLBACK_RIESGO_HIST_KEY = 'finanzas:last_valid_riesgo_pais_hist';
 const TRANSPARENCIA_TARJETAS_FALLBACK_KEY = 'transparencia:last_valid_tarjetas';
 const TRANSPARENCIA_PRENDARIOS_FALLBACK_KEY = 'transparencia:last_valid_prendarios';
 const TRANSPARENCIA_CAJAS_FALLBACK_KEY = 'transparencia:last_valid_cajas_ahorro';
@@ -556,8 +558,8 @@ const BCRA_OVERVIEW_SPECS = [
   { idVariable: 26, title: 'Préstamos Sector Privado', group: 'monetarios', unit: 'M ARS', format: 'ars_m', icon: 'fa-briefcase', accent: 'indigo' }
 ];
 
-// Catálogo completo de todas las variables monetarias (TTL: 24h)
-app.get('/api/monetarias', cacheMiddleware('CATALOG'), async (req, res, next) => {
+// Catálogo completo de todas las variables monetarias (TTL: 24h, SWR: 24h)
+app.get('/api/monetarias', cacheMiddleware('CATALOG', { staleWhileRevalidate: true, staleTtlSeconds: 86400, swrTimeoutMs: 35000 }), async (req, res, next) => {
   try {
     const categoria = req.query.categoria ? String(req.query.categoria) : undefined;
     const slim = req.query.slim === 'true';
@@ -653,9 +655,9 @@ app.get('/api/monetarias/resumen', cacheMiddleware('HISTORICAL_SERIES', { staleW
       };
     };
 
-    // Ejecutar en lotes paralelos de hasta 6 peticiones simultáneas para no saturar BCRA
+    // Ejecutar en lotes paralelos de hasta 8 peticiones simultáneas para optimizar latencia en frío
     const results = [];
-    const batchSize = 6;
+    const batchSize = 8;
     for (let i = 0; i < BCRA_OVERVIEW_SPECS.length; i += batchSize) {
       const batch = BCRA_OVERVIEW_SPECS.slice(i, i + batchSize);
       const settled = await Promise.all(batch.map(fetchSeriesForSpec));
@@ -710,7 +712,7 @@ app.get('/api/monetarias/:id', (req, res, next) => {
     });
   }
   next();
-}, cacheMiddleware('HISTORICAL_SERIES'), async (req, res, next) => {
+}, cacheMiddleware('HISTORICAL_SERIES', { staleWhileRevalidate: true, staleTtlSeconds: 7200, swrTimeoutMs: 35000 }), async (req, res, next) => {
   const { id } = req.params;
   try {
     const upstreamParams = { ...req.query };
@@ -745,8 +747,8 @@ app.get('/api/monetarias/:id', (req, res, next) => {
   }
 });
 
-// Diccionario metodológico completo del BCRA (TTL: 24h)
-app.get('/api/metodologia', cacheMiddleware('CATALOG'), async (req, res, next) => {
+// Diccionario metodológico completo del BCRA (TTL: 24h, SWR: 24h)
+app.get('/api/metodologia', cacheMiddleware('CATALOG', { staleWhileRevalidate: true, staleTtlSeconds: 86400, swrTimeoutMs: 35000 }), async (req, res, next) => {
   try {
     const data = await bcraCatalogService.getFullMetodologiaCatalog();
     res.json(data);
@@ -1180,16 +1182,35 @@ app.get('/api/byma/indicadores', cacheMiddleware(60, { staleWhileRevalidate: tru
   try {
     const cachedRiesgoPais = cacheService.get(BYMA_FALLBACK_RIESGO_PAIS_KEY);
     let riesgoPais = cachedRiesgoPais || { valor: 490, fecha: new Date().toISOString().split('T')[0], var: 0 };
+    let rpUpdated = false;
+
     try {
-      const rpRes = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/ultimo`, {
+      const rpActualRes = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/actual`, {
         timeout: httpClient.TIMEOUTS.LIVE_MARKET
-      });
-      if (rpRes.data && rpRes.data.valor) {
-        riesgoPais = rpRes.data;
-        cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, rpRes.data, cacheService.TTL.FALLBACK_PERSISTENT);
+      }, { retries: 0 });
+      const rpActualVal = rpActualRes.data?.valor;
+      if (rpActualVal !== null && rpActualVal !== undefined && rpActualVal !== '' && Number.isFinite(Number(rpActualVal)) && Number(rpActualVal) > 0) {
+        riesgoPais = rpActualRes.data;
+        cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, rpActualRes.data, cacheService.TTL.FALLBACK_PERSISTENT);
+        rpUpdated = true;
       }
-    } catch (e) {
-      console.warn('[Indicadores Bonos] Error consultando Riesgo País:', e.message);
+    } catch (actualErr) {
+      console.warn('[Indicadores Bonos] /riesgo-pais/actual no disponible, intentando /ultimo:', actualErr.message);
+    }
+
+    if (!rpUpdated) {
+      try {
+        const rpRes = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/ultimo`, {
+          timeout: httpClient.TIMEOUTS.LIVE_MARKET
+        });
+        const rpUltimoVal = rpRes.data?.valor;
+        if (rpUltimoVal !== null && rpUltimoVal !== undefined && rpUltimoVal !== '' && Number.isFinite(Number(rpUltimoVal)) && Number(rpUltimoVal) > 0) {
+          riesgoPais = rpRes.data;
+          cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, rpRes.data, cacheService.TTL.FALLBACK_PERSISTENT);
+        }
+      } catch (e) {
+        console.warn('[Indicadores Bonos] Error consultando Riesgo País (/ultimo):', e.message);
+      }
     }
 
     const panel = getFallbackBondsPanel();
@@ -1267,7 +1288,7 @@ app.use(
     /^\/(PlazosFijos|PaquetesProductos|Comisiones|CajasAhorros|TarjetasCredito|Prestamos(\/(Personales|Hipotecarios|Prendarios))?)$/,
     'Subruta de BCRA Transparencia no permitida.'
   ),
-  cacheMiddleware('TRANSPARENCY'),
+  cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 3600 }),
   async (req, res, next) => {
   const targetUrl = `${BCRA_TRANSPARENCIA_BASE}${req.path}`;
   try {
@@ -1670,7 +1691,7 @@ async function resolveLiveHipotecarios(bypassCache = false) {
   return buildCuratedHipotecariosSummary();
 }
 
-app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 3600 }), async (req, res) => {
   const bypassCache = req.query.nocache === 'true';
   const [uva, hipo] = await Promise.all([
     resolveLiveUva(bypassCache),
@@ -1691,8 +1712,8 @@ app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY'), asyn
   });
 });
 
-// Tarjetas de Crédito normalizadas desde BCRA Transparencia v1.0 (TTL: 30m, fallback persistente 7d y HTTP 200 en frío)
-app.get('/api/transparencia/tarjetas', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+// Tarjetas de Crédito normalizadas desde BCRA Transparencia v1.0 (TTL: 30m, SWR: 1h, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/transparencia/tarjetas', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 3600 }), async (req, res) => {
   try {
     const response = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/TarjetasCredito`, {
       timeout: httpClient.TIMEOUTS.HEAVY_SERIES
@@ -1729,8 +1750,8 @@ app.get('/api/transparencia/tarjetas', cacheMiddleware('TRANSPARENCY'), async (r
   });
 });
 
-// Préstamos Prendarios normalizados desde BCRA Transparencia v1.0 (TTL: 30m, fallback persistente 7d y HTTP 200 en frío)
-app.get('/api/transparencia/prendarios', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+// Préstamos Prendarios normalizados desde BCRA Transparencia v1.0 (TTL: 30m, SWR: 1h, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/transparencia/prendarios', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 3600 }), async (req, res) => {
   try {
     const response = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/Prestamos/Prendarios`, {
       timeout: httpClient.TIMEOUTS.HEAVY_SERIES
@@ -1767,8 +1788,8 @@ app.get('/api/transparencia/prendarios', cacheMiddleware('TRANSPARENCY'), async 
   });
 });
 
-// Cajas de Ahorro normalizadas desde BCRA Transparencia v1.0 (TTL: 30m, fallback persistente 7d y HTTP 200 en frío)
-app.get('/api/transparencia/cajas-ahorro', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
+// Cajas de Ahorro normalizadas desde BCRA Transparencia v1.0 (TTL: 30m, SWR: 1h, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/transparencia/cajas-ahorro', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 3600 }), async (req, res) => {
   try {
     const response = await httpClient.get(`${BCRA_TRANSPARENCIA_BASE}/CajasAhorros`, {
       timeout: httpClient.TIMEOUTS.HEAVY_SERIES
@@ -2012,12 +2033,12 @@ app.use(
   }
 });
 
-// Proxy para ArgentinaDatos (Series históricas de inflación, dólar, UVA, tasas) (TTL: 1h)
+// Proxy para ArgentinaDatos (Series históricas de inflación, dólar, UVA, CER, tasas, cauciones) (TTL: 1h)
 app.use(
   '/api/argentinadatos',
   requireGetOrHead,
   validateProxySubpath(
-    /^\/(cotizaciones\/dolares(\/(oficial|blue|bolsa|contadoconliqui|tarjeta|mayorista|cripto))?|finanzas\/(indices\/(inflacion|inflacionInteranual|uva|riesgo-pais(\/ultimo)?)|tasas\/(plazoFijo|depositos30Dias|plazoFijoPrecancelable|plazoFijoUvaPagoPeriodico)|rendimientos))$/,
+    /^\/(cotizaciones\/dolares(\/(oficial|blue|bolsa|contadoconliqui|tarjeta|mayorista|cripto))?|finanzas\/(indices\/(inflacion|inflacionInteranual|uva|cer|riesgo-pais(\/(ultimo|actual))?)|tasas\/(plazoFijo|plazoFijoUsd|depositos30Dias|plazoFijoPrecancelable|plazoFijoUvaPagoPeriodico)|cauciones\/(ars|usd)|cuentas-remuneradas-usd|rendimientos))$/,
     'Subruta de ArgentinaDatos no permitida.'
   ),
   cacheMiddleware('HISTORICAL_SERIES'),
@@ -2218,19 +2239,23 @@ app.get('/api/mercado/cotizaciones-live', cacheMiddleware(15, { staleWhileRevali
   }
 });
 
-// Panel consolidado de Plazos Fijos actuales (33 bancos TNA Clientes/No Clientes + UVA Precancelable + Referencias BCRA)
+// Panel consolidado de Plazos Fijos actuales (bancos TNA Clientes/No Clientes + UVA Precancelable + USD + Referencias BCRA)
 app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 1800 }), async (req, res) => {
   try {
-    const [argPfRes, argPrecRes, bcra12Res, bcra7Res, bcra44Res] = await Promise.allSettled([
+    const [argPfRes, argPrecRes, bcra12Res, bcra7Res, bcra44Res, argPfUsdRes, argCuentasUsdRes] = await Promise.allSettled([
       httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/plazoFijo`, { timeout: 6000 }, { retries: 0 }),
       httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/plazoFijoPrecancelable`, { timeout: 6000 }, { retries: 0 }),
       httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/12`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 }),
       httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/7`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 }),
-      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/44`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 })
+      httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/44`, { params: { limit: 1 }, timeout: 5000 }, { retries: 0 }),
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/plazoFijoUsd`, { timeout: 6000 }, { retries: 0 }),
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/cuentas-remuneradas-usd`, { timeout: 6000 }, { retries: 0 })
     ]);
 
     const argPfList = argPfRes.status === 'fulfilled' && Array.isArray(argPfRes.value.data) ? argPfRes.value.data : [];
     const argPrecList = argPrecRes.status === 'fulfilled' && Array.isArray(argPrecRes.value.data) ? argPrecRes.value.data : [];
+    const argPfUsdList = argPfUsdRes.status === 'fulfilled' && Array.isArray(argPfUsdRes.value.data) ? argPfUsdRes.value.data : [];
+    const argCuentasUsdList = argCuentasUsdRes.status === 'fulfilled' && Array.isArray(argCuentasUsdRes.value.data) ? argCuentasUsdRes.value.data : [];
 
     let bcraFallbackList = [];
     if (argPfList.length === 0) {
@@ -2243,6 +2268,8 @@ app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY', { st
     }
 
     const panel = schemaValidator.normalizePlazosFijosPanel(argPfList, bcraFallbackList, argPrecList);
+    const plazosFijosUsd = schemaValidator.normalizePlazosFijosUsd(argPfUsdList);
+    const cuentasRemuneradasUsd = schemaValidator.normalizeCuentasRemuneradasUsd(argCuentasUsdList);
 
     const pickLatestBcra = (settled) => {
       if (settled.status !== 'fulfilled') return { valor: 0, fecha: null };
@@ -2261,7 +2288,14 @@ app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY', { st
     if (panel.tradicionales.length === 0) {
       const snap = cacheService.get(PLAZOS_FIJOS_FALLBACK_PANEL_KEY);
       if (snap) {
-        return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+        return res.json({
+          ...snap,
+          plazosFijosUsd: plazosFijosUsd.length > 0 ? plazosFijosUsd : (snap.plazosFijosUsd || []),
+          cuentasRemuneradasUsd: cuentasRemuneradasUsd.length > 0 ? cuentasRemuneradasUsd : (snap.cuentasRemuneradasUsd || []),
+          isFallback: true,
+          cached: true,
+          timestamp: new Date().toISOString()
+        });
       }
     }
 
@@ -2272,6 +2306,8 @@ app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY', { st
       tradicionales: panel.tradicionales,
       results: panel.tradicionales,
       precancelablesUva: panel.precancelablesUva,
+      plazosFijosUsd,
+      cuentasRemuneradasUsd,
       referencias: {
         depositos30d: ref30d.valor,
         fechaDepositos30d: ref30d.fecha,
@@ -2300,8 +2336,8 @@ app.get('/api/finanzas/plazos-fijos/panel', cacheMiddleware('TRANSPARENCY', { st
   }
 });
 
-// Histórico consolidado de tasas de Plazo Fijo 30d, BADLAR, TAMAR y cruce mensual vs. Inflación (TTL: 1h)
-app.get('/api/finanzas/plazos-fijos/historico', cacheMiddleware('HISTORICAL_SERIES'), async (req, res) => {
+// Histórico consolidado de tasas de Plazo Fijo 30d, BADLAR, TAMAR y cruce mensual vs. Inflación (TTL: 1h, SWR: 2h)
+app.get('/api/finanzas/plazos-fijos/historico', cacheMiddleware('HISTORICAL_SERIES', { staleWhileRevalidate: true, staleTtlSeconds: 7200 }), async (req, res) => {
   try {
     const [dep30Res, bcra12Res, bcra7Res, bcra44Res, infRes] = await Promise.allSettled([
       httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/tasas/depositos30Dias`, { timeout: 8000 }, { retries: 0 }),
@@ -2357,6 +2393,151 @@ app.get('/api/finanzas/plazos-fijos/historico', cacheMiddleware('HISTORICAL_SERI
     const { status, body } = formatUpstreamError(error, 'Error al obtener histórico de tasas de plazos fijos');
     res.status(status).json(body);
   }
+});
+
+// Curva de Cauciones Bursátiles ARS/USD (TTL: 60s, SWR: 300s, fallback persistente 7d y HTTP 200 en frío)
+app.get('/api/finanzas/cauciones', cacheMiddleware(60, { staleWhileRevalidate: true, staleTtlSeconds: 300 }), async (req, res) => {
+  const emptyResumen = {
+    plazosArs: 0,
+    plazosUsd: 0,
+    tasaCortaArs: 0,
+    mejorTasaArs: 0,
+    volumenTotalArs: 0,
+    tasaCortaUsd: 0,
+    mejorTasaUsd: 0,
+    volumenTotalUsd: 0,
+    fechaOperacion: null
+  };
+
+  try {
+    const [arsRes, usdRes] = await Promise.allSettled([
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/cauciones/ars`, { timeout: httpClient.TIMEOUTS.LIVE_MARKET }, { retries: 0 }),
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/cauciones/usd`, { timeout: httpClient.TIMEOUTS.LIVE_MARKET }, { retries: 0 })
+    ]);
+
+    const rawArs = arsRes.status === 'fulfilled' && Array.isArray(arsRes.value.data) ? arsRes.value.data : [];
+    const rawUsd = usdRes.status === 'fulfilled' && Array.isArray(usdRes.value.data) ? usdRes.value.data : [];
+
+    const normalized = schemaValidator.normalizeCaucionesData(rawArs, rawUsd);
+
+    if (normalized.ars.length === 0 && normalized.usd.length === 0) {
+      const snap = cacheService.get(FINANZAS_FALLBACK_CAUCIONES_KEY);
+      if (snap) {
+        return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+      }
+      return res.json({
+        status: 200,
+        ars: [],
+        usd: [],
+        resumen: emptyResumen,
+        isFallback: true,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const payload = {
+      status: 200,
+      ars: normalized.ars,
+      usd: normalized.usd,
+      resumen: normalized.resumen,
+      isFallback: false,
+      timestamp: new Date().toISOString()
+    };
+
+    cacheService.set(FINANZAS_FALLBACK_CAUCIONES_KEY, payload, cacheService.TTL.FALLBACK_PERSISTENT);
+    return res.json(payload);
+  } catch (error) {
+    console.warn('[Finanzas Cauciones] Error consultando cauciones:', error.message);
+    const snap = cacheService.get(FINANZAS_FALLBACK_CAUCIONES_KEY);
+    if (snap) {
+      return res.json({ ...snap, isFallback: true, cached: true, timestamp: new Date().toISOString() });
+    }
+    return res.json({
+      status: 200,
+      ars: [],
+      usd: [],
+      resumen: emptyResumen,
+      isFallback: true,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+// Serie histórica de Riesgo País (EMBI+) ordenada cronológicamente y deduplicada (TTL: 1h, SWR: 2h)
+app.get('/api/finanzas/riesgo-pais/historico', (req, res, next) => {
+  const rawLimit = req.query.limit;
+  if (rawLimit === undefined || rawLimit === '') {
+    res.locals.rpLimit = 365;
+    return next();
+  }
+  const cleanLimit = String(rawLimit).trim();
+  if (cleanLimit.toLowerCase() === 'all') {
+    res.locals.rpLimit = null;
+    return next();
+  }
+  if (/^-?\d+$/.test(cleanLimit)) {
+    const parsed = parseInt(cleanLimit, 10);
+    if (parsed <= 0 || parsed > 10000) {
+      res.locals.rpLimit = 365;
+    } else {
+      res.locals.rpLimit = parsed;
+    }
+    return next();
+  }
+  return res.status(400).json({
+    error: true,
+    status: 400,
+    message: 'Parámetro limit inválido. Use un entero positivo (1-10000) o "all".',
+    path: req.originalUrl
+  });
+}, cacheMiddleware('HISTORICAL_SERIES', { staleWhileRevalidate: true, staleTtlSeconds: 7200 }), async (req, res) => {
+  const limit = res.locals.rpLimit;
+
+  const respondWithSeries = (fullResults, latest, isFallback, isCached = false) => {
+    const sliced = limit ? fullResults.slice(-limit) : fullResults;
+    const payload = {
+      status: 200,
+      count: sliced.length,
+      results: sliced,
+      latest,
+      isFallback,
+      timestamp: new Date().toISOString()
+    };
+    if (isCached) payload.cached = true;
+    return res.json(payload);
+  };
+
+  try {
+    const response = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais`, {
+      timeout: httpClient.TIMEOUTS.HEAVY_SERIES
+    }, { retries: 0 });
+
+    const normalized = schemaValidator.normalizeRiesgoPaisHistorico(response.data);
+    if (normalized.results.length > 0) {
+      cacheService.set(
+        FINANZAS_FALLBACK_RIESGO_HIST_KEY,
+        { results: normalized.results, latest: normalized.latest },
+        cacheService.TTL.FALLBACK_PERSISTENT
+      );
+      return respondWithSeries(normalized.results, normalized.latest, false);
+    }
+  } catch (error) {
+    console.warn('[Riesgo País Histórico] Error consultando serie histórica:', error.message);
+  }
+
+  const snap = cacheService.get(FINANZAS_FALLBACK_RIESGO_HIST_KEY);
+  if (snap && Array.isArray(snap.results) && snap.results.length > 0) {
+    return respondWithSeries(snap.results, snap.latest || snap.results[snap.results.length - 1], true, true);
+  }
+
+  return res.json({
+    status: 200,
+    count: 0,
+    results: [],
+    latest: null,
+    isFallback: true,
+    timestamp: new Date().toISOString()
+  });
 });
 
 // ==========================================
@@ -2540,19 +2721,52 @@ app.get('/api/criptoya/bancos', cacheMiddleware(cacheService.TTL.BANCOS), async 
   }
 });
 
-// Rendimientos APY y mensuales de cuentas remuneradas fintech y stablecoins (TTL: 30m / 1800s)
+// Rendimientos APY y mensuales de cuentas remuneradas fintech, stablecoins y cuentas USD (TTL: 30m / 1800s)
 app.get('/api/finanzas/rendimientos', cacheMiddleware('TRANSPARENCY'), async (req, res) => {
-  const monedaFilter = req.query.moneda ? String(req.query.moneda).trim().toUpperCase() : null;
+  const rawMoneda = req.query.moneda ? String(req.query.moneda).trim().toUpperCase() : null;
+  const monedaFilter = (rawMoneda && rawMoneda !== 'TODAS') ? rawMoneda : null;
+  const includeUsdCuentas = !monedaFilter || monedaFilter === 'USD';
   const fallbackKey = monedaFilter
     ? `${FINANZAS_FALLBACK_RENDIMIENTOS_KEY}:${monedaFilter}`
     : FINANZAS_FALLBACK_RENDIMIENTOS_KEY;
 
   try {
-    const response = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/rendimientos`, {
-      timeout: httpClient.TIMEOUTS.STANDARD
-    });
+    const requests = [
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/rendimientos`, {
+        timeout: httpClient.TIMEOUTS.STANDARD
+      })
+    ];
+    if (includeUsdCuentas) {
+      requests.push(
+        httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/cuentas-remuneradas-usd`, {
+          timeout: httpClient.TIMEOUTS.STANDARD
+        }, { retries: 0 })
+      );
+    }
 
-    const normalized = schemaValidator.normalizeRendimientosData(response.data, monedaFilter);
+    const settled = await Promise.allSettled(requests);
+    const rendSettled = settled[0];
+    const cuentasUsdSettled = includeUsdCuentas ? settled[1] : null;
+
+    if (rendSettled.status !== 'fulfilled' && (!cuentasUsdSettled || cuentasUsdSettled.status !== 'fulfilled')) {
+      throw rendSettled.reason || new Error('Falló la consulta a rendimientos de ArgentinaDatos');
+    }
+
+    const rawRendimientos = rendSettled.status === 'fulfilled' ? rendSettled.value.data : [];
+    const normalized = schemaValidator.normalizeRendimientosData(rawRendimientos, monedaFilter);
+
+    if (includeUsdCuentas && cuentasUsdSettled && cuentasUsdSettled.status === 'fulfilled') {
+      const cuentasUsd = schemaValidator.normalizeCuentasRemuneradasUsd(cuentasUsdSettled.value.data);
+      const seenKeys = new Set(normalized.map((item) => `${item.entidad}|${item.moneda}`));
+      for (const c of cuentasUsd) {
+        const key = `${c.entidad}|USD`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          normalized.push(c);
+        }
+      }
+      normalized.sort((a, b) => b.apy - a.apy);
+    }
 
     // Guardar snapshot de contingencia
     cacheService.set(fallbackKey, normalized, cacheService.TTL.FALLBACK_PERSISTENT);

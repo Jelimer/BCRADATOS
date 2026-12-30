@@ -436,6 +436,7 @@ body.dark-theme {
    ========================================================================== */
 .main-content {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 100vh;
@@ -447,6 +448,8 @@ body.dark-theme {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
+  max-width: 100%;
   background-color: var(--bg-secondary);
   border-bottom: 1px solid var(--border-color);
   position: sticky;
@@ -459,6 +462,8 @@ body.dark-theme {
   display: flex;
   align-items: center;
   gap: 16px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .toggle-sidebar-btn {
@@ -469,6 +474,7 @@ body.dark-theme {
   font-size: 20px;
   cursor: pointer;
   padding: 4px;
+  flex-shrink: 0;
 }
 
 .section-title {
@@ -476,12 +482,16 @@ body.dark-theme {
   font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.5px;
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .top-bar-right {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .theme-toggle-btn {
@@ -490,6 +500,7 @@ body.dark-theme {
   color: var(--text-primary);
   width: 40px;
   height: 40px;
+  flex-shrink: 0;
   border-radius: var(--radius-sm);
   cursor: pointer;
   display: flex;
@@ -1229,6 +1240,8 @@ body:not(.dark-theme) .loading-overlay {
   display: flex;
   flex-direction: column;
   gap: 24px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* KPI Cards Layout */
@@ -1245,6 +1258,7 @@ body:not(.dark-theme) .loading-overlay {
   border-radius: var(--radius-md);
   padding: 20px;
   min-height: 94px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 16px;
@@ -1315,6 +1329,7 @@ body.dark-theme .change-color.negative {
   display: flex;
   flex-direction: column;
   flex: 1;
+  min-width: 0;
 }
 
 .kpi-label {
@@ -1346,6 +1361,8 @@ body.dark-theme .change-color.negative {
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);
   padding: 30px;
+  min-width: 0;
+  max-width: 100%;
   box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
@@ -1549,6 +1566,8 @@ body.dark-theme .change-color.negative {
 
 /* Table Design */
 .table-wrapper {
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
@@ -1846,22 +1865,88 @@ body:not(.dark-theme) .data-table tbody tr:hover {
 }
 
 @media (max-width: 768px) {
+  .top-bar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 64px;
+    padding: 10px 14px;
+    gap: 8px;
+    max-width: 100%;
+  }
+
+  .top-bar-left {
+    flex: 1 1 180px;
+    min-width: 0;
+    gap: 10px;
+  }
+
+  .section-title {
+    font-size: clamp(1rem, 4vw, 1.25rem);
+    line-height: 1.25;
+    white-space: normal;
+  }
+
+  .top-bar-right {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 8px;
+    margin-left: auto;
+    justify-content: flex-end;
+  }
+
+  .theme-toggle-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .dashboard-viewport {
+    padding: 14px;
+  }
+
+  .main-card {
+    padding: 16px;
+  }
+
   .card-header-controls {
     flex-direction: column;
     align-items: stretch;
   }
   
   .quick-ranges {
-    justify-content: center;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 4px;
   }
   
   .date-picker-group {
-    justify-content: space-between;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .date-input-wrapper {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+
+  .date-input-wrapper input {
+    width: 100%;
+    min-width: 0;
   }
   
   .card-actions {
     display: flex;
-    justify-content: flex-end;
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+
+  .card-actions .btn {
+    margin-left: 0 !important;
   }
   
   .kpi-row {
@@ -1870,6 +1955,18 @@ body:not(.dark-theme) .data-table tbody tr:hover {
 }
 
 @media (max-width: 480px) {
+  .top-bar {
+    padding: 10px 12px;
+  }
+
+  .main-card {
+    padding: 14px;
+  }
+
+  .dashboard-viewport {
+    padding: 12px;
+  }
+
   .kpi-row {
     grid-template-columns: 1fr;
   }
@@ -2019,6 +2116,8 @@ body.dark-theme .pill-btn.active {
   flex-direction: column;
   gap: 24px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   animation: fadeIn 0.4s ease;
 }
 
@@ -2128,6 +2227,8 @@ body.dark-theme #cardDolarOficial:hover { border-color: rgba(255, 255, 255, 0.4)
 .byma-list-card {
   padding: 24px;
   height: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2158,6 +2259,8 @@ body.dark-theme #cardDolarOficial:hover { border-color: rgba(255, 255, 255, 0.4)
 }
 
 .byma-table-wrapper {
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   overflow-y: auto;
   flex: 1;
@@ -2305,8 +2408,36 @@ body.dark-theme #cardDolarOficial:hover { border-color: rgba(255, 255, 255, 0.4)
 /* Panel de Información del Bono Seleccionado */
 .byma-info-card {
   height: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 30px;
   overflow-y: auto;
+}
+
+.byma-chart-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.byma-riesgo-card {
+  padding: 24px;
+}
+
+.byma-riesgo-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.comparador-chart-card {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 18px;
+  margin-bottom: 12px;
 }
 
 .byma-info-header {
@@ -3018,7 +3149,7 @@ select:focus-visible,
 
 @media (max-width: 600px) {
   .freshness-badge {
-    max-width: 145px;
+    max-width: min(195px, 100%);
     font-size: 10.5px;
     padding: 4px 8px;
   }

@@ -1,0 +1,218 @@
+{
+  "schemaVersion": "1.0.0",
+  "capturedAt": "2026-12-30T15:55:25.033Z",
+  "phase": "post_change",
+  "environment": {
+    "nodeVersion": "v22.18.0",
+    "platform": "win32",
+    "arch": "x64",
+    "browser": "Chrome/159.0.8154.113"
+  },
+  "benchmarks": {
+    "coldStart": {
+      "runs": 5,
+      "samplesMs": [
+        314.61,
+        297.88,
+        282.53,
+        228.82,
+        213.12
+      ],
+      "avgMs": 267.39,
+      "p50Ms": 282.53,
+      "p95Ms": 314.61,
+      "minMs": 213.12,
+      "maxMs": 314.61
+    },
+    "concurrentBurst": {
+      "concurrency": 10,
+      "upstreamDelayMs": 120,
+      "upstreamCalls": 1,
+      "totalBurstMs": 184.98,
+      "p50Ms": 174.87,
+      "p95Ms": 177.75,
+      "minMs": 173.88,
+      "maxMs": 177.75,
+      "statusCounts": {
+        "200": 10
+      },
+      "xCacheCounts": {
+        "MISS": 1,
+        "HIT": 0,
+        "COALESCED": 9,
+        "BYPASS": 0,
+        "OTHER": 0
+      }
+    },
+    "bymaDegradedFlow": {
+      "panelPublicBonds": {
+        "status": 200,
+        "latencyMs": 461.17,
+        "rawBytes": 367076,
+        "gzipBytes": 28773,
+        "xCache": "MISS",
+        "isFallback": false,
+        "marketOpen": true,
+        "bondCount": 623,
+        "hasTechnicalSheetInPanel": false,
+        "hasHistoricalSeriesInPanel": false
+      },
+      "bondInfoAL30": {
+        "status": 200,
+        "latencyMs": 73.39,
+        "rawBytes": 1662,
+        "gzipBytes": 913,
+        "xCache": "MISS",
+        "isFallback": false
+      },
+      "historicoAL30": {
+        "status": 200,
+        "latencyMs": 78.97,
+        "rawBytes": 12927,
+        "gzipBytes": 5045,
+        "xCache": "MISS",
+        "isFallback": false
+      },
+      "totalFlowMs": 613.53
+    },
+    "staticRevalidation": {
+      "/": {
+        "status": 200,
+        "cacheControl": "no-cache, must-revalidate",
+        "pragma": null,
+        "etag": "W/\"231bc-1a2c7958574\"",
+        "rawBytes": 143804,
+        "gzipBytes": 22024,
+        "conditionalStatus": 304,
+        "conditionalWireBytes": 0
+      },
+      "/style.css": {
+        "status": 200,
+        "cacheControl": "no-cache, must-revalidate",
+        "pragma": null,
+        "etag": "W/\"17416-1a2c7a644db\"",
+        "rawBytes": 95254,
+        "gzipBytes": 16688,
+        "conditionalStatus": 304,
+        "conditionalWireBytes": 0
+      },
+      "/app.js": {
+        "status": 200,
+        "cacheControl": "no-cache, must-revalidate",
+        "pragma": null,
+        "etag": "W/\"292c-1a2b31da215\"",
+        "rawBytes": 10540,
+        "gzipBytes": 3086,
+        "conditionalStatus": 304,
+        "conditionalWireBytes": 0
+      }
+    },
+    "frontendMicrobenchmarks": {
+      "indecEmae1000": {
+        "points": 1000,
+        "iterations": 20,
+        "equivalent": true,
+        "findIndexPatternMs": {
+          "avgMs": 2.44,
+          "p50Ms": 2.19,
+          "p95Ms": 5.46
+        },
+        "mapLookupPatternMs": {
+          "avgMs": 0.3,
+          "p50Ms": 0.19,
+          "p95Ms": 0.32
+        },
+        "localeCompareSortMs": {
+          "avgMs": 0.59,
+          "p95Ms": 0.25
+        },
+        "lexicographicSortMs": {
+          "avgMs": 0.02,
+          "p95Ms": 0.05
+        }
+      },
+      "bcraChartPrep5000": {
+        "points": 5000,
+        "iterations": 50,
+        "equivalent": true,
+        "multiPassPatternMs": {
+          "avgMs": 0.87,
+          "p50Ms": 0.71,
+          "p95Ms": 1.92
+        },
+        "singlePassPatternMs": {
+          "avgMs": 0.77,
+          "p50Ms": 0.72,
+          "p95Ms": 1.4
+        }
+      }
+    },
+    "browserCDP": {
+      "skipped": false,
+      "browser": "Chrome/159.0.8154.113",
+      "initialLoad": {
+        "domContentLoadedMs": 207.5,
+        "loadEventMs": 302.9,
+        "firstPaintMs": 116,
+        "firstContentfulPaintMs": 116,
+        "totalDomNodes": 1949,
+        "localTransferredBytes": 233372,
+        "totalTransferredBytes": 552363,
+        "localRequestCount": 16,
+        "consoleErrorCount": 0,
+        "pageErrorCount": 0
+      },
+      "reload": {
+        "localTransferredBytes": 4910,
+        "totalTransferredBytes": 4910,
+        "localRequestCount": 16,
+        "status304Count": 14
+      },
+      "tabSwitchLatencyMs": {
+        "indec": 17.7,
+        "dolares": 33.8,
+        "byma": 34.1,
+        "comparador": 47.6,
+        "hipotecarios": 53.3,
+        "consultas": 50.3,
+        "bcra": 31,
+        "avgMs": 38.26,
+        "totalMs": 267.8
+      }
+    },
+    "phaseF": {
+      "catalog4037": {
+        "status": 200,
+        "coldMs": 23.76,
+        "rawBytes": 1250802,
+        "gzipBytes": 56712,
+        "warmAvgMs": 1.32,
+        "warmP50Ms": 0.94,
+        "warmP95Ms": 4.16
+      },
+      "swrStaleResponse": {
+        "initialStatus": 200,
+        "samples": 5,
+        "avgMs": 1.48,
+        "p50Ms": 1.26,
+        "p95Ms": 2.19
+      },
+      "heavyPayloadWarmHit": {
+        "status": 200,
+        "coldMs": 9.28,
+        "rawBytes": 672557,
+        "gzipBytes": 15186,
+        "warmAvgMs": 0.74,
+        "warmP50Ms": 0.7,
+        "warmP95Ms": 1.25
+      },
+      "comparadorFilterMicrobench": {
+        "rows": 500,
+        "iterations": 20,
+        "uncachedIntlAvgMs": 3.88,
+        "cachedIntlAvgMs": 0.11,
+        "cachedIntlP95Ms": 0.2
+      }
+    }
+  }
+}

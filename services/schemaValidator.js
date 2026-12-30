@@ -57,7 +57,15 @@ const NOMBRES_FINTECH = {
   tiendacrypto: 'Tienda Crypto',
   cocos: 'Cocos Capital',
   clarin: 'Clave',
-  astropay: 'AstroPay'
+  astropay: 'AstroPay',
+  lucamoney: 'Luca Money',
+  vesseo: 'Vesseo',
+  lunefi: 'Lunefi',
+  berry: 'Berry',
+  bna: 'Banco Nación',
+  galicia: 'Banco Galicia',
+  supervielle: 'Banco Supervielle',
+  iol: 'IOL InvertirOnline'
 };
 
 // ==========================================
@@ -161,12 +169,41 @@ function safeObject(val) {
 // 2. NORMALIZADORES DE ESQUEMAS FINANCIEROS
 // ==========================================
 
-/**
- * Extrae y sanitiza un nodo individual de cotización de dólar.
- * @private
- */
-function extractDolarItem(rawItem) {
-  const item = safeObject(rawItem);
+const MEP_CCL_NESTED_PATHS = [
+  ['al30', '24hs'],
+  ['al30', 'ci'],
+  ['gd30', '24hs'],
+  ['gd30', 'ci'],
+  ['24hs'],
+  ['ci']
+];
+
+const CRIPTO_DOLAR_NESTED_PATHS = [
+  ['usdt'],
+  ['usdc'],
+  ['ccb']
+];
+
+function isPositiveDolarNode(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+  return (
+    sanitizeNumber(node.price, 0) > 0 ||
+    sanitizeNumber(node.ask, 0) > 0 ||
+    sanitizeNumber(node.bid, 0) > 0
+  );
+}
+
+function getNestedDolarNode(root, pathSegments) {
+  let curr = root;
+  for (const key of pathSegments) {
+    if (!curr || typeof curr !== 'object' || Array.isArray(curr)) return null;
+    curr = curr[key];
+  }
+  return (curr && typeof curr === 'object' && !Array.isArray(curr)) ? curr : null;
+}
+
+function parseSingleDolarNode(rawNode) {
+  const item = safeObject(rawNode);
   const precio = sanitizeNumber(item.price !== undefined ? item.price : (item.ask || item.bid || 0));
   const compra = sanitizeNumber(item.bid !== undefined ? item.bid : (item.price || item.ask || 0));
   const venta = sanitizeNumber(item.ask !== undefined ? item.ask : (item.price || item.bid || 0));
@@ -180,6 +217,33 @@ function extractDolarItem(rawItem) {
     variacion,
     timestamp
   };
+}
+
+/**
+ * Extrae y sanitiza un nodo individual de cotización de dólar,
+ * soportando tanto objetos planos heredados como rutas anidadas por prioridad.
+ * @private
+ */
+function extractDolarItem(rawItem, nestedPaths = []) {
+  const item = safeObject(rawItem);
+
+  // 1. Formato plano directo (legado o tipos directos como oficial/blue/tarjeta/mayorista)
+  if (isPositiveDolarNode(item)) {
+    return parseSingleDolarNode(item);
+  }
+
+  // 2. Recorrido prioritario de nodos anidados (mep/ccl/cripto en esquema actual CriptoYa)
+  if (Array.isArray(nestedPaths) && nestedPaths.length > 0) {
+    for (const pathSegments of nestedPaths) {
+      const candidate = getNestedDolarNode(item, pathSegments);
+      if (isPositiveDolarNode(candidate)) {
+        return parseSingleDolarNode(candidate);
+      }
+    }
+    return { compra: 0, venta: 0, precio: 0, variacion: 0, timestamp: 0 };
+  }
+
+  return parseSingleDolarNode(item);
 }
 
 /**
@@ -202,9 +266,9 @@ function normalizeDolarData(rawDolar) {
 
   const oficial = extractDolarItem(data.oficial);
   const blue = extractDolarItem(data.blue);
-  const mep = extractDolarItem(data.mep);
-  const ccl = extractDolarItem(data.ccl);
-  const cripto = extractDolarItem(data.cripto);
+  const mep = extractDolarItem(data.mep, MEP_CCL_NESTED_PATHS);
+  const ccl = extractDolarItem(data.ccl, MEP_CCL_NESTED_PATHS);
+  const cripto = extractDolarItem(data.cripto, CRIPTO_DOLAR_NESTED_PATHS);
   const tarjeta = extractDolarItem(data.tarjeta);
   const mayorista = extractDolarItem(data.mayorista);
 
@@ -377,29 +441,74 @@ function normalizeBancosData(rawBancos) {
 
 /**
  * Normaliza la lista de rendimientos y cuentas remuneradas de ArgentinaDatos.
- * 
+ * Soporta tanto la estructura anidada actual ({ entidad, retiroUsdBancario, rendimientos: [...] })
+ * como el formato plano heredado ({ entidad, moneda, apy, fecha }).
+ *
  * @param {Array} rawRendimientos - Lista de rendimientos devuelta por ArgentinaDatos
- * @param {string|null} [filterMoneda=null] - Filtro opcional por moneda (ARS, USDT, etc.)
+ * @param {string|null} [filterMoneda=null] - Filtro opcional por moneda (ARS, USDT, USD, etc.)
  * @returns {Array} Lista de rendimientos normalizados y ordenados por APY descendente
  */
 function normalizeRendimientosData(rawRendimientos, filterMoneda = null) {
   const items = safeArray(rawRendimientos);
-  const filterUpper = filterMoneda ? String(filterMoneda).trim().toUpperCase() : null;
+  const rawFilter = filterMoneda ? String(filterMoneda).trim().toUpperCase() : null;
+  const filterUpper = (rawFilter && rawFilter !== 'TODAS') ? rawFilter : null;
 
   const results = [];
 
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
 
-    const moneda = (item.moneda || 'ARS').toUpperCase();
+    const entidadKey = String(item.entidad || '').toLowerCase().trim();
+    const nombre = NOMBRES_FINTECH[entidadKey] || NOMBRES_BANCOS[entidadKey] || (entidadKey ? entidadKey.toUpperCase() : 'Fintech');
+    const hasRetiroUsd = typeof item.retiroUsdBancario === 'boolean';
+
+    // 1. Estructura anidada actual: { entidad, retiroUsdBancario, rendimientos: [...] }
+    if (Array.isArray(item.rendimientos)) {
+      for (const sub of item.rendimientos) {
+        if (!sub || typeof sub !== 'object') continue;
+
+        const moneda = String(sub.moneda || item.moneda || 'ARS').trim().toUpperCase();
+        if (filterUpper && moneda !== filterUpper) {
+          continue;
+        }
+
+        const apy = Number(sanitizeNumber(sub.apy, 0).toFixed(2));
+        const rendimientoMensual = Number((apy / 12).toFixed(2));
+        const fecha = sanitizeDate(sub.fecha || item.fecha);
+
+        const normItem = {
+          entidad: entidadKey,
+          nombre,
+          moneda,
+          apy,
+          rendimientoMensual,
+          topeBonificado: (sub.bonusThreshold !== undefined && sub.bonusThreshold !== null)
+            ? sanitizeNumber(sub.bonusThreshold)
+            : null,
+          fecha
+        };
+
+        if (hasRetiroUsd) {
+          normItem.retiroUsdBancario = item.retiroUsdBancario;
+        }
+
+        if (sub.bonusValue !== undefined && sub.bonusValue !== null) {
+          normItem.bonoApy = Number(sanitizeNumber(sub.bonusValue, 0).toFixed(2));
+        }
+
+        results.push(normItem);
+      }
+      continue;
+    }
+
+    // 2. Estructura plana heredada: { entidad, moneda, apy, fecha }
+    const moneda = String(item.moneda || 'ARS').trim().toUpperCase();
     if (filterUpper && moneda !== filterUpper) {
       continue;
     }
 
-    const entidadKey = String(item.entidad || '').toLowerCase().trim();
     const apy = normalizePercentage(item.apy);
     const rendimientoMensual = Number((apy / 12).toFixed(2));
-    const nombre = NOMBRES_FINTECH[entidadKey] || (entidadKey ? entidadKey.toUpperCase() : 'Fintech');
     const fecha = sanitizeDate(item.fecha);
 
     const normItem = {
@@ -414,6 +523,10 @@ function normalizeRendimientosData(rawRendimientos, filterMoneda = null) {
       fecha
     };
 
+    if (hasRetiroUsd) {
+      normItem.retiroUsdBancario = item.retiroUsdBancario;
+    }
+
     if (item.bonusValue !== undefined && item.bonusValue !== null) {
       normItem.bonoApy = normalizePercentage(item.bonusValue);
     }
@@ -425,6 +538,199 @@ function normalizeRendimientosData(rawRendimientos, filterMoneda = null) {
   results.sort((a, b) => b.apy - a.apy);
 
   return results;
+}
+
+/**
+ * Normaliza las cuentas remuneradas en USD de ArgentinaDatos (/finanzas/cuentas-remuneradas-usd).
+ * @param {Array} rawList
+ * @returns {Array}
+ */
+function normalizeCuentasRemuneradasUsd(rawList = []) {
+  const rows = safeArray(rawList);
+  const results = [];
+
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') continue;
+    const rawEntidad = String(item.entidad || '').trim();
+    if (!rawEntidad) continue;
+
+    const entidadKey = rawEntidad.toLowerCase();
+    const nombre = NOMBRES_FINTECH[entidadKey] || NOMBRES_BANCOS[entidadKey] || formatTitleCaseEntity(rawEntidad);
+    const rawRate = item.tasa !== undefined ? item.tasa : item.apy;
+    const apy = normalizePercentage(rawRate, 0);
+    const rendimientoMensual = Number((apy / 12).toFixed(2));
+    const topeBonificado = (item.tope !== undefined && item.tope !== null)
+      ? sanitizeNumber(item.tope)
+      : null;
+
+    results.push({
+      entidad: entidadKey,
+      nombre,
+      moneda: 'USD',
+      apy,
+      tasa: apy,
+      rendimientoMensual,
+      topeBonificado,
+      tope: topeBonificado,
+      fecha: sanitizeDate(item.fecha),
+      source: 'cuentas_remuneradas_usd'
+    });
+  }
+
+  results.sort((a, b) => b.apy - a.apy);
+  return results;
+}
+
+/**
+ * Normaliza los plazos fijos en USD de ArgentinaDatos (/finanzas/tasas/plazoFijoUsd).
+ * @param {Array} rawList
+ * @returns {Array}
+ */
+function normalizePlazosFijosUsd(rawList = []) {
+  const rows = safeArray(rawList);
+  const results = [];
+
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') continue;
+    const rawTna = item.tna !== undefined ? item.tna : item.tasa;
+    const tna = normalizePercentage(rawTna, 0);
+    const tea = item.tea !== undefined
+      ? normalizePercentage(item.tea, 0)
+      : (tna > 0 ? Number(((Math.pow(1 + (tna / 100) / 12, 12) - 1) * 100).toFixed(2)) : 0);
+
+    if (tna <= 0 && tea <= 0) continue;
+
+    const entidad = item.nombreComercial
+      ? String(item.nombreComercial).trim()
+      : formatTitleCaseEntity(item.entidad || 'Entidad Financiera');
+
+    const tasasPlazos = safeArray(item.tasas)
+      .map((t) => ({
+        plazoMinDias: sanitizeNumber(t?.plazoMinDias, 30),
+        plazoMaxDias: sanitizeNumber(t?.plazoMaxDias, 30),
+        montoMinimo: (t?.montoMinimo !== undefined && t?.montoMinimo !== null) ? sanitizeNumber(t.montoMinimo) : null,
+        montoMaximo: (t?.montoMaximo !== undefined && t?.montoMaximo !== null) ? sanitizeNumber(t.montoMaximo) : null,
+        tna: normalizePercentage(t?.tna),
+        tea: normalizePercentage(t?.tea),
+        etiqueta: t?.etiqueta ? String(t.etiqueta).trim() : null
+      }))
+      .filter((t) => t.tna > 0 || t.tea > 0);
+
+    results.push({
+      entidad,
+      razonSocial: formatTitleCaseEntity(item.entidad || entidad),
+      moneda: String(item.moneda || 'USD').trim().toUpperCase(),
+      tna,
+      tasa: tna,
+      tea,
+      tem: Number((tna / 12).toFixed(2)),
+      plazoMinimo: sanitizeNumber(item.plazoMinimo ?? tasasPlazos[0]?.plazoMinDias, 30),
+      canal: item.canal ? String(item.canal).trim() : 'Digital / App',
+      enlace: typeof item.enlace === 'string' && /^https?:\/\//i.test(item.enlace) ? item.enlace : null,
+      condiciones: item.condicionesCorto || item.condiciones || null,
+      logo: typeof item.logo === 'string' && /^https?:\/\//i.test(item.logo) ? item.logo : null,
+      tasasPlazos
+    });
+  }
+
+  results.sort((a, b) => b.tna - a.tna);
+  return results;
+}
+
+/**
+ * Normaliza las curvas de cauciones bursátiles en ARS y USD de ArgentinaDatos.
+ * @param {Array} rawArs
+ * @param {Array} rawUsd
+ * @returns {{ ars: Array, usd: Array, resumen: Object }}
+ */
+function normalizeCaucionesData(rawArs = [], rawUsd = []) {
+  const normalizeList = (rawList) => {
+    const byPlazo = new Map();
+    for (const row of safeArray(rawList)) {
+      if (!row || typeof row !== 'object') continue;
+      const plazo = Math.round(sanitizeNumber(row.plazo, 0));
+      const tasaActual = Number(sanitizeNumber(row.tasaActual, NaN).toFixed(2));
+      if (plazo <= 0 || !Number.isFinite(tasaActual) || tasaActual <= 0) continue;
+
+      const tasaMinDia = Number(sanitizeNumber(row.tasaMinDia, tasaActual).toFixed(2));
+      const tasaMaxDia = Number(sanitizeNumber(row.tasaMaxDia, tasaActual).toFixed(2));
+      const montoContado = Number(Math.max(0, sanitizeNumber(row.montoContado, 0)).toFixed(2));
+      const fechaOperacion = (typeof row.fechaOperacion === 'string' && /^\d{4}-\d{2}-\d{2}/.test(row.fechaOperacion))
+        ? row.fechaOperacion.slice(0, 10)
+        : sanitizeDate(row.fechaActualizacion || row.fechaOperacion);
+      const fechaVencimiento = (typeof row.fechaVencimiento === 'string' && /^\d{4}-\d{2}-\d{2}/.test(row.fechaVencimiento))
+        ? row.fechaVencimiento.slice(0, 10)
+        : null;
+
+      const normalizedRow = {
+        plazo,
+        tasaActual,
+        tasaMinDia,
+        tasaMaxDia,
+        montoContado,
+        fechaOperacion,
+        fechaVencimiento
+      };
+
+      const prev = byPlazo.get(plazo);
+      if (!prev || normalizedRow.montoContado >= prev.montoContado) {
+        byPlazo.set(plazo, normalizedRow);
+      }
+    }
+
+    return Array.from(byPlazo.values()).sort((a, b) => a.plazo - b.plazo);
+  };
+
+  const ars = normalizeList(rawArs);
+  const usd = normalizeList(rawUsd);
+
+  const volumenTotalArs = Number(ars.reduce((acc, x) => acc + x.montoContado, 0).toFixed(2));
+  const volumenTotalUsd = Number(usd.reduce((acc, x) => acc + x.montoContado, 0).toFixed(2));
+
+  const resumen = {
+    plazosArs: ars.length,
+    plazosUsd: usd.length,
+    tasaCortaArs: ars.length > 0 ? ars[0].tasaActual : 0,
+    mejorTasaArs: ars.length > 0 ? Math.max(...ars.map((x) => x.tasaActual)) : 0,
+    volumenTotalArs,
+    tasaCortaUsd: usd.length > 0 ? usd[0].tasaActual : 0,
+    mejorTasaUsd: usd.length > 0 ? Math.max(...usd.map((x) => x.tasaActual)) : 0,
+    volumenTotalUsd,
+    fechaOperacion: ars[0]?.fechaOperacion || usd[0]?.fechaOperacion || null
+  };
+
+  return { ars, usd, resumen };
+}
+
+/**
+ * Normaliza la serie histórica de Riesgo País (EMBI+), deduplicando por fecha
+ * y ordenando cronológicamente en sentido ascendente.
+ * @param {Array} rawList
+ * @returns {{ results: Array<{ fecha: string, valor: number }>, latest: { fecha: string, valor: number }|null }}
+ */
+function normalizeRiesgoPaisHistorico(rawList = []) {
+  const byDate = new Map();
+  for (const row of safeArray(rawList)) {
+    if (!row || typeof row !== 'object') continue;
+    const rawFecha = typeof row.fecha === 'string' ? row.fecha.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}/.test(rawFecha)) continue;
+    const fecha = rawFecha.slice(0, 10);
+
+    if (row.valor === null || row.valor === undefined || row.valor === '') continue;
+    const valor = sanitizeNumber(row.valor, NaN);
+    if (!Number.isFinite(valor) || valor < 0) continue;
+
+    byDate.set(fecha, Number(valor.toFixed(2)));
+  }
+
+  const results = Array.from(byDate.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)))
+    .map(([fecha, valor]) => ({ fecha, valor }));
+
+  return {
+    results,
+    latest: results.length > 0 ? results[results.length - 1] : null
+  };
 }
 
 /**
@@ -1263,6 +1569,10 @@ module.exports = {
   normalizeCriptoData,
   normalizeBancosData,
   normalizeRendimientosData,
+  normalizeCuentasRemuneradasUsd,
+  normalizePlazosFijosUsd,
+  normalizeCaucionesData,
+  normalizeRiesgoPaisHistorico,
   normalizeIndicadoresData,
   normalizeBcraHipotecarios,
   normalizePlazosFijosPanel,

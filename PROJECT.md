@@ -52,7 +52,7 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 
 3. **Suite de Pruebas Automatizadas (`npm test`):**
    - Ejecución nativa con el motor `node:test` y `node:assert/strict` de Node.js v22 (sin dependencias frágiles externas).
-   - Cobertura ampliada a **425 tests en 157 suites de pruebas** (`npm test`, Exit Code 0) más **95 casos E2E en navegador real Chrome Headless vía CDP** (`node scripts/e2e_verify.mjs --tier=all`, 95/95 aprobados), **6/6 arneses standalone adversariales** (100% PASS) y suite reproducible de benchmarks (`scripts/benchmark.js`, con Fase F para catálogo 4.037, SWR, pre-compresión gzip y formateo `Intl`).
+   - Cobertura ampliada a **466 tests en 176 suites de pruebas** (`npm test`, incluyendo las nuevas suites `api-audit-and-new-endpoints`, `frontend-visual-and-perf` y la regresión móvil Gate 2) más **95 casos E2E en navegador real Chrome Headless vía CDP** (`node scripts/e2e_verify.mjs --tier=all`, 95/95 aprobados), **6/6 arneses standalone adversariales** (100% PASS) y suite reproducible de benchmarks (`scripts/benchmark.js`, con Fase F para catálogo 4.037, SWR, pre-compresión gzip y formateo `Intl`).
    - Abarca verificación de salud y rutas base, políticas de caché LRU O(1), contratos del BCRA, proxies externos (INDEC, BYMA, DolarApi, ArgentinaDatos), nuevos endpoints CriptoYa y Finanzas, esquemas en `schemaValidator.js`, contingencia y fallbacks ante caídas, snapshots persistentes 24/7, suite dedicada oficial de INDEC (`tests/indec-official-api.test.js`), análisis estático ESM sin navegador, detección de ciclos circulares DFS en módulos frontend, pruebas de compresión HTTP (gzip, deflate, bypass), pruebas unitarias puras de `CacheService`, combinaciones cross-feature, normalización de CSS tokens WCAG AA, plugins visuales de Chart.js (`verticalCrosshairPlugin`, `maxMinLabelPlugin`, `lineShadowPlugin`), tolerancia a entornos headless DOM, optimización algorítmica de ordenamiento cronológico ISO $O(1)$, paginación en memoria $O(1)$ con `DocumentFragment`, búsqueda hash $O(1)$ en bonos BYMA (`PRIORITY_MAP`), y 4 suites de verificación y estrés adversarial (100% aprobado, 0 mutantes sobrevivientes).
 
 ---
@@ -121,6 +121,10 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | 58 | BYMA Fallback 24/7 sin Shadowing y Snapshot Vigente | Desacoplo de `findFallbackBond()` respecto de `BYMA_FALLBACK_CACHE_KEY`, renovación de `data/byma_bonds_snapshot.json` (26 bonos vigentes) y paginación UI `<= 50` filas | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI | **DONE** |
 | 59 | BCRA Catálogo 4.037 Variables, `limit=3000` y `/api/metodologia/:id` | Paginación completa de BCRA Monetarias v4.0 (`services/bcraCatalogService.js`), filtro `?categoria=`, metodología lazy (404→200 `found: false`) y DOM `<= 150` ítems | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI | **DONE** |
 | 60 | Nuevas APIs Oficiales BCRA Transparencia, Cambiarias e INDEC | Endpoints `/api/transparencia/tarjetas`, `/prendarios` y `/cajas-ahorro` con subvistas UI, selector histórico lazy de divisas BCRA y 7 series extra INDEC (`data/indec_series_snapshot.json` con 17 series) | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI, M3_BENCHMARKS_TESTS_DOCS | **DONE** |
+| 61 | Auditoría de APIs y Reparación de Esquemas en Producción (`R1`) | Registro verificable en `docs/API_AUDIT.md`, aplanado de `ArgentinaDatos /finanzas/rendimientos`, recorrido prioritario en `CriptoYa /api/dolar`, consulta intradiaria `/riesgo-pais/actual` y descarte de BCRA v3.0 (`410 Gone`) | M1_V32_APIS | **DONE** |
+| 62 | Nuevos Endpoints Cauciones, Riesgo País Histórico y Tasas USD (`R1`) | `GET /api/finanzas/cauciones` (ARS/USD + volumen real), `GET /api/finanzas/riesgo-pais/historico`, tasas USD aditivas en `/api/finanzas/plazos-fijos/panel` y fusión USD en `/api/finanzas/rendimientos?moneda=USD` | M1_V32_APIS | **DONE** |
+| 63 | Mejoras Visuales, Responsividad Móvil y Gráficos Chart.js (`R2`) | Corrección de overflows móviles (`390×844` / `375×812`), tooltips/ejes `es-AR` en `indecChart` y `dolaresChart`, `maxMinLabelPlugin` + PNG en `bymaBonoChart`, gráfico histórico de Riesgo País, gráfico de Billeteras en `tabCripto`, comparativo Hipotecarios UVA y subvista/curva Cauciones | M2_V32_VISUAL_PERF | **DONE** |
+| 64 | Optimización ETag/304, SWR y Carga Diferida Comparador (`R3`) | Revalidación condicional `ETag`/`If-None-Match` (`304`) desacoplada de gzip `<1KB`, SWR con `swrTimeoutMs: 35000`, `batchSize=8` en `/resumen`, hojas de estilo no bloqueantes, deduplicación GET y lazy-loading en Comparador (`-93.3%` en `#hipotecarios`, `-68.9%` en `#comparador`) | M1_V32_APIS, M2_V32_VISUAL_PERF, M3_V32_BENCHMARKS_DOCS | **DONE** |
 
 ---
 
@@ -150,6 +154,9 @@ El proyecto es una plataforma web integral full-stack de alto rendimiento compue
 | **M1_BACKEND_PERF_APIS** | Backend Performance, SWR & New Official APIs (v3.1) | Pre-serialización/pre-compresión gzip, SWR seguro con `fakeRes` + `_epoch`, fix BYMA fallback shadowing, snapshot 26 bonos vigentes, BCRA 4.037 vars + `limit=3000` + `/api/metodologia/:id`, nuevos endpoints Transparencia v1.0 y snapshot INDEC 17 series | none | **DONE** |
 | **M2_FRONTEND_PERF_UI** | Frontend UI Optimization & New Official Views (v3.1) | Singletons `Intl.NumberFormat`, paginación BYMA `<= 50`, DOM BCRA `<= 150` + filtro categoría + metodología lazy, optimización `hipotecarios` (`27,9 ms`) y vistas para Tarjetas, Prendarios, Cajas de Ahorro, Divisas Cambiarias e INDEC ampliado | M1_BACKEND_PERF_APIS | **DONE** |
 | **M3_BENCHMARKS_TESTS_DOCS** | Benchmarks, E2E 95/95 & Final Documentation (v3.1) | Nuevas suites (`bcra-full-catalog-swr`, `official-transparencia-new`, `frontend-new-apis`, `challenger_gate2_comparador_regression`), Fase F de `benchmark.js`, 95/95 E2E Chrome CDP, 425/425 `npm test` y actualización integral de `AUDIT_REPORT.md` y `PROJECT.md` | M1_BACKEND_PERF_APIS, M2_FRONTEND_PERF_UI | **DONE** |
+| **M1_V32_APIS** | Auditoría APIs, Corrección Esquemas & ETag/304 (v3.2) | Auditoría en `docs/API_AUDIT.md`, fix `rendimientos` y `criptoya/dolar`, `/riesgo-pais/actual`, nuevos `/api/finanzas/cauciones` y `/riesgo-pais/historico`, tasas USD, SWR y `ETag`/`304` en `cacheMiddleware.js` | none | **DONE** |
+| **M2_V32_VISUAL_PERF** | Mejoras Visuales, Gráficos Chart.js & Lazy Loading (v3.2) | Corrección responsiva móvil `390×844`/`375×812`, mejoras Chart.js (`indecChart`, `dolaresChart`, `bymaBonoChart`), gráficos de Riesgo País, Billeteras, Hipotecarios UVA y Cauciones, carga diferida en `tabComparador.js` y deduplicación en `api.js` | M1_V32_APIS | **DONE** |
+| **M3_V32_BENCHMARKS_DOCS** | Benchmarks Comparativos, E2E & Documentación (v3.2) | Captura comparativa `baseline_r3_metrics.json` vs `post_r3_metrics.json`, certificación `464/464` en `npm test` (`175` suites) y actualización integral de `PROJECT.md` y `AUDIT_REPORT.md` | M1_V32_APIS, M2_V32_VISUAL_PERF | **DONE** |
 
 ---
 
@@ -188,6 +195,8 @@ bcra-monetarias/
 │           ├── tabComparador.js   # Controlador de Tab Comparador (plazos fijos BCRA y rendimientos fintech)
 │           ├── tabConsultas.js    # Controlador de Tab Consultas (Central de Deudores resiliente 502 y validador de Cheques)
 │           └── tabCripto.js       # Submódulo para componentes CriptoYa, arbitraje y billeteras remuneradas
+├── docs/
+│   └── API_AUDIT.md               # Registro verificable de auditoría de APIs externas (HTTP, latencia, esquema y decisiones)
 ├── tests/
 │   ├── helpers/                   # Setup de servidor efímero y fixtures de prueba
 │   ├── health.test.js             # Verificación de servidor, rutas base y middlewares
@@ -219,11 +228,13 @@ bcra-monetarias/
 │   ├── bcra-full-catalog-swr.test.js # Catálogo BCRA 4.037, ?categoria, limit=3000, metodología/:id, SWR, gzip y BYMA 24/7
 │   ├── official-transparencia-new.test.js # Nuevos endpoints BCRA Transparencia (Tarjetas, Prendarios, Cajas), Cambiarias e INDEC
 │   ├── frontend-new-apis.test.js  # Integridad DOM/ESM, límites <=150 BCRA y <=50 BYMA, singletons Intl y vistas nuevas
+│   ├── api-audit-and-new-endpoints.test.js # Validación M1: esquemas rendimientos/dolar, cauciones, riesgo país histórico, USD y ETag/304
+│   ├── frontend-visual-and-perf.test.js    # Validación M2: mejoras visuales, nuevos gráficos Chart.js y carga diferida Comparador
 │   ├── adversarial-challenger-m2-2.js # Arnés adversarial de frontend state, cache edge-cases y fuzzing
 │   ├── adversarial-mutation-harness.js # Arnés de análisis de mutación y sensibilidad de esquemas
 │   ├── adversarial-challenger-charts-stress.js # Arnés de estrés extremo en Chart.js y temas
 │   └── adversarial-challenger-m1-2.js # Arnés de estrés backend, CUITs malformados y 502/429
-├── AUDIT_REPORT.md                # Reporte técnico integral de auditoría, optimización y certificación v3.1.0-PROD
+├── AUDIT_REPORT.md                # Reporte técnico integral de auditoría, optimización y certificación v3.2.0-PROD
 └── PROJECT.md                     # Documento maestro de arquitectura y especificación
 ```
 
@@ -353,38 +364,31 @@ bcra-monetarias/
 ```json
 {
   "status": 200,
+  "moneda": "ARS",
   "results": [
     {
-      "entidad": "naranjax",
-      "nombre": "Naranja X",
+      "entidad": "letsbit",
+      "nombre": "Let'sBit",
       "moneda": "ARS",
-      "apy": 42.00,
-      "rendimientoMensual": 3.50,
-      "topeBonificado": 600000,
-      "bonoApy": 45.00,
-      "fecha": "2026-09-04"
+      "apy": 21.22,
+      "rendimientoMensual": 1.77,
+      "topeBonificado": null,
+      "fecha": "2026-12-30",
+      "retiroUsdBancario": false
     },
     {
-      "entidad": "mercadopago",
-      "nombre": "Mercado Pago",
+      "entidad": "fiwind",
+      "nombre": "Fiwind",
       "moneda": "ARS",
-      "apy": 37.50,
-      "rendimientoMensual": 3.13,
-      "topeBonificado": null,
-      "fecha": "2026-09-04"
-    },
-    {
-      "entidad": "belo",
-      "nombre": "Belo",
-      "moneda": "ARS",
-      "apy": 36.80,
-      "rendimientoMensual": 3.07,
-      "topeBonificado": null,
-      "fecha": "2026-09-04"
+      "apy": 17.70,
+      "rendimientoMensual": 1.48,
+      "topeBonificado": 750000,
+      "fecha": "2026-12-29",
+      "retiroUsdBancario": false,
+      "bonoApy": 25
     }
   ],
-  "cached": true,
-  "timestamp": "2026-09-04T04:00:00.000Z"
+  "timestamp": "2026-12-30T15:26:50.000Z"
 }
 ```
 
@@ -487,6 +491,28 @@ bcra-monetarias/
   `{ status: 200, totalEntidades, totalLineas, results: [{ id, entidad, nombre, destino, moneda, tna, tea, cftMaximo, ltvMax, plazoMaxMeses, montoMax, cuotaInicial, beneficiario, tipoTasa, fechaInformacion }], isFallback, timestamp }`.
 - **`GET /api/transparencia/cajas-ahorro`** (TTL `1800s`, fallback `7d` + `HTTP 200` en frío):
   `{ status: 200, totalEntidades, results: [{ codigoEntidad, entidad, procesoSimplificado, fechaInformacion }], isFallback, timestamp }`.
+
+### 12. Actualización v3.2.0-PROD (2026-12-30): Auditoría R1, Gráficos R2 y Rendimiento R3
+
+- **R1 — Auditoría, corrección e integración de APIs (detalle completo en `docs/API_AUDIT.md`):**
+  - **Correcciones de esquema en producción:** `schemaValidator.normalizeRendimientosData` aplana la nueva estructura anidada `item.rendimientos[]` de `ArgentinaDatos /finanzas/rendimientos` manteniendo retrocompatibilidad plana; `normalizeDolarData` / `extractDolarItem` recorre rutas prioritarias anidadas de `CriptoYa /api/dolar` (`cripto.usdt/usdc/ccb`, `mep`/`ccl.al30/gd30`); `GET /api/byma/indicadores` consulta `/finanzas/indices/riesgo-pais/actual` con fallback a `/ultimo`. Se mantiene descartada la API deprecada BCRA v3.0 (`HTTP 410 Gone`).
+  - **Nuevos endpoints y extensiones USD:**
+    - `GET /api/finanzas/cauciones` (`TTL 60s`, `SWR 300s`, fallback 7d y HTTP 200 en frío): curvas `ars`/`usd` y `resumen` con `volumenTotalArs` y `volumenTotalUsd` reales.
+    - `GET /api/finanzas/riesgo-pais/historico` (`TTL 3600s`, `SWR`): serie histórica ordenada ascendente y deduplicada por fecha (`?limit=all` o `1..10000`, default `365`).
+    - `GET /api/finanzas/plazos-fijos/panel` agrega `plazosFijosUsd` y `cuentasRemuneradasUsd` de forma aditiva; `GET /api/finanzas/rendimientos` fusiona `/finanzas/cuentas-remuneradas-usd` cuando `moneda=USD` o `TODAS`; `/api/argentinadatos` habilita `cauciones/(ars|usd)`, `tasas/plazoFijoUsd`, `cuentas-remuneradas-usd` e `indices/cer`.
+- **R2 — Mejoras visuales, responsividad móvil y gráficos Chart.js:**
+  - Corrección de desbordamientos horizontales en vistas móviles (`390×844` y `375×812`) en `public/style.css` (`min-width: 0` en contenedores flex, envoltura fluida en `.quick-ranges`, `.date-picker-group` y `.card-actions`).
+  - Mejoras de gráficos existentes: tooltips e ejes `es-AR` con `mode: 'index'` en `indecChart` (`tabIndec.js`) y `dolaresChart` (`tabDolares.js`), plugin `maxMinLabelPlugin` + exportación PNG en `bymaBonoChart` (`tabByma.js`), y regeneración reactiva de gradientes por tema en `tabBcra.js`/`charts.js`.
+  - Nuevos gráficos y vistas: evolución histórica de Riesgo País (`#bymaRiesgoPaisChart` con rangos `3M..Todo`), gráfico horizontal de Billeteras y selector `ARS`/`USDT`/`USD` en `tabCripto.js`, gráfico comparativo de Hipotecarios UVA (`#hipotecariosChart`) y subvista `#subviewCauciones` con curva por plazo `#caucionesChart` en `tabComparador.js`.
+- **R3 — Mediciones comparativas Antes vs. Después (2026-12-30):**
+  - **Suite reproducible (`scripts/baseline_r3_metrics.json` vs. `scripts/post_r3_metrics.json`):**
+    - `FCP`: `220 ms` → `100 ms` (`-54,5%`); `DCL`: `220,1 ms` → `190,9 ms` (`-13,3%`).
+    - Recarga local con `ETag`/`304` (`middleware/cacheMiddleware.js`): `80.241 B` → `4.910 B` (`-93,9%`).
+    - Ráfaga concurrente (10 GET): `181,95 ms` → `164,66 ms`; `heavyPayloadWarmHit` p95: `5,38 ms` → `3,38 ms` (`-37,2%`); `catalog4037` warm p95: `2,54 ms`; `swrStaleResponse` p95: `2,01 ms`.
+  - **Sonda independiente en navegador Chrome CDP (carga diferida por subvista en `tabComparador.js`):**
+    - `#hipotecarios`: `158.907 B` → `10.650 B` (`-93,3%`).
+    - `#comparador`: `158.907 B` → `49.358 B` (`-68,9%`).
+  - **Suite automatizada `npm test` (cierre M3/Gate 2):** **466/466 pruebas aprobadas** (`176` suites, 0 fallos).
 
 ---
 *Fin de PROJECT.md*

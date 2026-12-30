@@ -5,6 +5,7 @@
  */
 
 const EventEmitter = require('events');
+const crypto = require('crypto');
 const zlib = require('zlib');
 const { cacheService } = require('../services/cacheService');
 
@@ -38,11 +39,57 @@ function defaultKeyGenerator(req) {
 }
 
 /**
- * Pre-serializa y pre-comprime (gzip) el payload de caché cuando supera 1.024 bytes.
+ * Extrae el identificador opaco de un ETag (removiendo el prefijo débil `W/` si existe).
+ * @param {string} tag
+ * @returns {string}
+ */
+function normalizeEtagOpaque(tag) {
+  return String(tag || '').trim().replace(/^W\//i, '').trim();
+}
+
+/**
+ * Evalúa la cabecera condicional `If-None-Match` según RFC 9110 (comparación débil).
+ * Soporta `*`, etiquetas fuertes `"..."`, débiles `W/"..."` y listas separadas por comas.
+ * @param {string|string[]|undefined} ifNoneMatchHeader
+ * @param {string|undefined} currentEtag
+ * @returns {boolean}
+ */
+function isIfNoneMatchSatisfied(ifNoneMatchHeader, currentEtag) {
+  if (!ifNoneMatchHeader || !currentEtag) return false;
+  const raw = Array.isArray(ifNoneMatchHeader) ? ifNoneMatchHeader.join(',') : String(ifNoneMatchHeader);
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+
+  const targetOpaque = normalizeEtagOpaque(currentEtag);
+  const tokens = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '"' && trimmed[i - 1] !== '\\') {
+      inQuotes = !inQuotes;
+    }
+    if (ch === ',' && !inQuotes) {
+      if (current.trim()) tokens.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) tokens.push(current.trim());
+
+  return tokens.some((token) => token === '*' || normalizeEtagOpaque(token) === targetOpaque);
+}
+
+/**
+ * Pre-serializa el payload de caché, genera un ETag estable desacoplado del umbral
+ * de compresión y pre-comprime (gzip) cuando supera 1.024 bytes.
  * @param {any} body
  * @param {number} createdAt
  * @param {boolean} injectCachedProperty
- * @returns {{ jsonBuffer: Buffer, gzipBuffer: Buffer, jsonWithCachedBuffer: Buffer, gzipWithCachedBuffer: Buffer } | null}
+ * @returns {{ etag: string, jsonBuffer: Buffer, gzipBuffer: Buffer|null, jsonWithCachedBuffer: Buffer, gzipWithCachedBuffer: Buffer|null } | null}
  */
 function buildSerializedPayloads(body, createdAt, injectCachedProperty) {
   try {
@@ -53,15 +100,18 @@ function buildSerializedPayloads(body, createdAt, injectCachedProperty) {
     const jsonStr = JSON.stringify(hitBody);
     if (jsonStr === undefined) return null;
 
-    const byteLen = Buffer.byteLength(jsonStr, 'utf8');
-    if (byteLen < COMPRESSION_THRESHOLD_BYTES) {
-      return null;
-    }
+    const canonicalStr = JSON.stringify(body);
+    const canonicalBuf = Buffer.from(canonicalStr !== undefined ? canonicalStr : jsonStr, 'utf8');
+    const sha1Hex = crypto.createHash('sha1').update(canonicalBuf).digest('hex').slice(0, 12);
+    const etag = `W/"${canonicalBuf.length}-${sha1Hex}"`;
 
     const jsonBuf = Buffer.from(jsonStr, 'utf8');
-    const gzipBuf = zlib.gzipSync(jsonBuf);
+    const gzipBuf = jsonBuf.length >= COMPRESSION_THRESHOLD_BYTES
+      ? zlib.gzipSync(jsonBuf)
+      : null;
 
     return {
+      etag,
       jsonBuffer: jsonBuf,
       gzipBuffer: gzipBuf,
       jsonWithCachedBuffer: jsonBuf,
@@ -73,7 +123,7 @@ function buildSerializedPayloads(body, createdAt, injectCachedProperty) {
 }
 
 /**
- * Envía un buffer pre-serializado/pre-comprimido respetando Accept-Encoding y x-no-compression.
+ * Envía un buffer pre-serializado/pre-comprimido respetando Accept-Encoding, x-no-compression y ETag.
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  * @param {number} statusCode
@@ -89,7 +139,11 @@ function sendSerializedBuffer(req, res, statusCode, serialized) {
   const acceptsDeflate = /\bdeflate\b/i.test(acceptEncoding) && !/\bdeflate\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEncoding);
 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Vary', 'Accept-Encoding');
+  if (serialized.etag) {
+    res.setHeader('ETag', serialized.etag);
+  }
 
   if (req.method === 'HEAD') {
     return res.status(statusCode).end();
@@ -101,12 +155,27 @@ function sendSerializedBuffer(req, res, statusCode, serialized) {
     return res.status(statusCode).end(gzipBuf);
   }
 
-  if (!noCompression && acceptsDeflate) {
+  if (!noCompression && gzipBuf && acceptsDeflate) {
     return res.status(statusCode).send(jsonBuf);
   }
 
   res.setHeader('Content-Length', jsonBuf.length);
   return res.status(statusCode).end(jsonBuf);
+}
+
+/**
+ * Responde HTTP 304 Not Modified sin cuerpo ni Content-Encoding/Content-Length de entidad.
+ */
+function sendNotModified(res, statusLabel, ttlHeaderVal, cacheKey, etag) {
+  res.setHeader('ETag', etag);
+  res.setHeader('X-Cache', statusLabel);
+  res.setHeader('X-Cache-TTL', ttlHeaderVal);
+  res.setHeader('X-Cache-Key', cacheKey);
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Vary', 'Accept-Encoding');
+  res.removeHeader('Content-Encoding');
+  res.removeHeader('Content-Length');
+  return res.status(304).end();
 }
 
 /**
@@ -218,6 +287,7 @@ function triggerBackgroundRevalidation(
   const app = req.app;
   const cleanHeaders = { ...(req.headers || {}), 'x-no-compression': 'true' };
   delete cleanHeaders['accept-encoding'];
+  delete cleanHeaders['if-none-match'];
 
   const fakeRes = createSyntheticResponse();
   const fakeReq = {
@@ -358,10 +428,6 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
     const cacheKey = keyGen(req);
 
     const serveEntry = (statusLabel, value, createdAt, ttlHeaderVal, existingSerialized, entryRef) => {
-      res.setHeader('X-Cache', statusLabel);
-      res.setHeader('X-Cache-TTL', ttlHeaderVal);
-      res.setHeader('X-Cache-Key', cacheKey);
-
       let serialized = existingSerialized || null;
       if (!serialized) {
         serialized = buildSerializedPayloads(value, createdAt, injectCachedProperty);
@@ -369,6 +435,15 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
           entryRef.serialized = serialized;
         }
       }
+
+      if (!bypassRequested && serialized && serialized.etag && isIfNoneMatchSatisfied(req.headers['if-none-match'], serialized.etag)) {
+        sendNotModified(res, statusLabel, ttlHeaderVal, cacheKey, serialized.etag);
+        return;
+      }
+
+      res.setHeader('X-Cache', statusLabel);
+      res.setHeader('X-Cache-TTL', ttlHeaderVal);
+      res.setHeader('X-Cache-Key', cacheKey);
 
       if (serialized) {
         sendSerializedBuffer(req, res, 200, serialized);
@@ -384,6 +459,7 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
         };
       }
 
+      res.setHeader('Cache-Control', 'no-cache');
       res.json(data);
     };
 
@@ -432,6 +508,9 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
           }
 
           if (result.isCacheable) {
+            if (!bypassRequested && result.serialized && result.serialized.etag && isIfNoneMatchSatisfied(req.headers['if-none-match'], result.serialized.etag)) {
+              return sendNotModified(res, 'COALESCED', ttlSeconds, cacheKey, result.serialized.etag);
+            }
             res.setHeader('X-Cache-TTL', ttlSeconds);
             if (result.serialized) {
               return sendSerializedBuffer(req, res, result.statusCode, result.serialized);
@@ -512,6 +591,13 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
             ...outputBody,
             cached: false
           };
+        }
+      }
+
+      if (isCacheable) {
+        res.setHeader('Cache-Control', 'no-cache');
+        if (serialized && serialized.etag) {
+          res.setHeader('ETag', serialized.etag);
         }
       }
 

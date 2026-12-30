@@ -8,7 +8,7 @@
 
 import { fetchCotizacionesLive, fetchMercadoLive, fetchDolarBlueLive, fetchDivisasCambiarias, fetchBcraDivisas, fetchBcraDivisaHistorico, fetchBcraHistorical, fetchBymaHistorical, fetchDolarBlueHistorical, fetchDolarMepHistorical, fetchDolarOficialHistorical, fetchCriptoYaDolar } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatDate, downloadBlob, escapeHtml, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
+import { formatValue, formatValueCompact, formatDate, downloadBlob, escapeHtml, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
 import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 import { tabCripto } from './tabCripto.js';
@@ -955,16 +955,43 @@ export const tabDolares = {
     }
 
     const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
+    const isBrechaView = appState.dolares.activeView === 'brecha';
+
+    const formatDolaresTick = (v) => {
+      const num = Number(v);
+      if (!Number.isFinite(num)) return '-';
+      return isBrechaView ? `${num.toFixed(0)}%` : `$ ${formatValueCompact(num)}`;
+    };
+
+    const formatDolaresTooltip = (context) => {
+      const rawVal = context.raw;
+      let formatted = '-';
+      if (rawVal !== null && rawVal !== undefined && !isNaN(rawVal)) {
+        formatted = isBrechaView
+          ? `${formatValue(Number(rawVal))}%`
+          : `$ ${formatValue(Number(rawVal))}`;
+      }
+      let labelText = ` ${context.dataset.label}: ${formatted} `;
+      const maxIdx = context.dataset.maxIdx;
+      const minIdx = context.dataset.minIdx;
+      if (context.dataIndex === maxIdx) labelText += ' 📈 (MÁX)';
+      if (context.dataIndex === minIdx) labelText += ' 📉 (MÍN)';
+      return labelText;
+    };
 
     if (appState.dolares.chart) {
       appState.dolares.chart.data.labels = labels;
       appState.dolares.chart.data.datasets = datasets;
       appState.dolares.chart.options.animation = isLargeDataset ? false : undefined;
+      appState.dolares.chart.options.interaction = { mode: 'index', intersect: false };
       if (appState.dolares.chart.options?.scales?.x?.ticks) {
         appState.dolares.chart.options.scales.x.ticks.color = textColor;
       }
       if (appState.dolares.chart.options?.scales?.y) {
-        if (appState.dolares.chart.options.scales.y.ticks) appState.dolares.chart.options.scales.y.ticks.color = textColor;
+        if (appState.dolares.chart.options.scales.y.ticks) {
+          appState.dolares.chart.options.scales.y.ticks.color = textColor;
+          appState.dolares.chart.options.scales.y.ticks.callback = formatDolaresTick;
+        }
         if (appState.dolares.chart.options.scales.y.grid) appState.dolares.chart.options.scales.y.grid.color = gridColor;
       }
       if (appState.dolares.chart.options?.plugins?.legend?.labels) {
@@ -975,6 +1002,10 @@ export const tabDolares = {
         appState.dolares.chart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
         appState.dolares.chart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
         appState.dolares.chart.options.plugins.tooltip.borderColor = gridColor;
+        appState.dolares.chart.options.plugins.tooltip.callbacks = {
+          ...(appState.dolares.chart.options.plugins.tooltip.callbacks || {}),
+          label: formatDolaresTooltip
+        };
       }
       appState.dolares.chart.update(isLargeDataset ? 'none' : 'active');
       return;
@@ -988,6 +1019,10 @@ export const tabDolares = {
         responsive: true,
         maintainAspectRatio: false,
         animation: isLargeDataset ? false : undefined,
+        interaction: {
+          mode: 'index',
+          intersect: false
+        },
         plugins: {
           legend: { display: true, labels: { color: textColor } },
           tooltip: {
@@ -997,24 +1032,19 @@ export const tabDolares = {
             borderColor: gridColor,
             borderWidth: 1,
             callbacks: {
-              label: function(context) {
-                const rawVal = context.raw;
-                const formatted = (rawVal !== null && rawVal !== undefined && !isNaN(rawVal))
-                  ? formatValue(rawVal)
-                  : '-';
-                let labelText = ` ${context.dataset.label}: ${formatted} `;
-                const maxIdx = context.dataset.maxIdx;
-                const minIdx = context.dataset.minIdx;
-                if (context.dataIndex === maxIdx) labelText += ' 📈 (MÁX)';
-                if (context.dataIndex === minIdx) labelText += ' 📉 (MÍN)';
-                return labelText;
-              }
+              label: formatDolaresTooltip
             }
           }
         },
         scales: {
           x: { grid: { display: false }, ticks: { color: textColor, maxTicksLimit: 10 } },
-          y: { grid: { color: gridColor }, ticks: { color: textColor } }
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              callback: formatDolaresTick
+            }
+          }
         }
       }
     });

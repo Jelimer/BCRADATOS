@@ -7,11 +7,11 @@
  * ficha técnica ISIN oficial y motor de proyección de flujo de fondos (Cash Flow).
  */
 
-import { fetchBymaPanel, fetchBymaBondInfo, fetchBymaHistorical, fetchBymaIndicadores } from './api.js';
+import { fetchBymaPanel, fetchBymaBondInfo, fetchBymaHistorical, fetchBymaIndicadores, fetchRiesgoPaisHistorico } from './api.js';
 import { clientCache, appState } from './state.js';
-import { formatValue, formatValueCompact, formatDate, debounce, escapeHtml, getTodayIsoLocal, shiftIsoDateDays } from './utils.js';
+import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, getTodayIsoLocal, shiftIsoDateDays } from './utils.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
-import { registerChart, unregisterChart, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { maxMinLabelPlugin, registerChart, unregisterChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 
 // Precomputar mapa de prioridad para búsquedas O(1) en ordenamiento de bonos
 const PRIORITY_MAP = new Map([
@@ -232,6 +232,40 @@ export const tabByma = {
           });
         }
 
+        const btnDownloadByma = document.getElementById('btnDownloadBymaChart');
+        if (btnDownloadByma) {
+          btnDownloadByma.addEventListener('click', () => {
+            const sym = appState.byma.selectedBond?.symbol || 'bono';
+            downloadChartPNG(appState.byma.chart, `byma_${sym.replace(/\s+/g, '_')}.png`);
+          });
+        }
+
+        // Controles de Riesgo País Histórico (EMBI+)
+        const rpRanges = document.getElementById('bymaRiesgoPaisRanges');
+        if (rpRanges) {
+          rpRanges.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-range], button[data-days], button[data-rp-range]');
+            if (!btn) return;
+            rpRanges.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            const rawRange = btn.getAttribute('data-range') || btn.getAttribute('data-days') || btn.getAttribute('data-rp-range') || '1A';
+            appState.byma.riesgoPaisRange = (rawRange.toLowerCase() === 'all' || rawRange === 'Todo') ? 'Todo' : rawRange;
+            this.loadAndRenderRiesgoPaisChart();
+          });
+        }
+
+        const btnDownloadRp = document.getElementById('btnDownloadRiesgoChart');
+        if (btnDownloadRp) {
+          btnDownloadRp.addEventListener('click', () => {
+            downloadChartPNG(appState.byma.riesgoPaisChart, `riesgo_pais_${appState.byma.riesgoPaisRange || '1A'}.png`);
+          });
+        }
+
+        const btnExportRpCsv = document.getElementById('exportRiesgoPaisCsvBtn');
+        if (btnExportRpCsv) {
+          btnExportRpCsv.addEventListener('click', () => this.exportRiesgoPaisCsv());
+        }
+
         // Delegación de eventos en tabla de bonos
         const tableBody = document.getElementById('bymaTableBody');
         if (tableBody) {
@@ -350,10 +384,11 @@ export const tabByma = {
         this._listenersBound = true;
       }
 
-      // Cargar panel e indicadores macroeconómicos concurrentemente
+      // Cargar panel, indicadores macroeconómicos e histórico de Riesgo País concurrentemente
       await Promise.all([
         this.fetchPanel(),
-        this.fetchIndicadores()
+        this.fetchIndicadores(),
+        this.loadAndRenderRiesgoPaisChart()
       ]);
 
       this.initialized = true;
@@ -388,7 +423,8 @@ export const tabByma = {
   async refreshLive({ forceRefresh = false, silent = false } = {}) {
     await Promise.all([
       this.fetchPanel({ forceRefresh, silent }),
-      this.fetchIndicadores({ forceRefresh })
+      this.fetchIndicadores({ forceRefresh }),
+      this.loadAndRenderRiesgoPaisChart({ forceRefresh })
     ]);
   },
 
@@ -406,8 +442,14 @@ export const tabByma = {
         if (rpEl && data.riesgoPais?.valor) {
           rpEl.textContent = `${data.riesgoPais.valor} pts`;
         }
-        if (rpSub && data.riesgoPais?.fecha) {
-          rpSub.textContent = `Al ${formatDate(data.riesgoPais.fecha)} • JP Morgan / ArgentinaDatos`;
+        if (rpSub && data.riesgoPais) {
+          const varPctRaw = data.riesgoPais.variacionPorcentual;
+          const hasVar = varPctRaw !== undefined && varPctRaw !== null && Number.isFinite(Number(varPctRaw));
+          const varTxt = hasVar
+            ? `Var: ${Number(varPctRaw) > 0 ? '+' : ''}${Number(varPctRaw).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}% • `
+            : '';
+          const fechaTxt = data.riesgoPais.fecha ? `Al ${formatDate(data.riesgoPais.fecha)} • ` : '';
+          rpSub.textContent = `${varTxt}${fechaTxt}JP Morgan / ArgentinaDatos`;
         }
         if (mepAl30El && data.mepAl30) {
           mepAl30El.textContent = `$${data.mepAl30.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -424,11 +466,10 @@ export const tabByma = {
     }
   },
 
-  syncSelectedBondAfterPanelUpdate() {
+  async syncSelectedBondAfterPanelUpdate() {
     const current = appState.byma.selectedBond;
     if (!current || !current.symbol) {
-      this.autoSelectFirstBond();
-      return;
+      return await this.autoSelectFirstBond();
     }
 
     const updated = this._bondBySymbol.get(current.symbol) || appState.byma.bonds.find(b => b.symbol === current.symbol);
@@ -452,6 +493,10 @@ export const tabByma = {
     }
     this.renderLecapMetrics(updated);
     this.renderInvestmentSimulator();
+
+    if (!appState.byma.chart) {
+      await this.loadAndRenderChart(updated, this.selectRequestSeq).catch(() => {});
+    }
   },
 
   async fetchPanel({ forceRefresh = false, silent = false } = {}) {
@@ -463,7 +508,7 @@ export const tabByma = {
       appState.byma.isFallback = cached.isFallback;
       this.updateMarketStatusUI();
       this.renderTable();
-      this.syncSelectedBondAfterPanelUpdate();
+      await this.syncSelectedBondAfterPanelUpdate().catch(() => {});
       return;
     }
 
@@ -486,7 +531,7 @@ export const tabByma = {
 
       this.updateMarketStatusUI();
       this.renderTable();
-      this.syncSelectedBondAfterPanelUpdate();
+      await this.syncSelectedBondAfterPanelUpdate().catch(() => {});
       const timeStr = new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       updateFreshnessBadge(
         appState.byma.isFallback ? `BYMA • Último cierre (${timeStr})` : `BYMA • En vivo (${timeStr})`,
@@ -717,12 +762,12 @@ export const tabByma = {
     tbody.appendChild(fragment);
   },
 
-  autoSelectFirstBond() {
+  async autoSelectFirstBond() {
     if (appState.byma.bonds.length === 0) return;
     const defaultBond = appState.byma.bonds.find(b => b.symbol === 'AL30') || appState.byma.bonds[0];
     if (defaultBond) {
       const tr = document.querySelector(`#bymaTableBody tr[data-symbol="${defaultBond.symbol}"]`);
-      this.handleSelectBond(defaultBond, tr);
+      return await this.handleSelectBond(defaultBond, tr);
     }
   },
 
@@ -953,15 +998,38 @@ export const tabByma = {
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
     const isLarge = cSlice.length > LARGE_DATASET_THRESHOLD;
 
+    let maxIdx = -1;
+    let minIdx = -1;
+    let maxVal = -Infinity;
+    let minVal = Infinity;
+    for (let i = 0; i < cSlice.length; i++) {
+      const v = Number(cSlice[i]);
+      if (Number.isFinite(v)) {
+        if (v > maxVal) { maxVal = v; maxIdx = i; }
+        if (v < minVal) { minVal = v; minIdx = i; }
+      }
+    }
+
+    const defaultRadius = cSlice.length > 60 ? 0 : 2.5;
+    const pointRadii = cSlice.map((_, i) => (i === maxIdx || i === minIdx ? 6 : defaultRadius));
+    const pointBgColors = cSlice.map((_, i) => (i === maxIdx || i === minIdx ? '#ffd60a' : lineColor));
+    const pointHoverRadii = cSlice.map((_, i) => (i === maxIdx || i === minIdx ? 8 : 5));
+    const formatBondLabel = (val) => (isUsd ? `US$ ${Number(val).toFixed(2)}` : `$ ${formatValue(val)}`);
+
     // Actualización in-place si la instancia de Chart.js ya existe (cero parpadeo de canvas)
     if (appState.byma.chart) {
       appState.byma.chart.data.labels = labels;
-      appState.byma.chart.data.datasets[0].data = cSlice;
-      appState.byma.chart.data.datasets[0].label = `Precio Cierre (${isUsd ? 'USD' : 'ARS'})`;
-      appState.byma.chart.data.datasets[0].borderColor = lineColor;
-      appState.byma.chart.data.datasets[0].backgroundColor = gradient;
-      appState.byma.chart.data.datasets[0].pointBackgroundColor = lineColor;
-      appState.byma.chart.data.datasets[0].pointRadius = cSlice.length > 60 ? 0 : 2.5;
+      const ds = appState.byma.chart.data.datasets[0];
+      ds.data = cSlice;
+      ds.label = `Precio Cierre (${isUsd ? 'USD' : 'ARS'})`;
+      ds.borderColor = lineColor;
+      ds.backgroundColor = gradient;
+      ds.pointBackgroundColor = pointBgColors;
+      ds.pointRadius = pointRadii;
+      ds.pointHoverRadius = pointHoverRadii;
+      ds.maxIdx = maxIdx;
+      ds.minIdx = minIdx;
+      ds.formatLabel = formatBondLabel;
       appState.byma.chart.options.animation = isLarge ? false : undefined;
       if (appState.byma.chart.options?.scales?.y?.ticks) {
         appState.byma.chart.options.scales.y.ticks.callback = (v) => isUsd ? `US$ ${v}` : `$ ${formatValueCompact(v)}`;
@@ -970,7 +1038,10 @@ export const tabByma = {
         appState.byma.chart.options.plugins.tooltip.callbacks.label = (item) => {
           const val = item.raw;
           const formatted = isUsd ? `US$ ${val.toFixed(2)}` : `$ ${formatValue(val)}`;
-          return ` Cotización: ${formatted}`;
+          let txt = ` Cotización: ${formatted}`;
+          if (item.dataIndex === maxIdx) txt += ' 📈 (MÁX)';
+          if (item.dataIndex === minIdx) txt += ' 📉 (MÍN)';
+          return txt;
         };
       }
       appState.byma.chart.update('active');
@@ -979,6 +1050,7 @@ export const tabByma = {
 
     appState.byma.chart = new Chart(ctx, {
       type: 'line',
+      plugins: [maxMinLabelPlugin],
       data: {
         labels,
         datasets: [{
@@ -989,9 +1061,12 @@ export const tabByma = {
           fill: true,
           tension: 0.25,
           borderWidth: 2,
-          pointRadius: cSlice.length > 60 ? 0 : 2.5,
-          pointHoverRadius: 5,
-          pointBackgroundColor: lineColor
+          pointRadius: pointRadii,
+          pointHoverRadius: pointHoverRadii,
+          pointBackgroundColor: pointBgColors,
+          maxIdx,
+          minIdx,
+          formatLabel: formatBondLabel
         }]
       },
       options: {
@@ -1014,7 +1089,12 @@ export const tabByma = {
               label: (item) => {
                 const val = item.raw;
                 const formatted = isUsd ? `US$ ${val.toFixed(2)}` : `$ ${formatValue(val)}`;
-                return ` Cotización: ${formatted}`;
+                const dsMax = item.dataset?.maxIdx;
+                const dsMin = item.dataset?.minIdx;
+                let txt = ` Cotización: ${formatted}`;
+                if (item.dataIndex === dsMax) txt += ' 📈 (MÁX)';
+                if (item.dataIndex === dsMin) txt += ' 📉 (MÍN)';
+                return txt;
               }
             }
           }
@@ -1889,5 +1969,201 @@ export const tabByma = {
         </tr>
       `;
     }
+  },
+
+  async loadAndRenderRiesgoPaisChart({ forceRefresh = false } = {}) {
+    const canvas = document.getElementById('bymaRiesgoPaisChart');
+    const subEl = document.getElementById('bymaRiesgoHistSubtitle');
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    const range = appState.byma.riesgoPaisRange || '1A';
+    const isAll = range === 'Todo';
+    const cacheKey = isAll ? 'byma_riesgo_pais_hist_all' : 'byma_riesgo_pais_hist_365';
+
+    let rawSeries = !forceRefresh ? clientCache.get(cacheKey) : null;
+    if (!Array.isArray(rawSeries) || rawSeries.length === 0) {
+      try {
+        const res = await fetchRiesgoPaisHistorico({ limit: isAll ? 'all' : 365, forceRefresh });
+        rawSeries = Array.isArray(res?.results) ? res.results : [];
+        if (rawSeries.length > 0) {
+          clientCache.set(cacheKey, rawSeries, 30 * 60 * 1000);
+        }
+      } catch (err) {
+        console.warn('[BYMA] Error cargando histórico de Riesgo País:', err.message);
+        rawSeries = isAll ? (appState.byma.riesgoPaisHist || []) : [];
+      }
+    }
+
+    if (isAll) {
+      appState.byma.riesgoPaisHistAll = rawSeries;
+    } else {
+      appState.byma.riesgoPaisHist = rawSeries;
+    }
+
+    if (!Array.isArray(rawSeries) || rawSeries.length === 0) {
+      if (subEl) subEl.textContent = 'Sin serie histórica de Riesgo País disponible en este momento.';
+      return;
+    }
+
+    let sliced = rawSeries;
+    if (!isAll && rawSeries.length > 0) {
+      const daysMap = { '3M': 90, '6M': 180, '1A': 365 };
+      const days = daysMap[range] || 365;
+      if (days < 365) {
+        const latestIso = String(rawSeries[rawSeries.length - 1].fecha || getTodayIsoLocal()).slice(0, 10);
+        const cutoff = shiftIsoDateDays(latestIso, -days);
+        const filtered = rawSeries.filter((p) => p.fecha >= cutoff);
+        if (filtered.length > 1) sliced = filtered;
+      }
+    }
+
+    // Submuestreo suave en series muy extensas ("Todo", ~7.700 puntos) preservando extremos exactos
+    if (sliced.length > 900) {
+      let minIdxFull = 0;
+      let maxIdxFull = 0;
+      for (let i = 1; i < sliced.length; i++) {
+        if (sliced[i].valor < sliced[minIdxFull].valor) minIdxFull = i;
+        if (sliced[i].valor > sliced[maxIdxFull].valor) maxIdxFull = i;
+      }
+      const keep = new Set([0, sliced.length - 1, minIdxFull, maxIdxFull]);
+      const step = (sliced.length - 1) / 896;
+      for (let i = 0; i < 897; i++) {
+        keep.add(Math.min(sliced.length - 1, Math.round(i * step)));
+      }
+      sliced = [...keep].sort((a, b) => a - b).map((idx) => sliced[idx]);
+    }
+
+    if (subEl) {
+      const firstDate = formatDate(sliced[0].fecha);
+      const lastDate = formatDate(sliced[sliced.length - 1].fecha);
+      subEl.textContent = `${sliced.length.toLocaleString('es-AR')} registros (${firstDate} – ${lastDate}) • JP Morgan / ArgentinaDatos`;
+    }
+
+    const labels = sliced.map((p) => formatDate(p.fecha));
+    const values = sliced.map((p) => Number(p.valor));
+    let maxIdx = -1;
+    let minIdx = -1;
+    let maxVal = -Infinity;
+    let minVal = Infinity;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (Number.isFinite(v)) {
+        if (v > maxVal) { maxVal = v; maxIdx = i; }
+        if (v < minVal) { minVal = v; minIdx = i; }
+      }
+    }
+
+    const isDark = Boolean(document.body?.classList?.contains('dark-theme'));
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
+    const lineColor = isDark ? '#ff453a' : '#dc2626';
+    const ctx = canvas.getContext('2d');
+    const gradient = ctx.createLinearGradient(0, 0, 0, 280);
+    gradient.addColorStop(0, isDark ? 'rgba(255, 69, 58, 0.28)' : 'rgba(220, 38, 38, 0.22)');
+    gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+    const isLarge = values.length > LARGE_DATASET_THRESHOLD;
+    const defaultRadius = values.length > 80 ? 0 : 2.5;
+    const pointRadii = values.map((_, i) => (i === maxIdx || i === minIdx ? 6 : defaultRadius));
+    const pointBgColors = values.map((_, i) => (i === maxIdx || i === minIdx ? '#ffd60a' : lineColor));
+    const formatRpLabel = (v) => `${Math.round(Number(v)).toLocaleString('es-AR')} pts`;
+
+    if (appState.byma.riesgoPaisChart) {
+      appState.byma.riesgoPaisChart.data.labels = labels;
+      const ds = appState.byma.riesgoPaisChart.data.datasets[0];
+      ds.data = values;
+      ds.borderColor = lineColor;
+      ds.backgroundColor = gradient;
+      ds.pointRadius = pointRadii;
+      ds.pointBackgroundColor = pointBgColors;
+      ds.maxIdx = maxIdx;
+      ds.minIdx = minIdx;
+      ds.formatLabel = formatRpLabel;
+      appState.byma.riesgoPaisChart.options.animation = isLarge ? false : undefined;
+      appState.byma.riesgoPaisChart.update('none');
+      return;
+    }
+
+    appState.byma.riesgoPaisChart = new Chart(ctx, {
+      type: 'line',
+      plugins: [maxMinLabelPlugin],
+      data: {
+        labels,
+        datasets: [{
+          label: 'Riesgo País EMBI+ (pts)',
+          data: values,
+          borderColor: lineColor,
+          backgroundColor: gradient,
+          fill: true,
+          tension: 0.2,
+          borderWidth: 2,
+          pointRadius: pointRadii,
+          pointHoverRadius: 6,
+          pointBackgroundColor: pointBgColors,
+          maxIdx,
+          minIdx,
+          formatLabel: formatRpLabel
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: isLarge ? false : undefined,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: isDark ? '#0f172a' : '#ffffff',
+            titleColor: isDark ? '#f8fafc' : '#0f172a',
+            bodyColor: isDark ? '#94a3b8' : '#64748b',
+            borderColor: gridColor,
+            borderWidth: 1,
+            callbacks: {
+              label: (item) => {
+                const val = Number(item.raw);
+                let txt = ` Riesgo País: ${Math.round(val).toLocaleString('es-AR')} pts`;
+                const dsMax = item.dataset?.maxIdx;
+                const dsMin = item.dataset?.minIdx;
+                if (item.dataIndex === dsMax) txt += ' 📈 (MÁX)';
+                if (item.dataIndex === dsMin) txt += ' 📉 (MÍN)';
+                return txt;
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { display: false },
+            ticks: { color: textColor, maxTicksLimit: typeof window !== 'undefined' && window.innerWidth < 600 ? 5 : 10, font: { size: 11 } }
+          },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { size: 11 },
+              callback: (v) => `${Math.round(Number(v)).toLocaleString('es-AR')} pts`
+            }
+          }
+        }
+      }
+    });
+    registerChart(appState.byma.riesgoPaisChart);
+  },
+
+  exportRiesgoPaisCsv() {
+    const range = appState.byma.riesgoPaisRange || '1A';
+    const rows = range === 'Todo'
+      ? (appState.byma.riesgoPaisHistAll || appState.byma.riesgoPaisHist || [])
+      : (appState.byma.riesgoPaisHist || []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      showToast('No hay datos históricos de Riesgo País para exportar.', 'warning');
+      return;
+    }
+    const csv = [
+      'Fecha;Riesgo Pais (pts)',
+      ...rows.map((r) => `${r.fecha};${r.valor}`)
+    ].join('\n');
+    downloadBlob(csv, `riesgo_pais_${range}.csv`, 'text/csv;charset=utf-8;');
+    showToast('CSV de Riesgo País descargado.', 'success');
   }
 };
