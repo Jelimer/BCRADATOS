@@ -12,26 +12,78 @@
 export { clientCache } from './js/modules/state.js';
 export { debounce } from './js/modules/utils.js';
 
-// Importación de módulos y controladores
+// Importación de módulos críticos y controlador inicial (BCRA)
 import { appState } from './js/modules/state.js';
-import { initTheme, toggleTheme } from './js/modules/ui.js';
+import { initTheme, toggleTheme, showToast } from './js/modules/ui.js';
+import { syncPendingChartTheme } from './js/modules/charts.js';
 import { tabBcra } from './js/modules/tabBcra.js';
-import { tabIndec } from './js/modules/tabIndec.js';
-import { tabDolares } from './js/modules/tabDolares.js';
-import { tabByma } from './js/modules/tabByma.js';
-import { tabComparador } from './js/modules/tabComparador.js';
-import { tabConsultas } from './js/modules/tabConsultas.js';
 
 const VALID_TABS = new Set(['bcra', 'indec', 'dolares', 'byma', 'comparador', 'hipotecarios', 'consultas']);
+
+// Registro de controladores cargados (code-splitting bajo demanda de pestañas secundarias)
+const loadedControllers = {
+  bcra: tabBcra
+};
+const controllerLoadPromises = new Map();
+let navSeq = 0;
+
+/**
+ * Carga bajo demanda el controlador de una pestaña secundaria usando literales estáticos ESM.
+ * @param {string} tabId
+ * @returns {Promise<Object>}
+ */
+function loadTabController(tabId) {
+  const controllerKey = tabId === 'hipotecarios' ? 'comparador' : tabId;
+  if (loadedControllers[controllerKey]) {
+    return Promise.resolve(loadedControllers[controllerKey]);
+  }
+  if (controllerLoadPromises.has(controllerKey)) {
+    return controllerLoadPromises.get(controllerKey);
+  }
+
+  let importPromise;
+  switch (controllerKey) {
+    case 'indec':
+      importPromise = import('./js/modules/tabIndec.js').then((m) => m.tabIndec);
+      break;
+    case 'dolares':
+      importPromise = import('./js/modules/tabDolares.js').then((m) => m.tabDolares);
+      break;
+    case 'byma':
+      importPromise = import('./js/modules/tabByma.js').then((m) => m.tabByma);
+      break;
+    case 'comparador':
+      importPromise = import('./js/modules/tabComparador.js').then((m) => m.tabComparador);
+      break;
+    case 'consultas':
+      importPromise = import('./js/modules/tabConsultas.js').then((m) => m.tabConsultas);
+      break;
+    default:
+      return Promise.resolve(tabBcra);
+  }
+
+  const wrapped = importPromise
+    .then((ctrl) => {
+      loadedControllers[controllerKey] = ctrl;
+      return ctrl;
+    })
+    .finally(() => {
+      controllerLoadPromises.delete(controllerKey);
+    });
+
+  controllerLoadPromises.set(controllerKey, wrapped);
+  return wrapped;
+}
 
 /**
  * Enrutador SPA para alternar entre las 7 pestañas y vistas temáticas.
  * @param {string} tabId Identificador de tab ('bcra', 'indec', 'dolares', 'byma', 'comparador', 'hipotecarios', 'consultas')
  * @param {{ updateHash?: boolean }} [options]
  */
-export function switchNavigationTab(tabId, { updateHash = true } = {}) {
+export async function switchNavigationTab(tabId, { updateHash = true } = {}) {
   const safeTab = VALID_TABS.has(tabId) ? tabId : 'bcra';
   appState.activeTab = safeTab;
+  const reqSeq = ++navSeq;
 
   // Actualizar menú lateral
   document.querySelectorAll('.nav-tab-btn').forEach(btn => {
@@ -70,11 +122,11 @@ export function switchNavigationTab(tabId, { updateHash = true } = {}) {
   }
 
   // Pausar auto-refrescos de pestañas en vivo inactivas para ahorrar red y CPU
-  if (safeTab !== 'dolares' && typeof tabDolares.stopAutoRefresh === 'function') {
-    tabDolares.stopAutoRefresh();
+  if (safeTab !== 'dolares' && typeof loadedControllers.dolares?.stopAutoRefresh === 'function') {
+    loadedControllers.dolares.stopAutoRefresh();
   }
-  if (safeTab !== 'byma' && typeof tabByma.stopAutoRefresh === 'function') {
-    tabByma.stopAutoRefresh();
+  if (safeTab !== 'byma' && typeof loadedControllers.byma?.stopAutoRefresh === 'function') {
+    loadedControllers.byma.stopAutoRefresh();
   }
 
   // Actualizar título en Top-bar y activar controlador correspondiente
@@ -87,25 +139,58 @@ export function switchNavigationTab(tabId, { updateHash = true } = {}) {
         : 'Estadísticas Monetarias (BCRA)';
     }
     tabBcra.init();
-  } else if (safeTab === 'indec') {
-    if (titleEl) titleEl.textContent = 'Inflación y Actividad Económica (INDEC)';
-    tabIndec.init();
-  } else if (safeTab === 'dolares') {
-    if (titleEl) titleEl.textContent = 'Mercado Cambiario y Cotizaciones del Dólar';
-    tabDolares.init();
-  } else if (safeTab === 'byma') {
-    if (titleEl) titleEl.textContent = 'Títulos y Bonos Soberanos (BYMA)';
-    tabByma.init();
-  } else if (safeTab === 'comparador') {
-    if (titleEl) titleEl.textContent = 'Comparador de Productos Financieros (BCRA)';
-    const targetSubTab = appState.comparador.activeTab === 'hipotecarios' ? 'plazosFijos' : null;
-    tabComparador.init(targetSubTab);
-  } else if (safeTab === 'hipotecarios') {
-    if (titleEl) titleEl.textContent = 'Comparador y Simulador de Préstamos Hipotecarios UVA';
-    tabComparador.init('hipotecarios');
-  } else if (safeTab === 'consultas') {
-    if (titleEl) titleEl.textContent = 'Consultas Financieras y Perfil de Deudores';
-    tabConsultas.init();
+    if (appState.bcra.chart && !document.getElementById('dashboardContent')?.classList?.contains('hidden')) {
+      syncPendingChartTheme(appState.bcra.chart);
+    }
+    return;
+  }
+
+  const controllerKey = safeTab === 'hipotecarios' ? 'comparador' : safeTab;
+  const preLoaderIdMap = {
+    indec: 'loadingIndecOverlay',
+    dolares: 'loadingDolaresOverlay',
+    byma: 'loadingBymaOverlay',
+    comparador: 'loadingComparadorOverlay'
+  };
+  const preLoaderEl = !loadedControllers[controllerKey] && preLoaderIdMap[controllerKey]
+    ? document.getElementById(preLoaderIdMap[controllerKey])
+    : null;
+  if (preLoaderEl) {
+    preLoaderEl.classList.remove('hidden');
+  }
+
+  const TITLE_MAP = {
+    indec: 'Inflación y Actividad Económica (INDEC)',
+    dolares: 'Mercado Cambiario y Cotizaciones del Dólar',
+    byma: 'Títulos y Bonos Soberanos (BYMA)',
+    comparador: 'Comparador de Productos Financieros (BCRA)',
+    hipotecarios: 'Comparador y Simulador de Préstamos Hipotecarios UVA',
+    consultas: 'Consultas Financieras y Perfil de Deudores'
+  };
+
+  try {
+    const controller = await loadTabController(safeTab);
+    if (appState.activeTab !== safeTab || reqSeq !== navSeq) {
+      if (preLoaderEl) preLoaderEl.classList.add('hidden');
+      return;
+    }
+
+    if (titleEl && TITLE_MAP[safeTab]) {
+      titleEl.textContent = TITLE_MAP[safeTab];
+    }
+
+    const initArg = safeTab === 'comparador'
+      ? (appState.comparador.activeTab === 'hipotecarios' ? 'plazosFijos' : null)
+      : (safeTab === 'hipotecarios' ? 'hipotecarios' : undefined);
+
+    const initResult = initArg !== undefined ? controller.init(initArg) : controller.init();
+    await Promise.resolve(initResult);
+  } catch (err) {
+    if (preLoaderEl) preLoaderEl.classList.add('hidden');
+    if (reqSeq === navSeq && appState.activeTab === safeTab) {
+      console.error(`Error al cargar la sección "${safeTab}":`, err);
+      showToast('No se pudo cargar la sección solicitada. Reintentá en unos segundos.', 'error');
+    }
   }
 }
 
@@ -118,6 +203,7 @@ function setupGlobalEventListeners() {
   const closeSidebarBtn = document.getElementById('closeSidebarBtn');
   const collapseSidebarBtn = document.getElementById('collapseSidebarBtn');
   const themeToggleBtn = document.getElementById('themeToggleBtn');
+  let sidebarResizeTimer = null;
 
   const applyDesktopSidebarState = (collapsed, { persist = true } = {}) => {
     if (!sidebar) return;
@@ -134,12 +220,17 @@ function setupGlobalEventListeners() {
       } catch (_) {}
     }
     if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
-      const resizeTimer = setTimeout(() => {
+      if (sidebarResizeTimer) {
+        clearTimeout(sidebarResizeTimer);
+        sidebarResizeTimer = null;
+      }
+      sidebarResizeTimer = setTimeout(() => {
+        sidebarResizeTimer = null;
         try {
           window.dispatchEvent(new Event('resize'));
         } catch (_) {}
       }, 280);
-      if (resizeTimer && typeof resizeTimer.unref === 'function') resizeTimer.unref();
+      if (sidebarResizeTimer && typeof sidebarResizeTimer.unref === 'function') sidebarResizeTimer.unref();
     }
   };
 
@@ -200,12 +291,15 @@ function setupGlobalEventListeners() {
       try {
         const active = appState.activeTab;
         if (active === 'dolares') {
-          await tabDolares.refreshLiveQuotes({ forceRefresh: true, silent: false });
+          const ctrl = await loadTabController('dolares');
+          await ctrl.refreshLiveQuotes({ forceRefresh: true, silent: false });
         } else if (active === 'byma') {
-          await tabByma.refreshLive({ forceRefresh: true, silent: false });
+          const ctrl = await loadTabController('byma');
+          await ctrl.refreshLive({ forceRefresh: true, silent: false });
         } else if (active === 'comparador' || active === 'hipotecarios') {
-          if (typeof tabComparador.forceRefresh === 'function') {
-            await tabComparador.forceRefresh();
+          const ctrl = await loadTabController('comparador');
+          if (typeof ctrl.forceRefresh === 'function') {
+            await ctrl.forceRefresh();
           }
         } else if (active === 'bcra') {
           if (appState.bcra.selectedVariable) {
@@ -217,8 +311,12 @@ function setupGlobalEventListeners() {
             ]);
           }
         } else if (active === 'indec') {
-          await tabIndec.fetchData?.();
+          const ctrl = await loadTabController('indec');
+          await ctrl.fetchData?.();
         }
+      } catch (err) {
+        console.error('Error al actualizar la vista activa:', err);
+        showToast('No se pudieron actualizar los datos. Reintentá en unos segundos.', 'error');
       } finally {
         btnRefreshActive.disabled = false;
         btnRefreshActive.classList.remove('is-refreshing');
@@ -229,11 +327,25 @@ function setupGlobalEventListeners() {
   // Reanudar y refrescar datos en vivo al volver a enfocar la pestaña del navegador
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-      if (appState.activeTab === 'dolares' && tabDolares.initialized) {
-        tabDolares.refreshLiveQuotes({ silent: true });
-      } else if (appState.activeTab === 'byma' && tabByma.initialized) {
-        tabByma.refreshLive({ silent: true });
+      if (appState.activeTab === 'dolares' && loadedControllers.dolares?.initialized) {
+        loadedControllers.dolares.refreshLiveQuotes({ silent: true });
+      } else if (appState.activeTab === 'byma' && loadedControllers.byma?.initialized) {
+        loadedControllers.byma.refreshLive({ silent: true });
       }
+    }
+  });
+
+  // Limpiar temporizadores al abandonar o congelar la página
+  window.addEventListener('pagehide', () => {
+    if (sidebarResizeTimer) {
+      clearTimeout(sidebarResizeTimer);
+      sidebarResizeTimer = null;
+    }
+    if (typeof loadedControllers.dolares?.stopAutoRefresh === 'function') {
+      loadedControllers.dolares.stopAutoRefresh();
+    }
+    if (typeof loadedControllers.byma?.stopAutoRefresh === 'function') {
+      loadedControllers.byma.stopAutoRefresh();
     }
   });
 
@@ -242,7 +354,9 @@ function setupGlobalEventListeners() {
     btn.addEventListener('click', () => {
       const tabId = btn.getAttribute('data-tab');
       if (tabId) {
-        switchNavigationTab(tabId);
+        switchNavigationTab(tabId).catch((err) => {
+          console.error('Error en navegación de pestaña:', err);
+        });
         if (window.innerWidth <= 992) {
           closeMobileSidebar(false);
         }
@@ -254,7 +368,9 @@ function setupGlobalEventListeners() {
   window.addEventListener('hashchange', () => {
     const hashTab = window.location.hash ? window.location.hash.slice(1) : 'bcra';
     if (VALID_TABS.has(hashTab) && hashTab !== appState.activeTab) {
-      switchNavigationTab(hashTab, { updateHash: false });
+      switchNavigationTab(hashTab, { updateHash: false }).catch((err) => {
+        console.error('Error al sincronizar navegación por hash:', err);
+      });
     }
   });
 }
@@ -264,5 +380,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initTheme();
   setupGlobalEventListeners();
   const initialHash = window.location.hash ? window.location.hash.slice(1) : 'bcra';
-  switchNavigationTab(VALID_TABS.has(initialHash) ? initialHash : 'bcra', { updateHash: false });
+  switchNavigationTab(VALID_TABS.has(initialHash) ? initialHash : 'bcra', { updateHash: false }).catch((err) => {
+    console.error('Error en inicialización de pestaña:', err);
+  });
 });

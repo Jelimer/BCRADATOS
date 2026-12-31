@@ -12,7 +12,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
-  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="modulepreload" href="app.js">
+  <link rel="modulepreload" href="js/modules/state.js">
+  <link rel="modulepreload" href="js/modules/api.js">
+  <link rel="modulepreload" href="js/modules/ui.js">
+  <link rel="modulepreload" href="js/modules/utils.js">
+  <link rel="modulepreload" href="js/modules/charts.js">
+  <link rel="modulepreload" href="js/modules/tabBcra.js">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet"></noscript>
   <!-- Chart.js CDN (diferido y fijado a v4) -->
@@ -21,7 +28,7 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
   <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></noscript>
   <!-- CSS Stylesheet -->
-  <link rel="stylesheet" href="style.css?v=20261230-r1r2r3">
+  <link rel="stylesheet" href="style.css?v=20261231-perf">
 </head>
 <body class="dark-theme">
   <a href="#mainContent" class="skip-link">Ir al contenido principal</a>
@@ -222,6 +229,14 @@
 
             <!-- Grilla de Tarjetas con Mini-Gráficos Sparkline -->
             <div class="bcra-overview-grid" id="bcraOverviewGrid" aria-live="polite">
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
+              <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
               <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
               <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>
               <div class="overview-card overview-card-skeleton" aria-hidden="true"></div>

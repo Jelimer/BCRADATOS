@@ -11,13 +11,25 @@ const fs = require('fs');
 
 const httpClient = require('./services/httpClient');
 const { cacheService } = require('./services/cacheService');
-const { cacheMiddleware } = require('./middleware/cacheMiddleware');
+const { cacheMiddleware, clearInFlight, isBypassRequested } = require('./middleware/cacheMiddleware');
 const { errorHandler, formatUpstreamError } = require('./middleware/errorHandler');
 const schemaValidator = require('./services/schemaValidator');
 const bcraCatalogService = require('./services/bcraCatalogService');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Cabeceras de seguridad HTTP ligeras para producción
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 
 // ==========================================
 // MIDDLEWARES BASE
@@ -116,6 +128,7 @@ const CRIPTOYA_FALLBACK_INDICADORES_KEY = 'criptoya:last_valid_indicadores';
 const FINANZAS_FALLBACK_RENDIMIENTOS_KEY = 'finanzas:last_valid_rendimientos';
 const FINANZAS_FALLBACK_CAUCIONES_KEY = 'finanzas:last_valid_cauciones';
 const FINANZAS_FALLBACK_RIESGO_HIST_KEY = 'finanzas:last_valid_riesgo_pais_hist';
+const FINANZAS_RIESGO_HIST_FULL_KEY = 'finanzas:riesgo_pais_hist_full';
 const TRANSPARENCIA_TARJETAS_FALLBACK_KEY = 'transparencia:last_valid_tarjetas';
 const TRANSPARENCIA_PRENDARIOS_FALLBACK_KEY = 'transparencia:last_valid_prendarios';
 const TRANSPARENCIA_CAJAS_FALLBACK_KEY = 'transparencia:last_valid_cajas_ahorro';
@@ -131,7 +144,9 @@ function getPersistentBondsSnapshot() {
     const snapshotFile = path.join(__dirname, 'data', 'byma_bonds_snapshot.json');
     if (fs.existsSync(snapshotFile)) {
       persistentBondsSnapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'));
-      console.log(`[BYMA] Snapshot persistente de bonos cargado (${persistentBondsSnapshot.data?.length || 0} especies).`);
+      if (process.env.NODE_ENV !== 'test') {
+        console.log(`[BYMA] Snapshot persistente de bonos cargado (${persistentBondsSnapshot.data?.length || 0} especies).`);
+      }
     }
   } catch (e) {
     console.warn('[BYMA] No se pudo cargar snapshot persistente de bonos:', e.message);
@@ -371,7 +386,9 @@ function getPersistentIndecSnapshot() {
     const indecSnapshotFile = path.join(__dirname, 'data', 'indec_series_snapshot.json');
     if (fs.existsSync(indecSnapshotFile)) {
       persistentIndecSnapshot = JSON.parse(fs.readFileSync(indecSnapshotFile, 'utf-8'));
-      console.log(`[INDEC] Snapshot persistente de series cargado (${Object.keys(persistentIndecSnapshot.series || {}).length} series).`);
+      if (process.env.NODE_ENV !== 'test') {
+        console.log(`[INDEC] Snapshot persistente de series cargado (${Object.keys(persistentIndecSnapshot.series || {}).length} series).`);
+      }
     }
   } catch (e) {
     console.warn('[INDEC] No se pudo cargar snapshot persistente de series:', e.message);
@@ -563,7 +580,8 @@ app.get('/api/monetarias', cacheMiddleware('CATALOG', { staleWhileRevalidate: tr
   try {
     const categoria = req.query.categoria ? String(req.query.categoria) : undefined;
     const slim = req.query.slim === 'true';
-    const data = await bcraCatalogService.getFullMonetariasCatalog({ categoria, slim });
+    const forceRefresh = isBypassRequested(req);
+    const data = await bcraCatalogService.getFullMonetariasCatalog({ categoria, slim, forceRefresh });
     res.json(data);
   } catch (error) {
     console.error('[BCRA Monetarias] Error en catálogo:', error.message);
@@ -575,7 +593,8 @@ app.get('/api/monetarias', cacheMiddleware('CATALOG', { staleWhileRevalidate: tr
 // Resumen consolidado de los 16 indicadores monetarios principales + series históricas para sparklines (TTL: 1h, SWR: 2h)
 app.get('/api/monetarias/resumen', cacheMiddleware('HISTORICAL_SERIES', { staleWhileRevalidate: true, staleTtlSeconds: 7200 }), async (req, res) => {
   try {
-    const catalogData = await bcraCatalogService.getFullMonetariasCatalog().catch(() => ({ results: [] }));
+    const forceRefresh = isBypassRequested(req);
+    const catalogData = await bcraCatalogService.getFullMonetariasCatalog({ forceRefresh }).catch(() => ({ results: [] }));
     const catalogMap = new Map();
     const rawCatalog = Array.isArray(catalogData?.results) ? catalogData.results : [];
     for (let i = 0; i < rawCatalog.length; i++) {
@@ -593,11 +612,25 @@ app.get('/api/monetarias/resumen', cacheMiddleware('HISTORICAL_SERIES', { staleW
       const catItem = catalogMap.get(spec.idVariable) || null;
       let series = [];
       try {
-        const resp = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/${spec.idVariable}`, {
-          params: { limit: 1200 },
-          timeout: httpClient.TIMEOUTS.LIVE_MARKET
-        }, { retries: 1 });
-        const rawResults = Array.isArray(resp.data?.results) ? resp.data.results : [];
+        let payloadData = null;
+        if (!forceRefresh) {
+          const cachedSeries =
+            cacheService.get(`GET:/api/monetarias/${spec.idVariable}`) ||
+            cacheService.get(`GET:/api/monetarias/${spec.idVariable}?limit=3000`);
+          if (cachedSeries && Array.isArray(cachedSeries.results)) {
+            payloadData = cachedSeries;
+          }
+        }
+
+        if (!payloadData) {
+          const resp = await httpClient.get(`${BCRA_MONETARIAS_BASE}/Monetarias/${spec.idVariable}`, {
+            params: { limit: 1200 },
+            timeout: 7500
+          }, { retries: 0 });
+          payloadData = resp.data;
+        }
+
+        const rawResults = Array.isArray(payloadData?.results) ? payloadData.results : [];
         const detalle = Array.isArray(rawResults[0]?.detalle) ? rawResults[0].detalle : rawResults;
         const pts = [];
         for (let i = 0; i < detalle.length; i++) {
@@ -750,7 +783,8 @@ app.get('/api/monetarias/:id', (req, res, next) => {
 // Diccionario metodológico completo del BCRA (TTL: 24h, SWR: 24h)
 app.get('/api/metodologia', cacheMiddleware('CATALOG', { staleWhileRevalidate: true, staleTtlSeconds: 86400, swrTimeoutMs: 35000 }), async (req, res, next) => {
   try {
-    const data = await bcraCatalogService.getFullMetodologiaCatalog();
+    const forceRefresh = isBypassRequested(req);
+    const data = await bcraCatalogService.getFullMetodologiaCatalog({ forceRefresh });
     res.json(data);
   } catch (error) {
     console.error('[BCRA Monetarias] Error en metodología:', error.message);
@@ -1182,35 +1216,27 @@ app.get('/api/byma/indicadores', cacheMiddleware(60, { staleWhileRevalidate: tru
   try {
     const cachedRiesgoPais = cacheService.get(BYMA_FALLBACK_RIESGO_PAIS_KEY);
     let riesgoPais = cachedRiesgoPais || { valor: 490, fecha: new Date().toISOString().split('T')[0], var: 0 };
-    let rpUpdated = false;
 
-    try {
-      const rpActualRes = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/actual`, {
-        timeout: httpClient.TIMEOUTS.LIVE_MARKET
-      }, { retries: 0 });
-      const rpActualVal = rpActualRes.data?.valor;
-      if (rpActualVal !== null && rpActualVal !== undefined && rpActualVal !== '' && Number.isFinite(Number(rpActualVal)) && Number(rpActualVal) > 0) {
-        riesgoPais = rpActualRes.data;
-        cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, rpActualRes.data, cacheService.TTL.FALLBACK_PERSISTENT);
-        rpUpdated = true;
-      }
-    } catch (actualErr) {
-      console.warn('[Indicadores Bonos] /riesgo-pais/actual no disponible, intentando /ultimo:', actualErr.message);
-    }
+    const isValidRiesgoPais = (data) => {
+      const val = data?.valor;
+      return val !== null && val !== undefined && val !== '' && Number.isFinite(Number(val)) && Number(val) > 0;
+    };
 
-    if (!rpUpdated) {
-      try {
-        const rpRes = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/ultimo`, {
-          timeout: httpClient.TIMEOUTS.LIVE_MARKET
-        });
-        const rpUltimoVal = rpRes.data?.valor;
-        if (rpUltimoVal !== null && rpUltimoVal !== undefined && rpUltimoVal !== '' && Number.isFinite(Number(rpUltimoVal)) && Number(rpUltimoVal) > 0) {
-          riesgoPais = rpRes.data;
-          cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, rpRes.data, cacheService.TTL.FALLBACK_PERSISTENT);
-        }
-      } catch (e) {
-        console.warn('[Indicadores Bonos] Error consultando Riesgo País (/ultimo):', e.message);
-      }
+    const [rpActualSettled, rpUltimoSettled] = await Promise.allSettled([
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/actual`, { timeout: 3500 }, { retries: 0 }),
+      httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais/ultimo`, { timeout: 3500 }, { retries: 0 })
+    ]);
+
+    if (rpActualSettled.status === 'fulfilled' && isValidRiesgoPais(rpActualSettled.value?.data)) {
+      riesgoPais = rpActualSettled.value.data;
+      cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, riesgoPais, cacheService.TTL.FALLBACK_PERSISTENT);
+    } else if (rpUltimoSettled.status === 'fulfilled' && isValidRiesgoPais(rpUltimoSettled.value?.data)) {
+      riesgoPais = rpUltimoSettled.value.data;
+      cacheService.set(BYMA_FALLBACK_RIESGO_PAIS_KEY, riesgoPais, cacheService.TTL.FALLBACK_PERSISTENT);
+    } else {
+      const actualReason = rpActualSettled.status === 'rejected' ? rpActualSettled.reason?.message : 'sin valor válido';
+      const ultimoReason = rpUltimoSettled.status === 'rejected' ? rpUltimoSettled.reason?.message : 'sin valor válido';
+      console.warn(`[Indicadores Bonos] Riesgo País no disponible (/actual: ${actualReason}, /ultimo: ${ultimoReason})`);
     }
 
     const panel = getFallbackBondsPanel();
@@ -1692,7 +1718,7 @@ async function resolveLiveHipotecarios(bypassCache = false) {
 }
 
 app.get('/api/transparencia/hipotecarios', cacheMiddleware('TRANSPARENCY', { staleWhileRevalidate: true, staleTtlSeconds: 3600 }), async (req, res) => {
-  const bypassCache = req.query.nocache === 'true';
+  const bypassCache = isBypassRequested(req);
   const [uva, hipo] = await Promise.all([
     resolveLiveUva(bypassCache),
     resolveLiveHipotecarios(bypassCache)
@@ -2492,6 +2518,7 @@ app.get('/api/finanzas/riesgo-pais/historico', (req, res, next) => {
   });
 }, cacheMiddleware('HISTORICAL_SERIES', { staleWhileRevalidate: true, staleTtlSeconds: 7200 }), async (req, res) => {
   const limit = res.locals.rpLimit;
+  const forceRefresh = isBypassRequested(req);
 
   const respondWithSeries = (fullResults, latest, isFallback, isCached = false) => {
     const sliced = limit ? fullResults.slice(-limit) : fullResults;
@@ -2507,6 +2534,13 @@ app.get('/api/finanzas/riesgo-pais/historico', (req, res, next) => {
     return res.json(payload);
   };
 
+  if (!forceRefresh) {
+    const cachedFull = cacheService.get(FINANZAS_RIESGO_HIST_FULL_KEY);
+    if (cachedFull && Array.isArray(cachedFull.results) && cachedFull.results.length > 0) {
+      return respondWithSeries(cachedFull.results, cachedFull.latest, false);
+    }
+  }
+
   try {
     const response = await httpClient.get(`${ARGENTINADATOS_BASE}/finanzas/indices/riesgo-pais`, {
       timeout: httpClient.TIMEOUTS.HEAVY_SERIES
@@ -2514,9 +2548,11 @@ app.get('/api/finanzas/riesgo-pais/historico', (req, res, next) => {
 
     const normalized = schemaValidator.normalizeRiesgoPaisHistorico(response.data);
     if (normalized.results.length > 0) {
+      const fullPayload = { results: normalized.results, latest: normalized.latest };
+      cacheService.set(FINANZAS_RIESGO_HIST_FULL_KEY, fullPayload, cacheService.TTL.HISTORICAL_SERIES);
       cacheService.set(
         FINANZAS_FALLBACK_RIESGO_HIST_KEY,
-        { results: normalized.results, latest: normalized.latest },
+        fullPayload,
         cacheService.TTL.FALLBACK_PERSISTENT
       );
       return respondWithSeries(normalized.results, normalized.latest, false);
@@ -2913,7 +2949,7 @@ app.use(errorHandler);
 
 // Iniciar el servidor local si se ejecuta directamente
 if (require.main === module) {
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`==================================================`);
     console.log(` Servidor Proxy Financiero Optimizado en puerto: ${PORT}`);
     console.log(` URL Local: http://localhost:${PORT}`);
@@ -2921,6 +2957,36 @@ if (require.main === module) {
     console.log(` Compresión Gzip/Deflate: ACTIVA`);
     console.log(`==================================================`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Señal ${signal} recibida. Iniciando cierre ordenado...`);
+
+    const forceTimer = setTimeout(() => {
+      console.warn('[Server] Timeout de cierre ordenado agotado (5s), forzando salida.');
+      process.exit(1);
+    }, 5000);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+
+    if (typeof server.closeIdleConnections === 'function') {
+      server.closeIdleConnections();
+    }
+
+    server.close(() => {
+      clearTimeout(forceTimer);
+      try { cacheService.destroy(); } catch (_) {}
+      try { clearInFlight(); } catch (_) {}
+      try { httpClient.destroyAgents(); } catch (_) {}
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 module.exports = app;

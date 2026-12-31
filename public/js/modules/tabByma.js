@@ -11,7 +11,7 @@ import { fetchBymaPanel, fetchBymaBondInfo, fetchBymaHistorical, fetchBymaIndica
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, getTodayIsoLocal, shiftIsoDateDays } from './utils.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
-import { maxMinLabelPlugin, registerChart, unregisterChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { maxMinLabelPlugin, registerChart, unregisterChart, syncPendingChartTheme, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 
 // Precomputar mapa de prioridad para búsquedas O(1) en ordenamiento de bonos
 const PRIORITY_MAP = new Map([
@@ -144,10 +144,14 @@ export const tabByma = {
   _listenersBound: false,
   _autoRefreshTimer: null,
   _bondBySymbol: new Map(),
+  _lastTheadMode: null,
+  _bondDetailAbortController: null,
   selectRequestSeq: 0,
 
   async init() {
     if (this.initialized) {
+      if (appState.byma.chart) syncPendingChartTheme(appState.byma.chart);
+      if (appState.byma.riesgoPaisChart) syncPendingChartTheme(appState.byma.riesgoPaisChart);
       this.startAutoRefresh();
       if (!clientCache.has('byma_panel_bonds')) {
         this.refreshLive({ silent: true });
@@ -509,6 +513,8 @@ export const tabByma = {
       this.updateMarketStatusUI();
       this.renderTable();
       await this.syncSelectedBondAfterPanelUpdate().catch(() => {});
+      const cachedLoader = document.getElementById('loadingBymaOverlay');
+      if (cachedLoader) cachedLoader.classList.add('hidden');
       return;
     }
 
@@ -608,7 +614,8 @@ export const tabByma = {
     if (tableEl) {
       tableEl.classList.toggle('is-lecap-mode', isLecapTab);
     }
-    if (thead) {
+    if (thead && this._lastTheadMode !== isLecapTab) {
+      this._lastTheadMode = isLecapTab;
       thead.innerHTML = isLecapTab
         ? `<tr>
             <th scope="col">Letra</th>
@@ -773,6 +780,8 @@ export const tabByma = {
 
   async handleSelectBond(bond, rowElement) {
     const seq = ++this.selectRequestSeq;
+    const signal = undefined;
+
     const changedSymbol = appState.byma.selectedBond?.symbol !== bond?.symbol;
     appState.byma.selectedBond = bond;
 
@@ -831,14 +840,14 @@ export const tabByma = {
     this.syncSimDateControlsUI();
     this.renderInvestmentSimulator();
 
-    // Ficha técnica y gráfico histórico en paralelo con guarda de secuencia
+    // Ficha técnica y gráfico histórico en paralelo con guarda de secuencia y cancelación previa
     await Promise.all([
-      this.loadTechnicalSheet(bond, seq),
-      this.loadAndRenderChart(bond, seq)
+      this.loadTechnicalSheet(bond, seq, signal),
+      this.loadAndRenderChart(bond, seq, signal)
     ]);
   },
 
-  async loadTechnicalSheet(bond, seq = this.selectRequestSeq) {
+  async loadTechnicalSheet(bond, seq = this.selectRequestSeq, signal = undefined) {
     const cleanSymbol = bond.symbol.toUpperCase().replace(/\s+(24HS|CI|48HS|72HS)$/i, '').replace(/[DCXYZ]$/i, '').trim();
     const cacheKey = `byma_bond_info_${cleanSymbol}`;
     let info = clientCache.get(cacheKey);
@@ -850,7 +859,7 @@ export const tabByma = {
 
     if (!info) {
       try {
-        const result = await fetchBymaBondInfo(cleanSymbol);
+        const result = await fetchBymaBondInfo(cleanSymbol, { signal });
         info = (result && result.data && result.data.length > 0) ? result.data[0] : (Array.isArray(result) ? result[0] : null);
         if (!info && bond.technicalSheet) {
           info = bond.technicalSheet;
@@ -859,6 +868,7 @@ export const tabByma = {
           clientCache.set(cacheKey, info, 10 * 60 * 1000);
         }
       } catch (e) {
+        if (e?.name === 'AbortError' || seq !== this.selectRequestSeq) return;
         console.warn(`[BYMA] Error al cargar ficha ${bond.symbol}:`, e.message);
         info = bond.technicalSheet || null;
       }
@@ -908,7 +918,7 @@ export const tabByma = {
     }
   },
 
-  async loadAndRenderChart(bond, seq = this.selectRequestSeq) {
+  async loadAndRenderChart(bond, seq = this.selectRequestSeq, signal = undefined) {
     const canvas = document.getElementById('bymaBonoChart');
     const emptyEl = document.getElementById('bymaChartEmptyState');
     if (!canvas) return;
@@ -929,7 +939,7 @@ export const tabByma = {
       try {
         const nowUnix = Math.floor(Date.now() / 1000);
         const fromUnix = nowUnix - 365 * 24 * 3600;
-        const res = await fetchBymaHistorical(bond.symbol, fromUnix, nowUnix);
+        const res = await fetchBymaHistorical(bond.symbol, fromUnix, nowUnix, { signal });
         if (res && res.s === 'ok' && Array.isArray(res.c) && res.c.length > 0) {
           historyData = res;
           clientCache.set(cacheKey, historyData, 5 * 60 * 1000);
@@ -937,6 +947,7 @@ export const tabByma = {
           historyData = bond.historicalSeries;
         }
       } catch (e) {
+        if (e?.name === 'AbortError' || seq !== this.selectRequestSeq) return;
         console.warn(`[BYMA] Error en histórico de ${bond.symbol}:`, e.message);
         if (bond.historicalSeries && bond.historicalSeries.c) {
           historyData = bond.historicalSeries;
@@ -1018,6 +1029,7 @@ export const tabByma = {
 
     // Actualización in-place si la instancia de Chart.js ya existe (cero parpadeo de canvas)
     if (appState.byma.chart) {
+      syncPendingChartTheme(appState.byma.chart, { skipUpdate: true });
       appState.byma.chart.data.labels = labels;
       const ds = appState.byma.chart.data.datasets[0];
       ds.data = cSlice;
@@ -1980,7 +1992,18 @@ export const tabByma = {
     const isAll = range === 'Todo';
     const cacheKey = isAll ? 'byma_riesgo_pais_hist_all' : 'byma_riesgo_pais_hist_365';
 
-    let rawSeries = !forceRefresh ? clientCache.get(cacheKey) : null;
+    let rawSeries = null;
+    if (!forceRefresh && !isAll && Array.isArray(appState.byma.riesgoPaisHistAll) && appState.byma.riesgoPaisHistAll.length > 0) {
+      // Derivar 3M / 6M / 1A en memoria desde riesgoPaisHistAll sin nueva petición HTTP
+      const fullSeries = appState.byma.riesgoPaisHistAll;
+      const latestIsoAll = String(fullSeries[fullSeries.length - 1].fecha || getTodayIsoLocal()).slice(0, 10);
+      const cutoff1y = shiftIsoDateDays(latestIsoAll, -365);
+      const yearSlice = fullSeries.filter((p) => p.fecha >= cutoff1y);
+      rawSeries = yearSlice.length > 1 ? yearSlice : fullSeries;
+    } else {
+      rawSeries = !forceRefresh ? clientCache.get(cacheKey) : null;
+    }
+
     if (!Array.isArray(rawSeries) || rawSeries.length === 0) {
       try {
         const res = await fetchRiesgoPaisHistorico({ limit: isAll ? 'all' : 365, forceRefresh });
@@ -2069,6 +2092,7 @@ export const tabByma = {
     const formatRpLabel = (v) => `${Math.round(Number(v)).toLocaleString('es-AR')} pts`;
 
     if (appState.byma.riesgoPaisChart) {
+      syncPendingChartTheme(appState.byma.riesgoPaisChart, { skipUpdate: true });
       appState.byma.riesgoPaisChart.data.labels = labels;
       const ds = appState.byma.riesgoPaisChart.data.datasets[0];
       ds.data = values;

@@ -6,10 +6,22 @@
  */
 
 const httpClient = require('./httpClient');
+const { cacheService } = require('./cacheService');
 
 const BCRA_MONETARIAS_BASE = 'https://api.bcra.gob.ar/estadisticas/v4.0';
 const DEFAULT_PAGE_LIMIT = 5000;
 const MAX_PAGES = 10;
+
+// Registro single-flight para deduplicar descargas paginadas concurrentes de BCRA v4.0
+const catalogInFlight = new Map();
+
+cacheService.onClear(() => {
+  catalogInFlight.clear();
+});
+
+function clearCatalogInFlight() {
+  catalogInFlight.clear();
+}
 
 const MOJIBAKE_MAP = [
   ['Ã¡', 'á'], ['Ã©', 'é'], ['Ã­', 'í'], ['Ã³', 'ó'], ['Ãº', 'ú'],
@@ -109,79 +121,116 @@ function projectVariable(raw, { slim = false } = {}) {
 }
 
 /**
- * Obtiene un recurso paginado del BCRA v4.0 (monetarias o Metodologia) con límite acotado y guarda ante 429.
+ * Obtiene un recurso paginado del BCRA v4.0 (monetarias o Metodologia) con límite acotado,
+ * caché compartido en cacheService, deduplicación single-flight y guarda ante 429.
  * @param {string} endpointPath '/monetarias' | '/Metodologia'
  * @param {Object} [options]
  * @param {string} [options.baseUrl]
  * @param {number} [options.pageLimit=5000]
  * @param {number} [options.maxPages=10]
+ * @param {boolean} [options.forceRefresh=false]
+ * @param {boolean} [options.bypassCache=false]
  * @returns {Promise<Object>}
  */
 async function fetchPaginatedBcraV4(endpointPath, options = {}) {
   const baseUrl = options.baseUrl || BCRA_MONETARIAS_BASE;
   const pageLimit = options.pageLimit || DEFAULT_PAGE_LIMIT;
   const maxPages = options.maxPages || MAX_PAGES;
+  const bypass = Boolean(options.forceRefresh || options.bypassCache);
+  const cacheKey = `bcra:v4:raw:${endpointPath}:${baseUrl}:${pageLimit}:${maxPages}`;
 
-  const allResults = [];
-  let lastMetadata = null;
-  let lastStatus = 200;
-  let totalCount = null;
-
-  let offset = 0;
-  for (let page = 0; page < maxPages; page++) {
-    const params = offset > 0 ? { limit: pageLimit, offset } : { limit: pageLimit };
-
-    try {
-      const response = await httpClient.get(`${baseUrl}${endpointPath}`, {
-        params,
-        timeout: httpClient.TIMEOUTS.HEAVY_SERIES
-      });
-
-      const payload = response?.data || {};
-      lastStatus = payload.status || response?.status || 200;
-      if (payload.metadata) {
-        lastMetadata = payload.metadata;
-      }
-
-      const pageResults = Array.isArray(payload.results)
-        ? payload.results
-        : (Array.isArray(payload) ? payload : []);
-
-      allResults.push(...pageResults);
-      offset += pageResults.length;
-
-      const reportedCount = payload.metadata?.resultset?.count;
-      if (typeof reportedCount === 'number' && Number.isFinite(reportedCount)) {
-        totalCount = reportedCount;
-      }
-
-      if (pageResults.length === 0) break;
-      if (totalCount === null || allResults.length >= totalCount) break;
-
-      // Pausa breve entre páginas para evitar disparar rate limiting (429) del BCRA
-      await new Promise((r) => setTimeout(r, 120));
-    } catch (error) {
-      // Si ya obtuvimos la primera página y una página siguiente falla por 429, devolver lo acumulado de forma segura
-      if (page > 0 && error?.response?.status === 429 && allResults.length > 0) {
-        console.warn(`[BCRA Catalog] Rate limit 429 en página ${page + 1} de ${endpointPath}; retornando ${allResults.length} registros acumulados.`);
-        break;
-      }
-      throw error;
+  if (!bypass) {
+    const cached = cacheService.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    if (catalogInFlight.has(cacheKey)) {
+      return catalogInFlight.get(cacheKey);
     }
   }
 
-  return {
-    status: lastStatus,
-    metadata: {
-      ...(lastMetadata || {}),
-      resultset: {
-        count: totalCount !== null ? Math.max(totalCount, allResults.length) : allResults.length,
-        offset: 0,
-        limit: allResults.length
+  const capturedEpoch = cacheService.getEpoch();
+
+  const flightPromise = (async () => {
+    const allResults = [];
+    let lastMetadata = null;
+    let lastStatus = 200;
+    let totalCount = null;
+
+    let offset = 0;
+    for (let page = 0; page < maxPages; page++) {
+      const params = offset > 0 ? { limit: pageLimit, offset } : { limit: pageLimit };
+
+      try {
+        const response = await httpClient.get(`${baseUrl}${endpointPath}`, {
+          params,
+          timeout: httpClient.TIMEOUTS.HEAVY_SERIES
+        });
+
+        const payload = response?.data || {};
+        lastStatus = payload.status || response?.status || 200;
+        if (payload.metadata) {
+          lastMetadata = payload.metadata;
+        }
+
+        const pageResults = Array.isArray(payload.results)
+          ? payload.results
+          : (Array.isArray(payload) ? payload : []);
+
+        allResults.push(...pageResults);
+        offset += pageResults.length;
+
+        const reportedCount = payload.metadata?.resultset?.count;
+        if (typeof reportedCount === 'number' && Number.isFinite(reportedCount)) {
+          totalCount = reportedCount;
+        }
+
+        if (pageResults.length === 0) break;
+        if (totalCount === null || allResults.length >= totalCount) break;
+
+        // Pausa breve entre páginas para evitar disparar rate limiting (429) del BCRA
+        await new Promise((r) => setTimeout(r, 120));
+      } catch (error) {
+        // Si ya obtuvimos la primera página y una página siguiente falla por 429, devolver lo acumulado de forma segura
+        if (page > 0 && error?.response?.status === 429 && allResults.length > 0) {
+          console.warn(`[BCRA Catalog] Rate limit 429 en página ${page + 1} de ${endpointPath}; retornando ${allResults.length} registros acumulados.`);
+          break;
+        }
+        throw error;
       }
-    },
-    results: allResults
-  };
+    }
+
+    const result = {
+      status: lastStatus,
+      metadata: {
+        ...(lastMetadata || {}),
+        resultset: {
+          count: totalCount !== null ? Math.max(totalCount, allResults.length) : allResults.length,
+          offset: 0,
+          limit: allResults.length
+        }
+      },
+      results: allResults
+    };
+
+    if (capturedEpoch === cacheService.getEpoch()) {
+      cacheService.set(cacheKey, result, cacheService.TTL.CATALOG);
+    }
+
+    return result;
+  })();
+
+  if (!bypass) {
+    catalogInFlight.set(cacheKey, flightPromise);
+  }
+
+  try {
+    return await flightPromise;
+  } finally {
+    if (!bypass && catalogInFlight.get(cacheKey) === flightPromise) {
+      catalogInFlight.delete(cacheKey);
+    }
+  }
 }
 
 /**
@@ -257,5 +306,6 @@ module.exports = {
   projectVariable,
   fetchPaginatedBcraV4,
   getFullMonetariasCatalog,
-  getFullMetodologiaCatalog
+  getFullMetodologiaCatalog,
+  clearCatalogInFlight
 };

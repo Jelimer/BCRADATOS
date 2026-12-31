@@ -86,21 +86,20 @@ setupChartGlobalDefaults();
  * @param {Object} chart 
  */
 export function registerChart(chart) {
-  if (chart) {
-    activeCharts.add(chart);
-    // Sincronizar colores de dataset según el tema activo al registrar
-    const isDark = Boolean(typeof document !== 'undefined' && document.body?.classList?.contains?.('dark-theme'));
-    if (!isDark && chart.data?.datasets && Array.isArray(chart.data.datasets)) {
-      let updated = false;
-      chart.data.datasets.forEach(ds => {
-        if (ds.label && ds.label.includes('Oficial') && (ds.borderColor === '#ffffff' || ds.borderColor === '#f8fafc')) {
-          ds.borderColor = '#0f172a';
-          updated = true;
-        }
-      });
-      if (updated && typeof chart.update === 'function') {
-        try { chart.update('none'); } catch (e) {}
+  if (!chart || typeof chart !== 'object') return;
+  activeCharts.add(chart);
+  // Sincronizar colores de dataset según el tema activo al registrar
+  const isDark = Boolean(typeof document !== 'undefined' && document.body?.classList?.contains?.('dark-theme'));
+  if (!isDark && chart.data?.datasets && Array.isArray(chart.data.datasets)) {
+    let updated = false;
+    chart.data.datasets.forEach(ds => {
+      if (ds.label && ds.label.includes('Oficial') && (ds.borderColor === '#ffffff' || ds.borderColor === '#f8fafc')) {
+        ds.borderColor = '#0f172a';
+        updated = true;
       }
+    });
+    if (updated && typeof chart.update === 'function') {
+      try { chart.update('none'); } catch (e) {}
     }
   }
 }
@@ -110,14 +109,13 @@ export function registerChart(chart) {
  * @param {Object} chart 
  */
 export function unregisterChart(chart) {
-  if (chart) {
-    activeCharts.delete(chart);
-    if (typeof chart.destroy === 'function') {
-      try {
-        chart.destroy();
-      } catch (e) {
-        // Ignorar si ya fue destruido
-      }
+  if (!chart || typeof chart !== 'object') return;
+  activeCharts.delete(chart);
+  if (typeof chart.destroy === 'function') {
+    try {
+      chart.destroy();
+    } catch (e) {
+      // Ignorar si ya fue destruido
     }
   }
 }
@@ -230,61 +228,56 @@ export const lineShadowPlugin = {
   }
 };
 
-/**
- * Actualiza el tema visual (colores de ejes, grids, leyendas y tooltips) en todos los gráficos activos.
- * @param {boolean} isDark 
- */
-export function updateChartThemeAll(isDark) {
+function isChartHiddenInDom(chart) {
+  const canvas = chart?.canvas;
+  if (!canvas || typeof canvas.closest !== 'function') return false;
+  return Boolean(canvas.closest('.view-panel.hidden, .comparador-subview.hidden, .consultas-subview.hidden, .dashboard-grid.hidden'));
+}
+
+function applyThemeToChart(chart, isDark, { skipUpdate = false } = {}) {
   const textColor = isDark ? '#94a3b8' : '#64748b';
   const gridColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
 
-  for (const chart of [...activeCharts]) {
-    // Poda de referencias huérfanas o destruidas
-    const isDetached = Boolean(chart?.canvas && typeof document !== 'undefined' && typeof document.body?.contains === 'function' && !document.body.contains(chart.canvas));
-    if (!chart || chart.isDestroyed || isDetached) {
-      activeCharts.delete(chart);
-      continue;
+  if (chart.options?.scales) {
+    if (chart.options.scales.x) {
+      if (chart.options.scales.x.ticks) chart.options.scales.x.ticks.color = textColor;
+      if (chart.options.scales.x.grid) chart.options.scales.x.grid.color = gridColor;
     }
-
-    if (chart.options?.scales) {
-      if (chart.options.scales.x) {
-        if (chart.options.scales.x.ticks) chart.options.scales.x.ticks.color = textColor;
-        if (chart.options.scales.x.grid) chart.options.scales.x.grid.color = gridColor;
-      }
-      if (chart.options.scales.y) {
-        if (chart.options.scales.y.ticks) chart.options.scales.y.ticks.color = textColor;
-        if (chart.options.scales.y.grid) chart.options.scales.y.grid.color = gridColor;
-      }
+    if (chart.options.scales.y) {
+      if (chart.options.scales.y.ticks) chart.options.scales.y.ticks.color = textColor;
+      if (chart.options.scales.y.grid) chart.options.scales.y.grid.color = gridColor;
     }
+  }
 
-    if (chart.options?.plugins) {
-      if (chart.options.plugins.tooltip) {
-        chart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
-        chart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
-        chart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
-        chart.options.plugins.tooltip.borderColor = gridColor;
-      }
-      if (chart.options.plugins.legend?.labels) {
-        chart.options.plugins.legend.labels.color = textColor;
-      }
+  if (chart.options?.plugins) {
+    if (chart.options.plugins.tooltip) {
+      chart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
+      chart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
+      chart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
+      chart.options.plugins.tooltip.borderColor = gridColor;
     }
+    if (chart.options.plugins.legend?.labels) {
+      chart.options.plugins.legend.labels.color = textColor;
+    }
+  }
 
-    // Actualizar colores dependientes del tema en datasets (ej. Dólar Oficial y gradientes)
-    if (chart.data?.datasets && Array.isArray(chart.data.datasets)) {
-      chart.data.datasets.forEach(ds => {
-        if (ds.label && ds.label.includes('Oficial')) {
-          if (ds.borderColor === '#ffffff' || ds.borderColor === '#0f172a' || ds.borderColor === '#1e293b' || ds.borderColor === '#f8fafc') {
-            ds.borderColor = isDark ? '#ffffff' : '#0f172a';
-          }
+  // Actualizar colores dependientes del tema en datasets (ej. Dólar Oficial y gradientes)
+  if (chart.data?.datasets && Array.isArray(chart.data.datasets)) {
+    chart.data.datasets.forEach(ds => {
+      if (ds.label && ds.label.includes('Oficial')) {
+        if (ds.borderColor === '#ffffff' || ds.borderColor === '#0f172a' || ds.borderColor === '#1e293b' || ds.borderColor === '#f8fafc') {
+          ds.borderColor = isDark ? '#ffffff' : '#0f172a';
         }
-        if (chart.config?.type === 'line' && typeof ds._themeGradientFactory === 'function' && chart.ctx) {
-          try {
-            ds.backgroundColor = ds._themeGradientFactory(chart.ctx, isDark);
-          } catch (_) {}
-        }
-      });
-    }
+      }
+      if (chart.config?.type === 'line' && typeof ds._themeGradientFactory === 'function' && chart.ctx) {
+        try {
+          ds.backgroundColor = ds._themeGradientFactory(chart.ctx, isDark);
+        } catch (_) {}
+      }
+    });
+  }
 
+  if (!skipUpdate) {
     try {
       if (typeof chart.update === 'function') {
         chart.update('none');
@@ -292,6 +285,50 @@ export function updateChartThemeAll(isDark) {
     } catch (e) {
       activeCharts.delete(chart);
     }
+  }
+}
+
+/**
+ * Aplica el cambio de tema diferido cuando un gráfico vuelve a ser visible.
+ * @param {Object} chart
+ * @param {Object} [options]
+ * @param {boolean} [options.skipUpdate=false]
+ * @returns {boolean} true si tenía tema pendiente y se sincronizó
+ */
+export function syncPendingChartTheme(chart, { skipUpdate = false } = {}) {
+  if (!chart || typeof chart !== 'object' || chart.isDestroyed) return false;
+  if (chart._pendingThemeDark === undefined || chart._pendingThemeDark === null) return false;
+  const isDark = Boolean(chart._pendingThemeDark);
+  chart._pendingThemeDark = null;
+  applyThemeToChart(chart, isDark, { skipUpdate });
+  return true;
+}
+
+/**
+ * Actualiza el tema visual (colores de ejes, grids, leyendas y tooltips) en todos los gráficos activos.
+ * Difiere la actualización de gráficos dentro de paneles ocultos hasta que vuelvan a mostrarse.
+ * @param {boolean} isDark 
+ */
+export function updateChartThemeAll(isDark) {
+  for (const chart of [...activeCharts]) {
+    if (!chart || typeof chart !== 'object') {
+      activeCharts.delete(chart);
+      continue;
+    }
+    // Poda de referencias huérfanas o destruidas
+    const isDetached = Boolean(chart.canvas && typeof document !== 'undefined' && typeof document.body?.contains === 'function' && !document.body.contains(chart.canvas));
+    if (chart.isDestroyed || isDetached) {
+      activeCharts.delete(chart);
+      continue;
+    }
+
+    if (isChartHiddenInDom(chart)) {
+      chart._pendingThemeDark = Boolean(isDark);
+      continue;
+    }
+
+    chart._pendingThemeDark = null;
+    applyThemeToChart(chart, Boolean(isDark));
   }
 }
 

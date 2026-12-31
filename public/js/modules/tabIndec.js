@@ -9,7 +9,7 @@
 import { fetchIndecSeries } from './api.js';
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatDate, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
-import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { maxMinLabelPlugin, registerChart, syncPendingChartTheme, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 
 export const tabIndec = {
@@ -17,9 +17,20 @@ export const tabIndec = {
   initPromise: null,
   listenersAttached: false,
   dateIndexMap: new Map(),
+  _lastRenderKey: null,
 
   async init() {
-    if (this.initialized) return;
+    if (this.initialized) {
+      if (appState.indec.chart) {
+        syncPendingChartTheme(appState.indec.chart);
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (appState.indec.chart) appState.indec.chart.resize();
+        });
+      }
+      return;
+    }
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
@@ -111,7 +122,10 @@ export const tabIndec = {
         document.getElementById('indecEndDate').min = dates[0];
         document.getElementById('indecEndDate').max = dates[dates.length - 1];
       }
+      this._lastRenderKey = null;
       this.processAndRender();
+      const cachedLoader = document.getElementById('loadingIndecOverlay');
+      if (cachedLoader) cachedLoader.classList.add('hidden');
       return;
     }
 
@@ -168,6 +182,7 @@ export const tabIndec = {
         document.getElementById('indecEndDate').max = dates[dates.length - 1];
       }
 
+      this._lastRenderKey = null;
       this.processAndRender();
       updateFreshnessBadge(raw?.isFallback ? 'INDEC • Respaldo local' : 'INDEC • En línea', Boolean(raw?.isFallback));
       showToast('Datos del INDEC cargados con éxito.', 'success');
@@ -294,7 +309,16 @@ export const tabIndec = {
       filtered = sourceSeries.filter(d => d.date >= startStr && d.date <= endStr);
     }
 
-    // 3. Renderizar gráfico
+    // 3. Renderizar gráfico (evitar rebuild si estado e inputs no cambiaron)
+    const isDark = Boolean(typeof document !== 'undefined' && document.body?.classList?.contains('dark-theme'));
+    const startVal = document.getElementById('indecStartDate')?.value || '';
+    const endVal = document.getElementById('indecEndDate')?.value || '';
+    const renderKey = `${activeMetric}|${appState.indec.days}|${startVal}|${endVal}|${filtered.length}|${isDark}`;
+    if (appState.indec.chart && this._lastRenderKey === renderKey) {
+      syncPendingChartTheme(appState.indec.chart);
+      return;
+    }
+    this._lastRenderKey = renderKey;
     this.renderChart(filtered);
   },
 
@@ -305,6 +329,7 @@ export const tabIndec = {
     if (cached && cached.length > 0) {
       appState.indec[stateProp] = cached;
       if (appState.indec.activeMetric === metricKey) {
+        this._lastRenderKey = null;
         this.processAndRender();
       }
       return;
@@ -335,6 +360,7 @@ export const tabIndec = {
         clientCache.set(cacheKey, parsed, 10 * 60 * 1000);
       }
       if (appState.indec.activeMetric === metricKey) {
+        this._lastRenderKey = null;
         this.processAndRender();
       }
     } catch (error) {
@@ -748,14 +774,31 @@ export const tabIndec = {
     };
 
     if (appState.indec.chart) {
+      appState.indec.chart._pendingThemeDark = null;
       appState.indec.chart.data.labels = labels;
       appState.indec.chart.data.datasets = datasets;
       appState.indec.chart.options.animation = isLargeDataset ? false : undefined;
       appState.indec.chart.options.interaction = { mode: 'index', intersect: false };
-      if (appState.indec.chart.options?.scales?.y?.ticks) {
-        appState.indec.chart.options.scales.y.ticks.callback = formatIndecTick;
+      if (appState.indec.chart.options?.scales?.x?.ticks) {
+        appState.indec.chart.options.scales.x.ticks.color = textColor;
+      }
+      if (appState.indec.chart.options?.scales?.y) {
+        if (appState.indec.chart.options.scales.y.ticks) {
+          appState.indec.chart.options.scales.y.ticks.color = textColor;
+          appState.indec.chart.options.scales.y.ticks.callback = formatIndecTick;
+        }
+        if (appState.indec.chart.options.scales.y.grid) {
+          appState.indec.chart.options.scales.y.grid.color = gridColor;
+        }
+      }
+      if (appState.indec.chart.options?.plugins?.legend?.labels) {
+        appState.indec.chart.options.plugins.legend.labels.color = textColor;
       }
       if (appState.indec.chart.options?.plugins?.tooltip) {
+        appState.indec.chart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
+        appState.indec.chart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
+        appState.indec.chart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
+        appState.indec.chart.options.plugins.tooltip.borderColor = gridColor;
         appState.indec.chart.options.plugins.tooltip.callbacks = {
           ...(appState.indec.chart.options.plugins.tooltip.callbacks || {}),
           label: formatIndecTooltip

@@ -8,7 +8,7 @@
 import { fetchBcraCatalog, fetchBcraResumen, fetchMethodologyById, fetchBcraHistorical } from './api.js';
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
-import { maxMinLabelPlugin, lineShadowPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { maxMinLabelPlugin, lineShadowPlugin, registerChart, unregisterChart, syncPendingChartTheme, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, showDataLoader, updateFreshnessBadge } from './ui.js';
 
 const BCRA_LIST_PAGE_SIZE = 150;
@@ -239,6 +239,13 @@ export const tabBcra = {
   _methodologyAbortController: null,
   _variableById: new Map(),
   _overviewFilteredMap: new Map(),
+  _overviewCardNodes: new Map(),
+  _overviewCardKeys: new Map(),
+  _lastOverviewMountSig: '',
+  _lastMountedIdsSig: '',
+  _sparkRectCache: new WeakMap(),
+  _hoverRafId: null,
+  _pendingHoverData: null,
   _currentMethodology: null,
 
   // Cache de referencias al DOM del módulo BCRA
@@ -467,32 +474,71 @@ export const tabBcra = {
         if (v) this.handleVariableSelect(v);
       });
 
-      // Tooltip ligero interactivo al pasar el mouse sobre el mini-gráfico SVG
-      this.dom.bcraOverviewGrid.addEventListener('mousemove', (e) => {
-        const wrap = e.target.closest('.overview-sparkline-wrap[data-var-id]');
-        if (!wrap) return;
+      // Tooltip ligero interactivo al pasar el mouse sobre el mini-gráfico SVG (caché rect + throttle rAF)
+      const updateHoverTooltip = (wrap, clientX) => {
+        if (!wrap || !this._overviewFilteredMap) return;
         const varId = wrap.getAttribute('data-var-id');
         const entry = this._overviewFilteredMap.get(varId);
         const hoverEl = wrap.querySelector('.overview-spark-hover');
         if (!entry || !entry.points || entry.points.length === 0 || !hoverEl) return;
-        const rect = wrap.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+        let rect = this._sparkRectCache.get(wrap);
+        if (!rect || rect.width <= 0) {
+          rect = wrap.getBoundingClientRect();
+          if (rect.width > 0) this._sparkRectCache.set(wrap, rect);
+        }
+        if (!rect || rect.width <= 0) return;
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
         const idx = Math.min(entry.points.length - 1, Math.round(ratio * (entry.points.length - 1)));
         const pt = entry.points[idx];
         hoverEl.textContent = `${formatDate(pt[0])}: ${formatOverviewCardValue(pt[1], entry.format)}`;
         hoverEl.classList.add('visible');
         wrap.classList.add('is-hovering');
+      };
+
+      this.dom.bcraOverviewGrid.addEventListener('mouseover', (e) => {
+        const wrap = e.target.closest('.overview-sparkline-wrap[data-var-id]');
+        if (!wrap) return;
+        if (e.relatedTarget && wrap.contains(e.relatedTarget)) return;
+        const rect = wrap.getBoundingClientRect();
+        if (rect.width > 0) this._sparkRectCache.set(wrap, rect);
+      });
+
+      this.dom.bcraOverviewGrid.addEventListener('mousemove', (e) => {
+        const wrap = e.target.closest('.overview-sparkline-wrap[data-var-id]');
+        if (!wrap) return;
+        this._pendingHoverData = { wrap, clientX: e.clientX };
+        if (this._hoverRafId !== null) return;
+        if (typeof requestAnimationFrame === 'function') {
+          this._hoverRafId = requestAnimationFrame(() => {
+            this._hoverRafId = null;
+            const pending = this._pendingHoverData;
+            this._pendingHoverData = null;
+            if (pending) updateHoverTooltip(pending.wrap, pending.clientX);
+          });
+        } else {
+          const pending = this._pendingHoverData;
+          this._pendingHoverData = null;
+          if (pending) updateHoverTooltip(pending.wrap, pending.clientX);
+        }
       });
 
       this.dom.bcraOverviewGrid.addEventListener('mouseout', (e) => {
         const wrap = e.target.closest('.overview-sparkline-wrap[data-var-id]');
         if (!wrap) return;
         if (e.relatedTarget && wrap.contains(e.relatedTarget)) return;
+        if (this._pendingHoverData && this._pendingHoverData.wrap === wrap) {
+          this._pendingHoverData = null;
+        }
         const hoverEl = wrap.querySelector('.overview-spark-hover');
         if (hoverEl) hoverEl.classList.remove('visible');
         wrap.classList.remove('is-hovering');
       });
+
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', () => {
+          this._sparkRectCache = new WeakMap();
+        }, { passive: true });
+      }
     }
 
     if (this.dom.btnBackToBcraOverview) {
@@ -629,6 +675,7 @@ export const tabBcra = {
       appState.bcra.historicalData = cachedData;
       this.dom.welcomeScreen.classList.add('hidden');
       this.dom.dashboardContent.classList.remove('hidden');
+      if (appState.bcra.chart) syncPendingChartTheme(appState.bcra.chart);
 
       this.dom.startDate.value = cachedData[0].date;
       this.dom.endDate.value = cachedData[cachedData.length - 1].date;
@@ -663,6 +710,7 @@ export const tabBcra = {
         clientCache.set(cacheKey, appState.bcra.historicalData, 5 * 60 * 1000);
         this.dom.welcomeScreen.classList.add('hidden');
         this.dom.dashboardContent.classList.remove('hidden');
+        if (appState.bcra.chart) syncPendingChartTheme(appState.bcra.chart);
 
         this.dom.startDate.value = appState.bcra.historicalData[0].date;
         this.dom.endDate.value = appState.bcra.historicalData[appState.bcra.historicalData.length - 1].date;
@@ -957,17 +1005,20 @@ export const tabBcra = {
     }
 
     const defaultRadius = len > 80 ? 0 : 3.5;
+    const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
     const pointRadii = new Array(len);
     const pointBgColors = new Array(len);
-    const pointHoverRadii = new Array(len);
-    const pointBorderWidths = new Array(len);
+    const pointHoverRadii = isLargeDataset ? 4 : new Array(len);
+    const pointBorderWidths = isLargeDataset ? 1 : new Array(len);
 
     for (let i = 0; i < len; i++) {
       const isExtremum = (i === maxIdx || i === minIdx);
       pointRadii[i] = isExtremum ? 7 : defaultRadius;
       pointBgColors[i] = isExtremum ? '#ffd60a' : primaryColor;
-      pointHoverRadii[i] = isExtremum ? 9 : 6;
-      pointBorderWidths[i] = isExtremum ? 2.5 : 1;
+      if (!isLargeDataset) {
+        pointHoverRadii[i] = isExtremum ? 9 : 6;
+        pointBorderWidths[i] = isExtremum ? 2.5 : 1;
+      }
     }
 
     const themeGradientFactory = (chartCtx, dark) => {
@@ -982,9 +1033,8 @@ export const tabBcra = {
       bgGradient = themeGradientFactory(ctx, isDark);
     }
 
-    const isLargeDataset = len > LARGE_DATASET_THRESHOLD;
-
     if (appState.bcra.chart && appState.bcra.chart.config.type === appState.bcra.chartType) {
+      appState.bcra.chart._pendingThemeDark = null;
       appState.bcra.chart.data.labels = labels;
       const ds = appState.bcra.chart.data.datasets[0];
       ds.label = appState.bcra.selectedVariable ? (appState.bcra.selectedVariable.descripcion || 'Valor') : 'Valor';
@@ -994,6 +1044,7 @@ export const tabBcra = {
       ds._themeGradientFactory = appState.bcra.chartType === 'line' ? themeGradientFactory : null;
       ds.borderWidth = appState.bcra.chartType === 'line' ? 2.5 : 1;
       ds.fill = appState.bcra.chartType === 'line';
+      ds.tension = isLargeDataset ? 0 : 0.15;
       ds.pointRadius = pointRadii;
       ds.pointHoverRadius = pointHoverRadii;
       ds.pointBackgroundColor = pointBgColors;
@@ -1002,13 +1053,27 @@ export const tabBcra = {
       ds.maxIdx = maxIdx;
       ds.minIdx = minIdx;
       ds.formatLabel = val => formatValue(val);
+      if (appState.bcra.chart.options?.scales?.x?.ticks) {
+        appState.bcra.chart.options.scales.x.ticks.color = textColor;
+      }
+      if (appState.bcra.chart.options?.scales?.y) {
+        if (appState.bcra.chart.options.scales.y.ticks) appState.bcra.chart.options.scales.y.ticks.color = textColor;
+        if (appState.bcra.chart.options.scales.y.grid) appState.bcra.chart.options.scales.y.grid.color = gridColor;
+      }
+      if (appState.bcra.chart.options?.plugins?.tooltip) {
+        appState.bcra.chart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
+        appState.bcra.chart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
+        appState.bcra.chart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
+        appState.bcra.chart.options.plugins.tooltip.borderColor = gridColor;
+      }
       appState.bcra.chart.options.animation = isLargeDataset ? false : undefined;
       appState.bcra.chart.update(isLargeDataset ? 'none' : 'active');
       return;
     }
 
     if (appState.bcra.chart) {
-      appState.bcra.chart.destroy();
+      unregisterChart(appState.bcra.chart);
+      appState.bcra.chart = null;
     }
 
     appState.bcra.chart = new Chart(ctx, {
@@ -1029,7 +1094,7 @@ export const tabBcra = {
           pointBackgroundColor: pointBgColors,
           pointBorderColor: '#ffffff',
           pointBorderWidth: pointBorderWidths,
-          tension: 0.15,
+          tension: isLargeDataset ? 0 : 0.15,
           maxIdx: maxIdx,
           minIdx: minIdx,
           formatLabel: val => formatValue(val)
@@ -1249,8 +1314,27 @@ export const tabBcra = {
     downloadBlob(csvContent, `bcra_${varId}.csv`, 'text/csv;charset=utf-8;');
   },
 
+  _clearOverviewHoverState() {
+    this._pendingHoverData = null;
+    if (this._hoverRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._hoverRafId);
+      this._hoverRafId = null;
+    }
+    for (const record of this._overviewCardNodes.values()) {
+      if (record?.sparkWrapEl) {
+        record.sparkWrapEl.classList?.remove('is-hovering');
+        const hoverEl = record.sparkWrapEl.querySelector?.('.overview-spark-hover');
+        if (hoverEl) {
+          hoverEl.classList?.remove('visible');
+          hoverEl.textContent = '';
+        }
+      }
+    }
+  },
+
   showOverview() {
     appState.bcra.selectedVariable = null;
+    this._clearOverviewHoverState();
     if (this.dom.dashboardContent) this.dom.dashboardContent.classList.add('hidden');
     if (this.dom.welcomeScreen) this.dom.welcomeScreen.classList.remove('hidden');
     if (this.dom.selectedVariableNameTitle) {
@@ -1366,102 +1450,158 @@ export const tabBcra = {
       this.dom.bcraOverviewSubtitle.textContent = `${items.length} indicadores oficiales del BCRA visibles • Hacé clic en cualquier tarjeta para abrir el gráfico completo y su tabla.`;
     }
 
-    grid.innerHTML = '';
-    this._overviewFilteredMap.clear();
-
     if (items.length === 0) {
       grid.innerHTML = '<div class="overview-empty-state">No hay indicadores disponibles para mostrar en este momento. Seleccioná una variable desde el catálogo izquierdo.</div>';
+      this._overviewFilteredMap.clear();
+      this._lastOverviewMountSig = 'empty';
+      this._lastMountedIdsSig = 'empty';
+      this._sparkRectCache = new WeakMap();
+      this._pendingHoverData = null;
       return;
     }
 
-    const fragment = document.createDocumentFragment();
+    const rangeSignature = `${rangeKey}|${startIso}|${endIso}`;
+    const mountedIdsSig = `${activeGroup}|${items.map((it) => it.idVariable).join(',')}`;
+    const hasExistingDomCards = this._overviewCardNodes.size > 0
+      && (grid.children ? grid.children.length === items.length : true)
+      && (typeof grid.querySelectorAll === 'function' ? grid.querySelectorAll('.overview-card[data-id]').length === items.length : true);
+    const reuseMountedOrder = this._lastMountedIdsSig === mountedIdsSig && hasExistingDomCards;
+
+    let anyCardUpdated = false;
+    const fragment = reuseMountedOrder ? null : document.createDocumentFragment();
+
     items.forEach((item, index) => {
-      const series = Array.isArray(item.series) ? item.series : [];
-      const filtered = filterOverviewSeries(series, startIso, endIso);
-      const activePts = filtered.length > 0 ? filtered : series.slice(-2);
+      const varIdStr = String(item.idVariable);
+      const itemDataSig = `${rangeSignature}|${item.ultFecha || ''}|${item.ultValor ?? ''}|${Array.isArray(item.series) ? item.series.length : 0}`;
+      let record = this._overviewCardNodes.get(varIdStr);
+      const prevItemSig = this._overviewCardKeys.get(varIdStr);
 
-      const firstPt = activePts.length > 0 ? activePts[0] : null;
-      const lastPt = activePts.length > 0 ? activePts[activePts.length - 1] : null;
-      const displayVal = lastPt ? lastPt[1] : item.ultValor;
-      const displayDate = lastPt ? lastPt[0] : item.ultFecha;
+      if (!record || prevItemSig !== itemDataSig) {
+        anyCardUpdated = true;
+        const series = Array.isArray(item.series) ? item.series : [];
+        const filtered = filterOverviewSeries(series, startIso, endIso);
+        const activePts = filtered.length > 0 ? filtered : series.slice(-2);
 
-      let deltaText = '0,00%';
-      let deltaClass = 'delta-flat';
-      if (firstPt && lastPt && activePts.length >= 2) {
-        const diff = lastPt[1] - firstPt[1];
-        if (item.format === 'pct') {
-          if (Math.abs(diff) >= 0.005) {
-            deltaText = `${diff > 0 ? '+' : ''}${diff.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} p.p.`;
-            deltaClass = diff > 0 ? 'delta-up' : 'delta-down';
-          } else {
-            deltaText = '0,00 p.p.';
-          }
-        } else if (firstPt[1] !== 0) {
-          const pct = (diff / Math.abs(firstPt[1])) * 100;
-          if (Math.abs(pct) >= 0.005) {
-            deltaText = `${pct > 0 ? '+' : ''}${pct.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
-            deltaClass = pct > 0 ? 'delta-up' : 'delta-down';
+        const firstPt = activePts.length > 0 ? activePts[0] : null;
+        const lastPt = activePts.length > 0 ? activePts[activePts.length - 1] : null;
+        const displayVal = lastPt ? lastPt[1] : item.ultValor;
+        const displayDate = lastPt ? lastPt[0] : item.ultFecha;
+
+        let deltaText = '0,00%';
+        let deltaClass = 'delta-flat';
+        if (firstPt && lastPt && activePts.length >= 2) {
+          const diff = lastPt[1] - firstPt[1];
+          if (item.format === 'pct') {
+            if (Math.abs(diff) >= 0.005) {
+              deltaText = `${diff > 0 ? '+' : ''}${diff.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} p.p.`;
+              deltaClass = diff > 0 ? 'delta-up' : 'delta-down';
+            } else {
+              deltaText = '0,00 p.p.';
+            }
+          } else if (firstPt[1] !== 0) {
+            const pct = (diff / Math.abs(firstPt[1])) * 100;
+            if (Math.abs(pct) >= 0.005) {
+              deltaText = `${pct > 0 ? '+' : ''}${pct.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+              deltaClass = pct > 0 ? 'delta-up' : 'delta-down';
+            }
           }
         }
-      }
 
-      let minVal = null;
-      let maxVal = null;
-      for (let i = 0; i < activePts.length; i++) {
-        const v = activePts[i][1];
-        if (minVal === null || v < minVal) minVal = v;
-        if (maxVal === null || v > maxVal) maxVal = v;
-      }
+        let minVal = null;
+        let maxVal = null;
+        for (let i = 0; i < activePts.length; i++) {
+          const v = activePts[i][1];
+          if (minVal === null || v < minVal) minVal = v;
+          if (maxVal === null || v > maxVal) maxVal = v;
+        }
 
-      const accentKey = OVERVIEW_ACCENT_HEX[item.accent] ? item.accent : 'sky';
-      const accentHex = OVERVIEW_ACCENT_HEX[accentKey];
-      const varIdStr = String(item.idVariable);
-      this._overviewFilteredMap.set(varIdStr, { points: activePts, format: item.format });
+        const accentKey = OVERVIEW_ACCENT_HEX[item.accent] ? item.accent : 'sky';
+        const accentHex = OVERVIEW_ACCENT_HEX[accentKey];
+        this._overviewFilteredMap.set(varIdStr, { points: activePts, format: item.format });
 
-      const sparkSvg = buildSparklineSvg(activePts, { id: varIdStr, color: accentHex, format: item.format });
-      const formattedVal = formatOverviewCardValue(displayVal, item.format);
-      const minMaxText = (minVal !== null && maxVal !== null)
-        ? `Mín ${formatOverviewCardValue(minVal, item.format)} • Máx ${formatOverviewCardValue(maxVal, item.format)}`
-        : 'Sin serie en el rango';
+        const sparkSvg = buildSparklineSvg(activePts, { id: varIdStr, color: accentHex, format: item.format });
+        const formattedVal = formatOverviewCardValue(displayVal, item.format);
+        const minMaxText = (minVal !== null && maxVal !== null)
+          ? `Mín ${formatOverviewCardValue(minVal, item.format)} • Máx ${formatOverviewCardValue(maxVal, item.format)}`
+          : 'Sin serie en el rango';
+        const dateLabel = displayDate ? `Al ${formatDate(displayDate)}` : 'BCRA';
 
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'overview-card';
-      btn.setAttribute('data-id', varIdStr);
-      btn.setAttribute('data-accent', accentKey);
-      btn.setAttribute('aria-label', `${item.title}: ${formattedVal} (${deltaText}). Abrir análisis detallado.`);
-      btn.style.animationDelay = `${Math.min(index * 32, 420)}ms`;
-
-      btn.innerHTML = `
-        <div class="overview-card-top">
-          <div class="overview-card-id-group">
-            <span class="overview-card-icon" aria-hidden="true">
-              <i class="fa-solid ${escapeHtml(item.icon || 'fa-chart-line')}"></i>
-            </span>
-            <div>
-              <span class="overview-card-title">${escapeHtml(item.title)}</span>
-              <span class="overview-card-date">${displayDate ? `Al ${escapeHtml(formatDate(displayDate))}` : 'BCRA'}</span>
+        if (!record) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'overview-card';
+          btn.setAttribute('data-id', varIdStr);
+          btn.setAttribute('data-accent', accentKey);
+          btn.style.animationDelay = `${Math.min(index * 32, 420)}ms`;
+          btn.innerHTML = `
+            <div class="overview-card-top">
+              <div class="overview-card-id-group">
+                <span class="overview-card-icon" aria-hidden="true">
+                  <i class="fa-solid ${escapeHtml(item.icon || 'fa-chart-line')}"></i>
+                </span>
+                <div>
+                  <span class="overview-card-title">${escapeHtml(item.title)}</span>
+                  <span class="overview-card-date"></span>
+                </div>
+              </div>
+              <span class="overview-delta-pill"></span>
             </div>
-          </div>
-          <span class="overview-delta-pill ${deltaClass}">${escapeHtml(deltaText)}</span>
-        </div>
-        <div class="overview-card-value-row">
-          <strong class="overview-card-value">${escapeHtml(formattedVal)}</strong>
-          <span class="overview-card-unit">${escapeHtml(item.unit || '')}</span>
-        </div>
-        <div class="overview-sparkline-wrap" data-var-id="${escapeHtml(varIdStr)}">
-          ${sparkSvg}
-          <span class="overview-spark-hover" aria-hidden="true"></span>
-        </div>
-        <div class="overview-card-footer">
-          <span>${escapeHtml(minMaxText)}</span>
-          <span class="overview-card-cta">Ver detalle <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
-        </div>
-      `;
+            <div class="overview-card-value-row">
+              <strong class="overview-card-value"></strong>
+              <span class="overview-card-unit">${escapeHtml(item.unit || '')}</span>
+            </div>
+            <div class="overview-sparkline-wrap" data-var-id="${escapeHtml(varIdStr)}"></div>
+            <div class="overview-card-footer">
+              <span class="overview-card-minmax"></span>
+              <span class="overview-card-cta">Ver detalle <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
+            </div>
+          `;
+          record = {
+            btn,
+            dateEl: btn.querySelector('.overview-card-date'),
+            deltaEl: btn.querySelector('.overview-delta-pill'),
+            valueEl: btn.querySelector('.overview-card-value'),
+            sparkWrapEl: btn.querySelector('.overview-sparkline-wrap'),
+            minMaxEl: btn.querySelector('.overview-card-minmax')
+          };
+          this._overviewCardNodes.set(varIdStr, record);
+        }
 
-      fragment.appendChild(btn);
+        record.btn.setAttribute('aria-label', `${item.title}: ${formattedVal} (${deltaText}). Abrir análisis detallado.`);
+        if (record.dateEl) record.dateEl.textContent = dateLabel;
+        if (record.deltaEl) {
+          record.deltaEl.className = `overview-delta-pill ${deltaClass}`;
+          record.deltaEl.textContent = deltaText;
+        }
+        if (record.valueEl) record.valueEl.textContent = formattedVal;
+        if (record.sparkWrapEl) {
+          record.sparkWrapEl.classList?.remove('is-hovering');
+          record.sparkWrapEl.innerHTML = `${sparkSvg}<span class="overview-spark-hover" aria-hidden="true"></span>`;
+          const hoverEl = record.sparkWrapEl.querySelector?.('.overview-spark-hover');
+          if (hoverEl) {
+            hoverEl.classList?.remove('visible');
+            hoverEl.textContent = '';
+          }
+        }
+        if (record.minMaxEl) record.minMaxEl.textContent = minMaxText;
+        this._overviewCardKeys.set(varIdStr, itemDataSig);
+      }
+
+      if (fragment) {
+        fragment.appendChild(record.btn);
+      }
     });
 
-    grid.appendChild(fragment);
+    if (anyCardUpdated || !reuseMountedOrder) {
+      this._sparkRectCache = new WeakMap();
+      this._pendingHoverData = null;
+    }
+
+    if (fragment) {
+      grid.innerHTML = '';
+      grid.appendChild(fragment);
+    }
+    this._lastMountedIdsSig = mountedIdsSig;
+    this._lastOverviewMountSig = `${mountedIdsSig}|${rangeSignature}`;
   }
 };

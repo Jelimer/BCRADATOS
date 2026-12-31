@@ -9,7 +9,7 @@
 import { fetchCotizacionesLive, fetchMercadoLive, fetchDolarBlueLive, fetchDivisasCambiarias, fetchBcraDivisas, fetchBcraDivisaHistorico, fetchBcraHistorical, fetchBymaHistorical, fetchDolarBlueHistorical, fetchDolarMepHistorical, fetchDolarOficialHistorical, fetchCriptoYaDolar } from './api.js';
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatDate, downloadBlob, escapeHtml, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
-import { maxMinLabelPlugin, registerChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { maxMinLabelPlugin, registerChart, syncPendingChartTheme, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
 import { tabCripto } from './tabCripto.js';
 
@@ -89,17 +89,23 @@ export const tabDolares = {
   _listenersBound: false,
   _autoRefreshTimer: null,
   _liveRefreshInFlight: false,
+  _flashRafId: null,
 
   async init() {
     if (this.initialized) {
+      if (appState.dolares.chart) {
+        syncPendingChartTheme(appState.dolares.chart);
+      }
       this.renderLiveCards();
       this.startAutoRefresh();
       if (!clientCache.has('dolares_live_quotes')) {
         this.refreshLiveQuotes({ silent: true });
       }
-      requestAnimationFrame(() => {
-        if (appState.dolares.chart) appState.dolares.chart.resize();
-      });
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (appState.dolares.chart) appState.dolares.chart.resize();
+        });
+      }
       return;
     }
     if (this._initPromise) return this._initPromise;
@@ -423,6 +429,8 @@ export const tabDolares = {
       this.applyDateInputsFromCache();
       this.renderChart();
       this.updateLiveTimestampUI(cachedLive.fetchedAt, Boolean(cachedLive.isFallback));
+      const cachedLoader = document.getElementById('loadingDolaresOverlay');
+      if (cachedLoader) cachedLoader.classList.add('hidden');
       return;
     }
 
@@ -667,24 +675,45 @@ export const tabDolares = {
     const elEuro = document.getElementById('euroOficialValue');
     const elReal = document.getElementById('realOficialValue');
 
-    const flashIfChanged = (el, oldVal, newVal) => {
+    const toFlash = [];
+    const queueFlashIfChanged = (el, oldVal, newVal) => {
       if (!el || !prevLive || !oldVal || !newVal || oldVal === newVal) return;
       if (el.classList) {
-        el.classList.remove('kpi-value-flash');
-        void el.offsetWidth;
-        el.classList.add('kpi-value-flash');
+        toFlash.push(el);
       }
     };
 
     const fmtPrice = (v) => (v && v > 0 ? `$${formatValue(v)}` : '-');
-    if (elOficial) { elOficial.textContent = fmtPrice(live.oficial); flashIfChanged(elOficial, prevLive?.oficial, live.oficial); }
-    if (elMep) { elMep.textContent = fmtPrice(live.mep); flashIfChanged(elMep, prevLive?.mep, live.mep); }
-    if (elCcl) { elCcl.textContent = fmtPrice(live.ccl); flashIfChanged(elCcl, prevLive?.ccl, live.ccl); }
-    if (elBlueCompra) { elBlueCompra.textContent = fmtPrice(live.blueCompra); flashIfChanged(elBlueCompra, prevLive?.blueCompra, live.blueCompra); }
-    if (elBlueVenta) { elBlueVenta.textContent = fmtPrice(live.blueVenta); flashIfChanged(elBlueVenta, prevLive?.blueVenta, live.blueVenta); }
-    if (elMayorista) { elMayorista.textContent = fmtPrice(live.mayorista); flashIfChanged(elMayorista, prevLive?.mayorista, live.mayorista); }
-    if (elEuro) { elEuro.textContent = fmtPrice(live.euro); flashIfChanged(elEuro, prevLive?.euro, live.euro); }
-    if (elReal) { elReal.textContent = fmtPrice(live.real); flashIfChanged(elReal, prevLive?.real, live.real); }
+    if (elOficial) { elOficial.textContent = fmtPrice(live.oficial); queueFlashIfChanged(elOficial, prevLive?.oficial, live.oficial); }
+    if (elMep) { elMep.textContent = fmtPrice(live.mep); queueFlashIfChanged(elMep, prevLive?.mep, live.mep); }
+    if (elCcl) { elCcl.textContent = fmtPrice(live.ccl); queueFlashIfChanged(elCcl, prevLive?.ccl, live.ccl); }
+    if (elBlueCompra) { elBlueCompra.textContent = fmtPrice(live.blueCompra); queueFlashIfChanged(elBlueCompra, prevLive?.blueCompra, live.blueCompra); }
+    if (elBlueVenta) { elBlueVenta.textContent = fmtPrice(live.blueVenta); queueFlashIfChanged(elBlueVenta, prevLive?.blueVenta, live.blueVenta); }
+    if (elMayorista) { elMayorista.textContent = fmtPrice(live.mayorista); queueFlashIfChanged(elMayorista, prevLive?.mayorista, live.mayorista); }
+    if (elEuro) { elEuro.textContent = fmtPrice(live.euro); queueFlashIfChanged(elEuro, prevLive?.euro, live.euro); }
+    if (elReal) { elReal.textContent = fmtPrice(live.real); queueFlashIfChanged(elReal, prevLive?.real, live.real); }
+
+    if (toFlash.length > 0) {
+      if (this._flashRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this._flashRafId);
+        this._flashRafId = null;
+      }
+      for (let i = 0; i < toFlash.length; i++) {
+        toFlash[i].classList.remove('kpi-value-flash');
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        this._flashRafId = requestAnimationFrame(() => {
+          this._flashRafId = null;
+          for (let i = 0; i < toFlash.length; i++) {
+            toFlash[i].classList.add('kpi-value-flash');
+          }
+        });
+      } else {
+        for (let i = 0; i < toFlash.length; i++) {
+          toFlash[i].classList.add('kpi-value-flash');
+        }
+      }
+    }
 
     const fmtBrecha = (target) => (live.oficial > 0 && target > 0)
       ? `Brecha: ${(((target - live.oficial) / live.oficial) * 100).toFixed(1)}%`
@@ -980,6 +1009,7 @@ export const tabDolares = {
     };
 
     if (appState.dolares.chart) {
+      appState.dolares.chart._pendingThemeDark = null;
       appState.dolares.chart.data.labels = labels;
       appState.dolares.chart.data.datasets = datasets;
       appState.dolares.chart.options.animation = isLargeDataset ? false : undefined;

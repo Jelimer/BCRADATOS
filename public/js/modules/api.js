@@ -139,10 +139,10 @@ export async function fetchBcraHistorical(idVariable, { signal } = {}) {
   const result = await parseJsonResponse(res, 'Error al obtener datos históricos del BCRA');
   
   let rawData = [];
-  if (result && result.results && Array.isArray(result.results)) {
-    rawData = result.results[0].detalle || result.results;
+  if (Array.isArray(result?.results)) {
+    rawData = result.results[0]?.detalle || result.results;
   } else {
-    rawData = Array.isArray(result) ? result : (result.data || []);
+    rawData = Array.isArray(result) ? result : (result?.data || []);
   }
 
   const parsed = [];
@@ -227,16 +227,16 @@ export async function fetchBymaPanel({ forceRefresh = false } = {}) {
   return await parseJsonResponse(res, 'Error al consultar panel de bonos en BYMA');
 }
 
-export async function fetchBymaBondInfo(symbol) {
-  const res = await fetchWithTimeout(`/api/byma/bond-info/${encodeURIComponent(symbol)}`, { timeout: 13000 });
+export async function fetchBymaBondInfo(symbol, { signal } = {}) {
+  const res = await fetchWithTimeout(`/api/byma/bond-info/${encodeURIComponent(symbol)}`, { timeout: 13000, signal });
   return await parseJsonResponse(res, `Error al consultar ficha del bono ${symbol}`);
 }
 
-export async function fetchBymaHistorical(symbol, from, to) {
+export async function fetchBymaHistorical(symbol, from, to, { signal } = {}) {
   let url = `/api/byma/historico/${encodeURIComponent(symbol)}?resolution=D`;
   if (from) url += `&from=${from}`;
   if (to) url += `&to=${to}`;
-  const res = await fetchWithTimeout(url, { timeout: 15000 });
+  const res = await fetchWithTimeout(url, { timeout: 15000, signal });
   return await parseJsonResponse(res, `Error al consultar histórico de ${symbol}`);
 }
 

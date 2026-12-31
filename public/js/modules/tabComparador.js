@@ -24,7 +24,7 @@ import {
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatDate, debounce, downloadBlob, escapeHtml, sanitizeUrl, shiftIsoDateDays, getTodayIsoLocal } from './utils.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
-import { maxMinLabelPlugin, registerChart, unregisterChart, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
+import { maxMinLabelPlugin, registerChart, unregisterChart, syncPendingChartTheme, downloadChartPNG, LARGE_DATASET_THRESHOLD } from './charts.js';
 import { tabCripto } from './tabCripto.js';
 
 /**
@@ -84,6 +84,8 @@ export const tabComparador = {
   _lastHipoKpisKey: null,
   _lastUvaLabelKey: null,
   _lastSimKey: null,
+  _lastRenderedSubTabKeys: {},
+  _dataVersion: 0,
   _tarjetasDisplayLimit: 100,
   _prendariosDisplayLimit: 100,
   activeTab: 'plazosFijos', // 'plazosFijos', 'comisiones', 'cajasAhorro', 'tarjetas', 'prestamos', 'prendarios', 'cuentasRemuneradas', 'hipotecarios', 'cauciones'
@@ -125,7 +127,10 @@ export const tabComparador = {
         this.recalculateSimulator({ skipTable: true });
         this.renderHipotecarios(document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '');
       } else {
-        this.render();
+        const currentFilter = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
+        if (!this._isSubTabRenderUpToDate(this.activeTab, currentFilter)) {
+          this.render();
+        }
         if (this.activeTab === 'plazosFijos') {
           if (!appState.comparador.plazosFijosHistorico?.diario?.length) {
             this.ensurePlazosFijosHistorico({ forceRefresh: false });
@@ -440,6 +445,7 @@ export const tabComparador = {
     this._lastHipoKpisKey = null;
     this._lastSimKey = null;
     this._lastUvaLabelKey = null;
+    this._lastRenderedSubTabKeys = {};
     await this.fetchData({ forceRefresh: true });
     this.recalculateSimulator({ skipTable: true });
     showToast('Datos del comparador y tasas actualizados.', 'success');
@@ -470,6 +476,52 @@ export const tabComparador = {
         if (view) view.classList.add('hidden');
       }
     });
+
+    if (tab === 'plazosFijos' && appState.comparador.pfChart) {
+      syncPendingChartTheme(appState.comparador.pfChart);
+    } else if (tab === 'cuentasRemuneradas' && appState.comparador.billeterasChart) {
+      syncPendingChartTheme(appState.comparador.billeterasChart);
+    } else if (tab === 'hipotecarios' && appState.comparador.hipotecariosChart) {
+      syncPendingChartTheme(appState.comparador.hipotecariosChart);
+    } else if (tab === 'cauciones' && appState.comparador.caucionesChart) {
+      syncPendingChartTheme(appState.comparador.caucionesChart);
+    }
+  },
+
+  _getSubTabRenderKey(tab, filterText = '') {
+    const sortCfg = appState.comparador.sortState?.[tab];
+    const sortSig = sortCfg ? `${sortCfg.key}:${sortCfg.dir}` : '';
+    const ver = this._dataVersion || 0;
+    if (tab === 'plazosFijos') {
+      const cap = document.getElementById('pfSimCapital')?.value || '';
+      const plazo = document.getElementById('pfSimPlazo')?.value || '';
+      const perfil = document.getElementById('pfSimPerfil')?.value || '';
+      return `${ver}|${filterText}|${sortSig}|${appState.comparador.plazosFijosSubMode}|${appState.comparador.pfChartMode}|${appState.comparador.pfChartRange}|${cap}|${plazo}|${perfil}|${appState.comparador.plazosFijos?.length || 0}|${appState.comparador.plazosFijosPrecancelables?.length || 0}`;
+    }
+    if (tab === 'comisiones') return `${ver}|${filterText}|${sortSig}|${appState.comparador.comisiones?.length || 0}`;
+    if (tab === 'cajasAhorro') return `${ver}|${filterText}|${sortSig}|${appState.comparador.cajasAhorro?.length || 0}`;
+    if (tab === 'tarjetas') return `${ver}|${filterText}|${sortSig}|${this._tarjetasDisplayLimit}|${appState.comparador.tarjetas?.length || 0}`;
+    if (tab === 'prestamos') return `${ver}|${filterText}|${sortSig}|${appState.comparador.prestamos?.length || 0}`;
+    if (tab === 'prendarios') return `${ver}|${filterText}|${sortSig}|${this._prendariosDisplayLimit}|${appState.comparador.prendarios?.length || 0}`;
+    if (tab === 'cauciones') return `${ver}|${filterText}|${sortSig}|${appState.comparador.caucionesMoneda}|${appState.comparador.cauciones?.ars?.length || 0}|${appState.comparador.cauciones?.usd?.length || 0}`;
+    return '';
+  },
+
+  _isSubTabRenderUpToDate(tab, filterText = '') {
+    const key = this._getSubTabRenderKey(tab, filterText);
+    if (!key || this._lastRenderedSubTabKeys[tab] !== key) return false;
+    const tbodyIdMap = {
+      plazosFijos: appState.comparador.plazosFijosSubMode === 'uva' ? 'plazosFijosUvaTableBody' : 'plazosFijosTableBody',
+      comisiones: 'comisionesTableBody',
+      cajasAhorro: 'cajasAhorroTableBody',
+      tarjetas: 'tarjetasTableBody',
+      prestamos: 'prestamosTableBody',
+      prendarios: 'prendariosTableBody',
+      cauciones: 'caucionesTableBody'
+    };
+    const tbody = document.getElementById(tbodyIdMap[tab]);
+    if (!tbody) return false;
+    return (tbody.children && tbody.children.length > 0) || (typeof tbody.innerHTML === 'string' && tbody.innerHTML.trim() !== '');
   },
 
   switchSubTab(tab) {
@@ -482,7 +534,15 @@ export const tabComparador = {
     if (tab === 'plazosFijos' && !appState.comparador.plazosFijosHistorico?.diario?.length) {
       this.ensurePlazosFijosHistorico({ forceRefresh: false });
     }
-    this.render();
+    if (tab === 'hipotecarios') {
+      this.updateUvaLabel();
+      this.updateHipotecariosKpis();
+      this.recalculateSimulator({ skipTable: true });
+    }
+    const currentFilter = document.getElementById('bankSearchInput')?.value.toLowerCase().trim() || '';
+    if (!this._isSubTabRenderUpToDate(tab, currentFilter)) {
+      this.render();
+    }
     return Promise.resolve();
   },
 
@@ -534,6 +594,7 @@ export const tabComparador = {
           showToast('Algunas tasas muestran valores de referencia por contingencia del BCRA.', 'warning');
         }
       }
+      this._dataVersion++;
       await this.ensurePlazosFijosHistorico({ forceRefresh });
       if (this.activeTab === 'plazosFijos') this.renderPlazosFijos(filterText);
       return;
@@ -560,6 +621,7 @@ export const tabComparador = {
         }
         clientCache.set('transparencia_comisiones', appState.comparador.comisiones, 5 * 60 * 1000);
       }
+      this._dataVersion++;
       if (this.activeTab === 'comisiones') this.renderComisiones(filterText);
       return;
     }
@@ -585,6 +647,7 @@ export const tabComparador = {
         }
         clientCache.set('transparencia_prestamos', appState.comparador.prestamos, 5 * 60 * 1000);
       }
+      this._dataVersion++;
       if (this.activeTab === 'prestamos') this.renderPrestamos(filterText);
       return;
     }
@@ -655,6 +718,7 @@ export const tabComparador = {
           uvaSource: appState.comparador.uvaSource
         }, 5 * 60 * 1000);
       }
+      this._dataVersion++;
       this.updateUvaLabel();
       this.updateHipotecariosKpis();
       this.recalculateSimulator({ skipTable: true });
@@ -693,6 +757,7 @@ export const tabComparador = {
         console.warn('[Comparador] Error cargando cauciones:', err.message);
         appState.comparador.cauciones = { ars: [], usd: [], resumen: null };
       }
+      this._dataVersion++;
       if (this.activeTab === 'cauciones') this.renderCauciones(filterText);
       return;
     }
@@ -717,6 +782,7 @@ export const tabComparador = {
         console.warn('[Comparador] Error cargando cajas de ahorro:', err.message);
         appState.comparador.cajasAhorro = [];
       }
+      this._dataVersion++;
       if (this.activeTab === 'cajasAhorro') this.renderCajasAhorro(filterText);
       return;
     }
@@ -741,6 +807,7 @@ export const tabComparador = {
         console.warn('[Comparador] Error cargando tarjetas de crédito:', err.message);
         appState.comparador.tarjetas = [];
       }
+      this._dataVersion++;
       if (this.activeTab === 'tarjetas') this.renderTarjetas(filterText);
       return;
     }
@@ -765,6 +832,7 @@ export const tabComparador = {
         console.warn('[Comparador] Error cargando préstamos prendarios:', err.message);
         appState.comparador.prendarios = [];
       }
+      this._dataVersion++;
       if (this.activeTab === 'prendarios') this.renderPrendarios(filterText);
     }
   },
@@ -796,6 +864,7 @@ export const tabComparador = {
     this._lastHipoKpisKey = null;
     this._lastSimKey = null;
     this._lastUvaLabelKey = null;
+    this._lastRenderedSubTabKeys = {};
     const targetTab = this.activeTab || 'plazosFijos';
 
     const loader = document.getElementById('loadingComparadorOverlay');
@@ -803,6 +872,7 @@ export const tabComparador = {
 
     try {
       await this.ensureSubTabData(targetTab, { forceRefresh });
+      this._dataVersion++;
       updateFreshnessBadge('Comparador • Transparencia BCRA en vivo', false);
     } finally {
       if (loader) loader.classList.add('hidden');
@@ -830,6 +900,7 @@ export const tabComparador = {
           mensualVsInflacion: res.mensualVsInflacion || [],
           resumen: res.resumen || null
         };
+        this._dataVersion++;
         clientCache.set('plazos_fijos_historico', appState.comparador.plazosFijosHistorico, 15 * 60 * 1000);
         this.renderPlazosFijosKpis();
         this.renderPlazosFijosHistoricoChart();
@@ -1077,12 +1148,16 @@ export const tabComparador = {
     }
 
     if (appState.comparador.pfChart) {
+      appState.comparador.pfChart._pendingThemeDark = null;
       appState.comparador.pfChart.data.labels = labels;
       appState.comparador.pfChart.data.datasets = datasets;
       appState.comparador.pfChart.options.scales.x.ticks.color = textColor;
       appState.comparador.pfChart.options.scales.x.grid.color = gridColor;
       appState.comparador.pfChart.options.scales.y.ticks.color = textColor;
       appState.comparador.pfChart.options.scales.y.grid.color = gridColor;
+      if (appState.comparador.pfChart.options?.plugins?.legend?.labels) {
+        appState.comparador.pfChart.options.plugins.legend.labels.color = textColor;
+      }
       appState.comparador.pfChart.update('none');
       return;
     }
@@ -1222,11 +1297,13 @@ export const tabComparador = {
 
     if (list.length === 0) {
       tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">No se encontraron entidades registradas.</td></tr>';
+      this._lastRenderedSubTabKeys.plazosFijos = this._getSubTabRenderKey('plazosFijos', filterText);
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    list.forEach(item => {
+    const rowsHtml = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
       const tnaCli = parseFloat(item.tnaClientes || item.tna || item.tasaEfectivaAnualMinima || 0);
       const tnaNoCli = parseFloat(item.tnaNoClientes || 0);
       const effTna = resolveEffectiveTna(item);
@@ -1237,18 +1314,17 @@ export const tabComparador = {
         ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="pf-bank-link">${escapeHtml(item.canal || 'Constituir online')} <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>`
         : escapeHtml(item.canalConstitucion || item.canal || 'Digital / Home Banking');
 
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
+      rowsHtml[i] = `<tr>
         <td class="font-medium">${escapeHtml(item.descripcionEntidad || item.entidad || item.descripcion || 'Entidad no informada')}</td>
         <td class="text-right font-bold text-success cell-lg">${tnaCli > 0 ? tnaCli.toFixed(2) + '%' : '-'}</td>
         <td class="text-right font-medium">${tnaNoCli > 0 ? tnaNoCli.toFixed(2) + '%' : '<span class="text-muted">Solo clientes</span>'}</td>
         <td class="text-right">${tem30 > 0 ? tem30.toFixed(2) + '%' : '-'}</td>
         <td class="text-right font-bold hipo-cuota-sim">${ganancia > 0 ? '+$' + formatValue(Math.round(ganancia)) : '-'}</td>
         <td class="text-right text-muted">${canalCell}</td>
-      `;
-      fragment.appendChild(tr);
-    });
-    tbody.appendChild(fragment);
+      </tr>`;
+    }
+    tbody.innerHTML = rowsHtml.join('');
+    this._lastRenderedSubTabKeys.plazosFijos = this._getSubTabRenderKey('plazosFijos', filterText);
   },
 
   renderPlazosFijosUva(filterText = '') {
@@ -1262,11 +1338,13 @@ export const tabComparador = {
 
     if (list.length === 0) {
       tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">No se encontraron líneas de Plazo Fijo UVA Precancelable disponibles.</td></tr>';
+      this._lastRenderedSubTabKeys.plazosFijos = this._getSubTabRenderKey('plazosFijos', filterText);
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    list.forEach(item => {
+    const rowsHtml = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
       const safeHref = item.enlace ? sanitizeUrl(item.enlace) : null;
       const montoTxt = item.montoMaximo > 0
         ? `$${formatValue(item.montoMinimo)} – $${formatValue(item.montoMaximo)}`
@@ -1275,18 +1353,17 @@ export const tabComparador = {
         ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="pf-bank-link">${escapeHtml(item.canal)} <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>`
         : escapeHtml(item.canal || 'Home Banking');
 
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
+      rowsHtml[i] = `<tr>
         <td class="font-medium">${escapeHtml(item.entidad)}</td>
         <td class="text-right font-bold text-success">UVA + ${Number(item.tnaSobreUva || 0).toFixed(2)}%</td>
         <td class="text-right font-medium text-warning">${Number(item.tnaPrecancelacion || 0).toFixed(2)}% TNA</td>
         <td class="text-right">${escapeHtml(item.plazoMinDias)}d (precanc. ${escapeHtml(item.plazoPrecancelacionDias)}d)</td>
         <td class="text-right text-muted">${escapeHtml(montoTxt)}</td>
         <td class="text-right">${canalCell}</td>
-      `;
-      fragment.appendChild(tr);
-    });
-    tbody.appendChild(fragment);
+      </tr>`;
+    }
+    tbody.innerHTML = rowsHtml.join('');
+    this._lastRenderedSubTabKeys.plazosFijos = this._getSubTabRenderKey('plazosFijos', filterText);
   },
 
   renderComisiones(filterText) {
@@ -1318,23 +1395,24 @@ export const tabComparador = {
 
     if (list.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron productos registrados.</td></tr>';
+      this._lastRenderedSubTabKeys.comisiones = this._getSubTabRenderKey('comisiones', filterText);
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    list.forEach(item => {
+    const rowsHtml = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
       const mensual = parseFloat(item.comisionMaximaMantenimiento || item.mensual || item.mantenimiento || 0);
       const anual = parseFloat(item.anual || item.renovacion || 0);
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
+      rowsHtml[i] = `<tr>
         <td class="font-medium">${escapeHtml(item.descripcionEntidad || item.entidad || 'Banco Comercial')}</td>
         <td>${escapeHtml(item.nombreCompleto || item.nombreCorto || item.producto || item.paquete || 'Servicio de Cuentas / Paquete')}</td>
         <td class="text-right font-medium">${mensual > 0 ? '$' + formatValue(mensual) : 'Bonificado / Gratis'}</td>
         <td class="text-right">${anual > 0 ? '$' + formatValue(anual) : 'Gratis / N/A'}</td>
-      `;
-      fragment.appendChild(tr);
-    });
-    tbody.appendChild(fragment);
+      </tr>`;
+    }
+    tbody.innerHTML = rowsHtml.join('');
+    this._lastRenderedSubTabKeys.comisiones = this._getSubTabRenderKey('comisiones', filterText);
   },
 
   renderPrestamos(filterText) {
@@ -1366,24 +1444,25 @@ export const tabComparador = {
 
     if (list.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron líneas de préstamos.</td></tr>';
+      this._lastRenderedSubTabKeys.prestamos = this._getSubTabRenderKey('prestamos', filterText);
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    list.forEach(item => {
+    const rowsHtml = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
       const tna = parseFloat(item.tasaEfectivaAnualMaxima || item.tna || item.tnaPromedio || 0);
       const cft = parseFloat(item.costoFinancieroEfectivoTotalMaximo || item.cft || item.cftMaximo || 0);
       const plazoVal = item.plazoMaximoOtorgable ? `${item.plazoMaximoOtorgable} meses` : (item.plazo || 'Hasta 60 meses');
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
+      rowsHtml[i] = `<tr>
         <td class="font-medium">${escapeHtml(item.descripcionEntidad || item.entidad || 'Entidad Financiera')}</td>
         <td class="text-right font-medium text-warning">${tna.toFixed(2)}%</td>
         <td class="text-right font-medium text-danger">${cft > 0 ? cft.toFixed(2) + '%' : '-'}</td>
         <td class="text-right text-muted">${escapeHtml(plazoVal)}</td>
-      `;
-      fragment.appendChild(tr);
-    });
-    tbody.appendChild(fragment);
+      </tr>`;
+    }
+    tbody.innerHTML = rowsHtml.join('');
+    this._lastRenderedSubTabKeys.prestamos = this._getSubTabRenderKey('prestamos', filterText);
   },
 
   getMockPlazosFijos() {
@@ -1566,13 +1645,6 @@ export const tabComparador = {
     const banksAll = appState.comparador.hipotecarios || [];
     const hipoDigest = computeHipoDigest(banksAll);
 
-    const renderKey = `${filterText}|${this.hipoFilter}|${destinoFilter}|${sortCfg.key}:${sortCfg.dir}|${valorPropiedadUsd}|${ltv}|${plazoAnos}|${condicion}|${mepPrice}|${valorUva}|${hipoDigest}`;
-    if (this._lastHipoRenderKey === renderKey && tbody.innerHTML.trim() !== '') {
-      this.renderHipotecariosChart(banksAll);
-      return;
-    }
-    this._lastHipoRenderKey = renderKey;
-
     const list = banksAll.filter(item => {
       const name = (item.entidad || item.linea || '').toLowerCase();
       const matchText = name.includes(filterText);
@@ -1589,6 +1661,13 @@ export const tabComparador = {
 
       return true;
     });
+
+    const renderKey = `${filterText}|${this.hipoFilter}|${destinoFilter}|${sortCfg.key}:${sortCfg.dir}|${valorPropiedadUsd}|${ltv}|${plazoAnos}|${condicion}|${mepPrice}|${valorUva}|${hipoDigest}`;
+    if (this._lastHipoRenderKey === renderKey && tbody.innerHTML.trim() !== '') {
+      this.renderHipotecariosChart(list);
+      return;
+    }
+    this._lastHipoRenderKey = renderKey;
 
     this.renderHipotecariosChart(list.length > 0 ? list : banksAll);
 
@@ -1710,6 +1789,7 @@ export const tabComparador = {
 
     if (list.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-muted">No se encontraron cajas de ahorro con el filtro aplicado.</td></tr>';
+      this._lastRenderedSubTabKeys.cajasAhorro = this._getSubTabRenderKey('cajasAhorro', filterText);
       return;
     }
 
@@ -1726,6 +1806,7 @@ export const tabComparador = {
         <td class="text-right text-muted">${escapeHtml(fecha)}</td>
       </tr>`;
     }).join('');
+    this._lastRenderedSubTabKeys.cajasAhorro = this._getSubTabRenderKey('cajasAhorro', filterText);
   },
 
   renderTarjetas(filterText = '') {
@@ -1777,6 +1858,7 @@ export const tabComparador = {
 
     if (visible.length === 0) {
       tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">No se encontraron tarjetas de crédito con el filtro aplicado.</td></tr>';
+      this._lastRenderedSubTabKeys.tarjetas = this._getSubTabRenderKey('tarjetas', filterText);
       return;
     }
 
@@ -1804,6 +1886,7 @@ export const tabComparador = {
         <td class="text-right text-muted">${ing !== null && ing > 0 ? '$' + formatValue(ing) : 'A evaluar'}</td>
       </tr>`;
     }).join('');
+    this._lastRenderedSubTabKeys.tarjetas = this._getSubTabRenderKey('tarjetas', filterText);
   },
 
   renderPrendarios(filterText = '') {
@@ -1850,6 +1933,7 @@ export const tabComparador = {
 
     if (visible.length === 0) {
       tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">No se encontraron préstamos prendarios con el filtro aplicado.</td></tr>';
+      this._lastRenderedSubTabKeys.prendarios = this._getSubTabRenderKey('prendarios', filterText);
       return;
     }
 
@@ -1872,6 +1956,7 @@ export const tabComparador = {
         <td class="text-right text-muted">${monto > 0 ? '$' + formatValue(monto) : 'Según eval.'}</td>
       </tr>`;
     }).join('');
+    this._lastRenderedSubTabKeys.prendarios = this._getSubTabRenderKey('prendarios', filterText);
   },
 
   showHipotecarioModal(bankId) {
@@ -2135,12 +2220,22 @@ export const tabComparador = {
     ];
 
     if (appState.comparador.hipotecariosChart) {
+      appState.comparador.hipotecariosChart._pendingThemeDark = null;
       appState.comparador.hipotecariosChart.data.labels = labels;
       appState.comparador.hipotecariosChart.data.datasets = datasets;
       appState.comparador.hipotecariosChart._fullBankNames = fullNames;
       appState.comparador.hipotecariosChart.options.scales.x.ticks.color = textColor;
       appState.comparador.hipotecariosChart.options.scales.y.ticks.color = textColor;
       appState.comparador.hipotecariosChart.options.scales.y.grid.color = gridColor;
+      if (appState.comparador.hipotecariosChart.options?.plugins?.legend?.labels) {
+        appState.comparador.hipotecariosChart.options.plugins.legend.labels.color = textColor;
+      }
+      if (appState.comparador.hipotecariosChart.options?.plugins?.tooltip) {
+        appState.comparador.hipotecariosChart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
+        appState.comparador.hipotecariosChart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
+        appState.comparador.hipotecariosChart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
+        appState.comparador.hipotecariosChart.options.plugins.tooltip.borderColor = gridColor;
+      }
       appState.comparador.hipotecariosChart.update('none');
       return;
     }
@@ -2273,6 +2368,7 @@ export const tabComparador = {
 
     if (sorted.length === 0) {
       tbody.innerHTML = `<tr><td colspan="6" class="text-center py-4 text-muted">No hay plazos de caución disponibles en ${escapeHtml(moneda)} en este momento.</td></tr>`;
+      this._lastRenderedSubTabKeys.cauciones = this._getSubTabRenderKey('cauciones', filterText);
       return;
     }
 
@@ -2292,6 +2388,7 @@ export const tabComparador = {
         <td class="text-right text-muted">${escapeHtml(vto)}</td>
       </tr>`;
     }).join('');
+    this._lastRenderedSubTabKeys.cauciones = this._getSubTabRenderKey('cauciones', filterText);
   },
 
   renderCaucionesChart(rows = [], moneda = 'ARS') {
@@ -2359,6 +2456,7 @@ export const tabComparador = {
     ];
 
     if (appState.comparador.caucionesChart) {
+      appState.comparador.caucionesChart._pendingThemeDark = null;
       appState.comparador.caucionesChart.data.labels = labels;
       appState.comparador.caucionesChart.data.datasets = datasets;
       appState.comparador.caucionesChart._rawRows = rows;
@@ -2366,6 +2464,15 @@ export const tabComparador = {
       appState.comparador.caucionesChart.options.scales.x.ticks.color = textColor;
       appState.comparador.caucionesChart.options.scales.y.ticks.color = textColor;
       appState.comparador.caucionesChart.options.scales.y.grid.color = gridColor;
+      if (appState.comparador.caucionesChart.options?.plugins?.legend?.labels) {
+        appState.comparador.caucionesChart.options.plugins.legend.labels.color = textColor;
+      }
+      if (appState.comparador.caucionesChart.options?.plugins?.tooltip) {
+        appState.comparador.caucionesChart.options.plugins.tooltip.backgroundColor = isDark ? '#0f172a' : '#ffffff';
+        appState.comparador.caucionesChart.options.plugins.tooltip.titleColor = isDark ? '#f8fafc' : '#0f172a';
+        appState.comparador.caucionesChart.options.plugins.tooltip.bodyColor = isDark ? '#94a3b8' : '#64748b';
+        appState.comparador.caucionesChart.options.plugins.tooltip.borderColor = gridColor;
+      }
       appState.comparador.caucionesChart.update('none');
       return;
     }

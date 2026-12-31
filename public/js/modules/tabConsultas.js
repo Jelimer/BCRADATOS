@@ -12,7 +12,7 @@ import { fetchDeudas, fetchDeudasHistoricas, fetchChequeDenunciado } from './api
 import { clientCache, appState } from './state.js';
 import { formatValue, formatValueCompact, formatMilesSinDecimales, isValidCuit, downloadBlob, escapeHtml } from './utils.js';
 import { showToast, updateFreshnessBadge } from './ui.js';
-import { registerChart, unregisterChart } from './charts.js';
+import { registerChart, unregisterChart, syncPendingChartTheme } from './charts.js';
 
 let html2canvasLoadPromise = null;
 
@@ -57,13 +57,19 @@ export const tabConsultas = {
   initialized: false,
   activeTab: 'deudores', // 'deudores', 'cheques'
   periodosHistoricos: [],
+  _processedPeriodsByKey: new Map(),
   cuitActual: '',
   historyChart: null,
   _historyChartMeta: null,
   deudorRequestSeq: 0,
 
   init() {
-    if (this.initialized) return;
+    if (this.initialized) {
+      if (this.activeTab === 'deudores' && this.historyChart) {
+        syncPendingChartTheme(this.historyChart);
+      }
+      return;
+    }
 
     const btnDeudores = document.getElementById('btnShowDeudores');
     const btnCheques = document.getElementById('btnShowValidadorCheques');
@@ -173,6 +179,7 @@ export const tabConsultas = {
       if (btnCheques) btnCheques.classList.remove('active');
       if (viewDeudores) viewDeudores.classList.remove('hidden');
       if (viewCheques) viewCheques.classList.add('hidden');
+      if (this.historyChart) syncPendingChartTheme(this.historyChart);
     } else {
       if (btnDeudores) btnDeudores.classList.remove('active');
       if (btnCheques) btnCheques.classList.add('active');
@@ -338,6 +345,9 @@ export const tabConsultas = {
   // ==========================================
 
   cargarDemoDeudor() {
+    ++this.deudorRequestSeq;
+    const loader = document.getElementById('loadingDeudores');
+    if (loader) loader.classList.add('hidden');
     const input = document.getElementById('cuitInput');
     if (input) input.value = '20301234567';
     const errorText = document.getElementById('cuitErrorText');
@@ -630,10 +640,13 @@ export const tabConsultas = {
     }
 
     // 2. Llenar la tabla histórica de los 24 meses con filas acordeón expandibles (+) usando DocumentFragment
+    // La construcción de las 24 subtablas .mini-data-table se difiere hasta expandir cada fila en toggleSubrow()
+    this._processedPeriodsByKey = new Map();
     if (tableBody) {
       tableBody.innerHTML = '';
       const tableFrag = document.createDocumentFragment();
       processedPeriods.forEach(p => {
+        this._processedPeriodsByKey.set(String(p.rawPeriodo), p);
         const perSafe = escapeHtml(p.periodoFormatted);
         const rawPerSafe = escapeHtml(p.rawPeriodo);
         // Fila principal del período
@@ -661,78 +674,10 @@ export const tabConsultas = {
           </td>
         `;
 
-        // Fila acordeón expandible (subrow)
+        // Fila acordeón expandible (subrow) diferida: se puebla bajo demanda al abrir
         const trSub = document.createElement('tr');
         trSub.className = 'historico-subrow hidden';
         trSub.id = `subrow-${p.rawPeriodo}`;
-
-        const entsActivas = p.entidades || [];
-        const rawItem = this.periodosHistoricos.find(x => String(x.periodo) === String(p.rawPeriodo));
-        const totalEntsConsultadas = rawItem?.entidades?.length || 0;
-        const otrasEntsCount = Math.max(0, totalEntsConsultadas - entsActivas.length);
-
-        trSub.innerHTML = `
-          <td colspan="5">
-            <div class="historico-subcard">
-              <div class="historico-subcard-header" style="border-left-color: ${this.getColorForSituacion(p.peorSit)};">
-                <span class="historico-subcard-title">
-                  <i class="fa-solid fa-building-columns info-icon-indec" aria-hidden="true"></i>
-                  Entidades informantes para <strong>${perSafe}</strong> (Deuda Consolidada: <strong>$${formatValue(p.totalDeuda)}</strong>)
-                </span>
-                <span class="historico-subcard-meta">
-                  Peor calificación: <strong style="color:${this.getColorForSituacion(p.peorSit)};">Situación ${p.peorSit} (${escapeHtml(this.getNombreSituacion(p.peorSit))})</strong>
-                </span>
-              </div>
-              ${entsActivas.length > 0 ? `
-                <div class="table-wrapper" style="margin: 0;">
-                  <table class="mini-data-table">
-                    <thead>
-                      <tr>
-                        <th style="text-align: left;">Banco / Entidad Otorgante</th>
-                        <th class="text-right">Monto Deuda ($)</th>
-                        <th class="text-center">Situación Crediticia</th>
-                        <th class="text-center">Estado Oficial</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${entsActivas.map(e => {
-                        const sit = parseInt(e.situacion || 1, 10);
-                        const montoPesos = parseFloat(e.monto || 0) * 1000;
-                        const statusClass = e.procesoJud ? 'text-danger' : (e.enRevision ? 'text-warning' : 'text-success');
-                        const statusHtml = e.procesoJud
-                          ? '<i class="fa-solid fa-gavel" aria-hidden="true"></i> Proceso Judicial'
-                          : (e.enRevision ? '<i class="fa-solid fa-rotate" aria-hidden="true"></i> En Revisión' : '<i class="fa-solid fa-check" aria-hidden="true"></i> Normal');
-                        return `
-                          <tr>
-                            <td class="font-medium">${escapeHtml(e.entidad || 'Entidad Financiera')}</td>
-                            <td class="text-right font-medium">$${formatValue(montoPesos)}</td>
-                            <td class="text-center">
-                              <span class="dot-indicator" style="background:${this.getColorForSituacion(sit)}; margin-right:6px;"></span>
-                              Sit. ${sit} (${escapeHtml(this.getNombreSituacion(sit))})
-                            </td>
-                            <td class="text-center ${statusClass} cell-xs">
-                              ${statusHtml}
-                            </td>
-                          </tr>
-                        `;
-                      }).join('')}
-                    </tbody>
-                  </table>
-                </div>
-                ${otrasEntsCount > 0 ? `
-                  <div class="historico-extra-note text-muted">
-                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i> ${otrasEntsCount} entidad(es) adicional(es) consultada(s) sin saldo deudor en este período.
-                  </div>
-                ` : ''}
-              ` : `
-                <div class="historico-empty-msg text-success">
-                  <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
-                  No se registraron deudas activas ni morosidad informadas en este período.
-                </div>
-              `}
-            </div>
-          </td>
-        `;
 
         tableFrag.appendChild(trMain);
         tableFrag.appendChild(trSub);
@@ -746,6 +691,79 @@ export const tabConsultas = {
     histContainer.classList.remove('hidden');
   },
 
+  _renderSubrowContent(trSub, p) {
+    if (!trSub || !p) return;
+    const perSafe = escapeHtml(p.periodoFormatted);
+    const entsActivas = p.entidades || [];
+    const rawItem = (this.periodosHistoricos || []).find(x => String(x.periodo) === String(p.rawPeriodo));
+    const totalEntsConsultadas = rawItem?.entidades?.length || 0;
+    const otrasEntsCount = Math.max(0, totalEntsConsultadas - entsActivas.length);
+
+    trSub.innerHTML = `
+      <td colspan="5">
+        <div class="historico-subcard">
+          <div class="historico-subcard-header" style="border-left-color: ${this.getColorForSituacion(p.peorSit)};">
+            <span class="historico-subcard-title">
+              <i class="fa-solid fa-building-columns info-icon-indec" aria-hidden="true"></i>
+              Entidades informantes para <strong>${perSafe}</strong> (Deuda Consolidada: <strong>$${formatValue(p.totalDeuda)}</strong>)
+            </span>
+            <span class="historico-subcard-meta">
+              Peor calificación: <strong style="color:${this.getColorForSituacion(p.peorSit)};">Situación ${p.peorSit} (${escapeHtml(this.getNombreSituacion(p.peorSit))})</strong>
+            </span>
+          </div>
+          ${entsActivas.length > 0 ? `
+            <div class="table-wrapper" style="margin: 0;">
+              <table class="mini-data-table">
+                <thead>
+                  <tr>
+                    <th style="text-align: left;">Banco / Entidad Otorgante</th>
+                    <th class="text-right">Monto Deuda ($)</th>
+                    <th class="text-center">Situación Crediticia</th>
+                    <th class="text-center">Estado Oficial</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${entsActivas.map(e => {
+                    const sit = parseInt(e.situacion || 1, 10);
+                    const montoPesos = parseFloat(e.monto || 0) * 1000;
+                    const statusClass = e.procesoJud ? 'text-danger' : (e.enRevision ? 'text-warning' : 'text-success');
+                    const statusHtml = e.procesoJud
+                      ? '<i class="fa-solid fa-gavel" aria-hidden="true"></i> Proceso Judicial'
+                      : (e.enRevision ? '<i class="fa-solid fa-rotate" aria-hidden="true"></i> En Revisión' : '<i class="fa-solid fa-check" aria-hidden="true"></i> Normal');
+                    return `
+                      <tr>
+                        <td class="font-medium">${escapeHtml(e.entidad || 'Entidad Financiera')}</td>
+                        <td class="text-right font-medium">$${formatValue(montoPesos)}</td>
+                        <td class="text-center">
+                          <span class="dot-indicator" style="background:${this.getColorForSituacion(sit)}; margin-right:6px;"></span>
+                          Sit. ${sit} (${escapeHtml(this.getNombreSituacion(sit))})
+                        </td>
+                        <td class="text-center ${statusClass} cell-xs">
+                          ${statusHtml}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+            ${otrasEntsCount > 0 ? `
+              <div class="historico-extra-note text-muted">
+                <i class="fa-solid fa-circle-info" aria-hidden="true"></i> ${otrasEntsCount} entidad(es) adicional(es) consultada(s) sin saldo deudor en este período.
+              </div>
+            ` : ''}
+          ` : `
+            <div class="historico-empty-msg text-success">
+              <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+              No se registraron deudas activas ni morosidad informadas en este período.
+            </div>
+          `}
+        </div>
+      </td>
+    `;
+    if (trSub.dataset) trSub.dataset.rendered = '1';
+  },
+
   toggleSubrow(periodoStr, forceOpen = false) {
     const subrow = document.getElementById(`subrow-${periodoStr}`);
     const btnExpand = document.querySelector(`[data-expand-periodo="${periodoStr}"]`);
@@ -756,6 +774,12 @@ export const tabConsultas = {
     const shouldOpen = forceOpen ? true : isCurrentlyHidden;
 
     if (shouldOpen) {
+      if (subrow.dataset?.rendered !== '1') {
+        const periodData = this._processedPeriodsByKey?.get(String(periodoStr));
+        if (periodData) {
+          this._renderSubrowContent(subrow, periodData);
+        }
+      }
       subrow.classList.remove('hidden');
       if (btnExpand) {
         btnExpand.classList.add('expanded');

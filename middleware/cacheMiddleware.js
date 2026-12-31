@@ -20,8 +20,21 @@ function clearInFlight() {
   inFlight.clear();
 }
 
+cacheService.onClear(() => clearInFlight());
+
 function getInFlightCount() {
   return inFlight.size;
+}
+
+/**
+ * Determina si la petición solicita explícitamente saltar la caché.
+ * @param {import('express').Request} req
+ * @returns {boolean}
+ */
+function isBypassRequested(req) {
+  return req.query?.nocache === 'true' ||
+    req.headers?.['cache-control'] === 'no-cache' ||
+    req.headers?.['pragma'] === 'no-cache';
 }
 
 /**
@@ -30,7 +43,7 @@ function getInFlightCount() {
  * @returns {string}
  */
 function defaultKeyGenerator(req) {
-  const queryKeys = Object.keys(req.query || {}).sort();
+  const queryKeys = Object.keys(req.query || {}).filter((k) => k !== 'nocache').sort();
   const queryString = queryKeys.length > 0
     ? '?' + queryKeys.map(k => `${encodeURIComponent(k)}=${encodeURIComponent(req.query[k])}`).join('&')
     : '';
@@ -84,38 +97,65 @@ function isIfNoneMatchSatisfied(ifNoneMatchHeader, currentEtag) {
 }
 
 /**
- * Pre-serializa el payload de caché, genera un ETag estable desacoplado del umbral
- * de compresión y pre-comprime (gzip) cuando supera 1.024 bytes.
+ * Pre-serializa el payload de caché en una única pasada JSON.stringify, genera un ETag estable
+ * desacoplado del umbral de compresión y pre-comprime (gzip) cuando supera 1.024 bytes.
  * @param {any} body
  * @param {number} createdAt
  * @param {boolean} injectCachedProperty
- * @returns {{ etag: string, jsonBuffer: Buffer, gzipBuffer: Buffer|null, jsonWithCachedBuffer: Buffer, gzipWithCachedBuffer: Buffer|null } | null}
+ * @returns {{ etag: string, jsonBuffer: Buffer, gzipBuffer: Buffer|null, jsonWithCachedBuffer: Buffer, gzipWithCachedBuffer: Buffer|null, _missJsonBuffer?: Buffer } | null}
  */
 function buildSerializedPayloads(body, createdAt, injectCachedProperty) {
   try {
-    const hitBody = (injectCachedProperty && body && typeof body === 'object' && !Array.isArray(body))
-      ? { ...body, cached: true, cachedAt: new Date(createdAt).toISOString() }
-      : body;
+    const baseJsonStr = JSON.stringify(body);
+    if (baseJsonStr === undefined) return null;
 
-    const jsonStr = JSON.stringify(hitBody);
-    if (jsonStr === undefined) return null;
-
-    const canonicalStr = JSON.stringify(body);
-    const canonicalBuf = Buffer.from(canonicalStr !== undefined ? canonicalStr : jsonStr, 'utf8');
+    const canonicalBuf = Buffer.from(baseJsonStr, 'utf8');
     const sha1Hex = crypto.createHash('sha1').update(canonicalBuf).digest('hex').slice(0, 12);
     const etag = `W/"${canonicalBuf.length}-${sha1Hex}"`;
 
-    const jsonBuf = Buffer.from(jsonStr, 'utf8');
-    const gzipBuf = jsonBuf.length >= COMPRESSION_THRESHOLD_BYTES
-      ? zlib.gzipSync(jsonBuf)
+    const isPlainObj = Boolean(
+      injectCachedProperty &&
+      body &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      baseJsonStr.startsWith('{') &&
+      baseJsonStr.endsWith('}')
+    );
+
+    let missJsonBuf = canonicalBuf;
+    let hitJsonBuf = canonicalBuf;
+
+    if (isPlainObj) {
+      const hasCached = Object.prototype.hasOwnProperty.call(body, 'cached');
+      const hasCachedAt = Object.prototype.hasOwnProperty.call(body, 'cachedAt');
+
+      if (!hasCached && !hasCachedAt) {
+        const prefix = baseJsonStr === '{}' ? '{' : `${baseJsonStr.slice(0, -1)},`;
+        missJsonBuf = Buffer.from(`${prefix}"cached":false}`, 'utf8');
+        const cachedAtJson = JSON.stringify(new Date(createdAt).toISOString());
+        hitJsonBuf = Buffer.from(`${prefix}"cached":true,"cachedAt":${cachedAtJson}}`, 'utf8');
+      } else {
+        if (!hasCached) {
+          missJsonBuf = Buffer.from(JSON.stringify({ ...body, cached: false }), 'utf8');
+        }
+        hitJsonBuf = Buffer.from(
+          JSON.stringify({ ...body, cached: true, cachedAt: new Date(createdAt).toISOString() }),
+          'utf8'
+        );
+      }
+    }
+
+    const gzipBuf = hitJsonBuf.length >= COMPRESSION_THRESHOLD_BYTES
+      ? zlib.gzipSync(hitJsonBuf)
       : null;
 
     return {
       etag,
-      jsonBuffer: jsonBuf,
+      jsonBuffer: hitJsonBuf,
       gzipBuffer: gzipBuf,
-      jsonWithCachedBuffer: jsonBuf,
-      gzipWithCachedBuffer: gzipBuf
+      jsonWithCachedBuffer: hitJsonBuf,
+      gzipWithCachedBuffer: gzipBuf,
+      _missJsonBuffer: missJsonBuf
     };
   } catch {
     return null;
@@ -128,15 +168,22 @@ function buildSerializedPayloads(body, createdAt, injectCachedProperty) {
  * @param {import('express').Response} res
  * @param {number} statusCode
  * @param {Object} serialized
+ * @param {Object} [opts]
+ * @param {Buffer} [opts.overrideJsonBuffer] Buffer alternativo (p. ej. variante MISS)
+ * @param {Function} [opts.sendFn] Función send original para delegar deflate sin re-entrar al wrapper
  */
-function sendSerializedBuffer(req, res, statusCode, serialized) {
+function sendSerializedBuffer(req, res, statusCode, serialized, opts = {}) {
   const noCompression = Boolean(req.headers['x-no-compression']);
   const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
-  const gzipBuf = serialized.gzipWithCachedBuffer || serialized.gzipBuffer;
-  const jsonBuf = serialized.jsonWithCachedBuffer || serialized.jsonBuffer;
-
+  const jsonBuf = opts.overrideJsonBuffer || serialized.jsonWithCachedBuffer || serialized.jsonBuffer;
+  const useDefaultGzip = !opts.overrideJsonBuffer || opts.overrideJsonBuffer === (serialized.jsonWithCachedBuffer || serialized.jsonBuffer);
   const acceptsGzip = /\bgzip\b/i.test(acceptEncoding) && !/\bgzip\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEncoding);
   const acceptsDeflate = /\bdeflate\b/i.test(acceptEncoding) && !/\bdeflate\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEncoding);
+  const gzipBuf = (!noCompression && acceptsGzip && jsonBuf.length >= COMPRESSION_THRESHOLD_BYTES)
+    ? (useDefaultGzip
+        ? (serialized.gzipWithCachedBuffer || serialized.gzipBuffer)
+        : zlib.gzipSync(jsonBuf))
+    : null;
 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
@@ -155,8 +202,9 @@ function sendSerializedBuffer(req, res, statusCode, serialized) {
     return res.status(statusCode).end(gzipBuf);
   }
 
-  if (!noCompression && gzipBuf && acceptsDeflate) {
-    return res.status(statusCode).send(jsonBuf);
+  if (!noCompression && jsonBuf.length >= COMPRESSION_THRESHOLD_BYTES && acceptsDeflate) {
+    res.status(statusCode);
+    return typeof opts.sendFn === 'function' ? opts.sendFn(jsonBuf) : res.send(jsonBuf);
   }
 
   res.setHeader('Content-Length', jsonBuf.length);
@@ -296,8 +344,6 @@ function triggerBackgroundRevalidation(
     originalUrl: req.originalUrl || req.url,
     headers: cleanHeaders,
     query: { ...(req.query || {}) },
-    socket: req.socket,
-    connection: req.connection,
     ip: req.ip,
     [SWR_REVALIDATE]: true
   };
@@ -340,6 +386,9 @@ function triggerBackgroundRevalidation(
 
           if (isCacheable && capturedEpoch === cacheService.getEpoch()) {
             const serialized = buildSerializedPayloads(body, createdAt, injectCachedProperty);
+            if (serialized) {
+              delete serialized._missJsonBuffer;
+            }
             cacheService.set(cacheKey, body, ttlSeconds, {
               staleTtlSeconds,
               serialized,
@@ -420,10 +469,8 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
       return next();
     }
 
-    // Permitir bypass explícito con query param ?nocache=true o header Cache-Control: no-cache
-    const bypassRequested = req.query.nocache === 'true' ||
-      req.headers['cache-control'] === 'no-cache' ||
-      req.headers['pragma'] === 'no-cache';
+    // Permitir bypass explícito con query param ?nocache=true o headers Cache-Control/Pragma: no-cache
+    const bypassRequested = isBypassRequested(req);
 
     const cacheKey = keyGen(req);
 
@@ -431,8 +478,12 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
       let serialized = existingSerialized || null;
       if (!serialized) {
         serialized = buildSerializedPayloads(value, createdAt, injectCachedProperty);
-        if (serialized && entryRef) {
-          entryRef.serialized = serialized;
+        if (serialized) {
+          delete serialized._missJsonBuffer;
+          if (entryRef) {
+            entryRef.serialized = serialized;
+            cacheService.updateEntryBytes(cacheKey);
+          }
         }
       }
 
@@ -565,14 +616,21 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
       const isCacheable = statusCode >= 200 && statusCode < 300 && (!body || body.error !== true);
       const createdAt = Date.now();
       let serialized = null;
+      let missJsonBuf = null;
 
-      if (isCacheable && capturedEpoch === cacheService.getEpoch()) {
+      if (isCacheable) {
         serialized = buildSerializedPayloads(body, createdAt, injectCachedProperty);
-        cacheService.set(cacheKey, body, ttlSeconds, {
-          staleTtlSeconds,
-          serialized,
-          createdAt
-        });
+        if (serialized) {
+          missJsonBuf = serialized._missJsonBuffer || serialized.jsonBuffer;
+          delete serialized._missJsonBuffer;
+        }
+        if (capturedEpoch === cacheService.getEpoch()) {
+          cacheService.set(cacheKey, body, ttlSeconds, {
+            staleTtlSeconds,
+            serialized,
+            createdAt
+          });
+        }
       }
 
       finishFlight({
@@ -583,6 +641,13 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
         createdAt,
         serialized
       });
+
+      if (isCacheable && serialized && missJsonBuf) {
+        return sendSerializedBuffer(req, res, statusCode, serialized, {
+          overrideJsonBuffer: missJsonBuf,
+          sendFn: originalSend
+        });
+      }
 
       let outputBody = body;
       if (injectCachedProperty && outputBody && typeof outputBody === 'object' && !Array.isArray(outputBody)) {
@@ -636,6 +701,7 @@ function cacheMiddleware(ttlInput = 300, options = {}) {
 module.exports = {
   cacheMiddleware,
   defaultKeyGenerator,
+  isBypassRequested,
   clearInFlight,
   getInFlightCount
 };

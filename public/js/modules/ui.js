@@ -8,6 +8,8 @@ import { updateChartThemeAll, setupChartGlobalDefaults } from './charts.js';
 
 let toastFadeTimer = null;
 let toastHideTimer = null;
+let themeSwitchRaf1 = null;
+let themeSwitchRaf2 = null;
 
 /**
  * Muestra una notificación emergente tipo toast accesible.
@@ -105,7 +107,10 @@ export function showDataLoader(show, text = 'Cargando datos...') {
  * Inicializa el tema visual a partir de la preferencia guardada en localStorage o sistema.
  */
 export function initTheme() {
-  const savedTheme = localStorage.getItem('theme');
+  let savedTheme = null;
+  try {
+    savedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('theme') : null;
+  } catch (_) {}
   const isDark = savedTheme !== 'light';
   if (isDark) {
     document.body.classList.add('dark-theme');
@@ -121,10 +126,43 @@ export function initTheme() {
  * @returns {boolean} true si el tema resultante es oscuro
  */
 export function toggleTheme() {
-  const isDark = document.body.classList.toggle('dark-theme');
-  localStorage.setItem('theme', isDark ? 'dark' : 'light');
-  syncThemeButtonA11y(isDark);
-  setupChartGlobalDefaults();
-  updateChartThemeAll(isDark);
+  const body = document.body;
+  if (body?.classList) {
+    if (typeof cancelAnimationFrame === 'function') {
+      if (themeSwitchRaf1 !== null) cancelAnimationFrame(themeSwitchRaf1);
+      if (themeSwitchRaf2 !== null) cancelAnimationFrame(themeSwitchRaf2);
+      themeSwitchRaf1 = null;
+      themeSwitchRaf2 = null;
+    }
+    body.classList.add('theme-switching');
+  }
+
+  let isDark = false;
+  try {
+    isDark = Boolean(document.body?.classList?.toggle('dark-theme'));
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('theme', isDark ? 'dark' : 'light');
+      }
+    } catch (_) {}
+    syncThemeButtonA11y(isDark);
+    setupChartGlobalDefaults();
+    updateChartThemeAll(isDark);
+  } finally {
+    if (body?.classList) {
+      const clearSwitching = () => body.classList.remove('theme-switching');
+      if (typeof requestAnimationFrame === 'function') {
+        themeSwitchRaf1 = requestAnimationFrame(() => {
+          themeSwitchRaf1 = null;
+          themeSwitchRaf2 = requestAnimationFrame(() => {
+            themeSwitchRaf2 = null;
+            clearSwitching();
+          });
+        });
+      } else {
+        clearSwitching();
+      }
+    }
+  }
   return isDark;
 }

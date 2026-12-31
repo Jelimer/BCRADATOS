@@ -5,19 +5,34 @@
  */
 
 const axios = require('axios');
+const http = require('http');
 const https = require('https');
 const { cacheService } = require('./cacheService');
+
+// Agente HTTP keep-alive para conexiones salientes sin TLS
+const httpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 50,
+  maxFreeSockets: 10,
+  timeout: 30000
+});
 
 // Agente HTTPS dedicado con rechazo SSL desactivado ÚNICAMENTE para el host de BYMA
 const bymaHttpsAgent = new https.Agent({
   rejectUnauthorized: false,
-  keepAlive: true
+  keepAlive: true,
+  maxSockets: 50,
+  maxFreeSockets: 10,
+  timeout: 30000
 });
 
 // Agente HTTPS seguro por defecto para el resto de los proveedores
 const secureHttpsAgent = new https.Agent({
   rejectUnauthorized: true,
-  keepAlive: true
+  keepAlive: true,
+  maxSockets: 50,
+  maxFreeSockets: 10,
+  timeout: 30000
 });
 
 // Constantes de Timeouts en milisegundos
@@ -206,6 +221,7 @@ async function executeRequest(config, options = {}) {
       ...DEFAULT_HEADERS,
       ...(config.headers || {})
     },
+    httpAgent: config.httpAgent || httpAgent,
     httpsAgent: isByma ? bymaHttpsAgent : (config.httpsAgent || secureHttpsAgent),
     timeout: config.timeout || TIMEOUTS.STANDARD,
     ...(isLoopback ? { proxy: false } : {})
@@ -257,11 +273,18 @@ async function executeRequest(config, options = {}) {
   throw lastError;
 }
 
+function destroyAgents() {
+  httpAgent.destroy();
+  secureHttpsAgent.destroy();
+  bymaHttpsAgent.destroy();
+}
+
 const httpClient = {
   TIMEOUTS,
   isBymaUrl,
   resetCircuitBreakers,
   getCircuitState,
+  destroyAgents,
 
   /**
    * Realiza una petición GET.

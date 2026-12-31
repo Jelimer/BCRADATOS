@@ -8,6 +8,7 @@ const zlib = require('node:zlib');
 const os = require('node:os');
 const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
+const { pathToFileURL } = require('node:url');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -854,7 +855,31 @@ function printComparison(baseline, current) {
     ['browserCDP.tabSwitch.hipotecariosMs', b.browserCDP?.tabSwitchLatencyMs?.hipotecarios, c.browserCDP?.tabSwitchLatencyMs?.hipotecarios, 'ms'],
     ['phaseF.catalog4037.warmP95Ms', b.phaseF?.catalog4037?.warmP95Ms ?? 'N/A', c.phaseF?.catalog4037?.warmP95Ms ?? 'N/A', 'ms'],
     ['phaseF.swrStale.p95Ms', b.phaseF?.swrStaleResponse?.p95Ms ?? 'N/A', c.phaseF?.swrStaleResponse?.p95Ms ?? 'N/A', 'ms'],
-    ['phaseF.heavyPayload.warmP95Ms', b.phaseF?.heavyPayloadWarmHit?.warmP95Ms ?? 'N/A', c.phaseF?.heavyPayloadWarmHit?.warmP95Ms ?? 'N/A', 'ms']
+    ['phaseF.heavyPayload.warmP95Ms', b.phaseF?.heavyPayloadWarmHit?.warmP95Ms ?? 'N/A', c.phaseF?.heavyPayloadWarmHit?.warmP95Ms ?? 'N/A', 'ms'],
+    ['initialEsm.visit1.esmSubmodulesCount', b.initialEsm?.visit1?.esmSubmodulesCount ?? 'N/A', c.initialEsm?.visit1?.esmSubmodulesCount ?? 'N/A', 'files'],
+    ['initialEsm.visit1.esmSubmodulesBytes', b.initialEsm?.visit1?.esmSubmodulesBytes ?? 'N/A', c.initialEsm?.visit1?.esmSubmodulesBytes ?? 'N/A', 'B'],
+    ['initialEsm.visit1.bcraOverviewReadyMs', b.initialEsm?.visit1?.bcraOverviewReadyMs ?? 'N/A', c.initialEsm?.visit1?.bcraOverviewReadyMs ?? 'N/A', 'ms'],
+    ['initialEsm.visit2.status304Count', b.initialEsm?.visit2?.status304Count ?? 'N/A', c.initialEsm?.visit2?.status304Count ?? 'N/A', 'count'],
+    ['renderPerf.themeToggleMs', b.renderPerf?.themeToggleMs ?? 'N/A', c.renderPerf?.themeToggleMs ?? 'N/A', 'ms'],
+    ['renderPerf.themeToggle.recalcStyleDeltaMs', b.renderPerf?.themeToggle?.recalcStyleDeltaMs ?? 'N/A', c.renderPerf?.themeToggle?.recalcStyleDeltaMs ?? 'N/A', 'ms'],
+    ['renderPerf.bcraSelect3000PtsMs', b.renderPerf?.bcraSelect3000PtsMs ?? 'N/A', c.renderPerf?.bcraSelect3000PtsMs ?? 'N/A', 'ms'],
+    ['renderPerf.bcraOverviewRangeSwitchMs', b.renderPerf?.bcraOverviewRangeSwitchMs ?? 'N/A', c.renderPerf?.bcraOverviewRangeSwitchMs ?? 'N/A', 'ms'],
+    ['renderPerf.comparadorHeavyRenderMs', b.renderPerf?.comparadorHeavyRenderMs ?? 'N/A', c.renderPerf?.comparadorHeavyRenderMs ?? 'N/A', 'ms'],
+    ['renderPerf.longTasks.count', b.renderPerf?.longTasks?.count ?? 'N/A', c.renderPerf?.longTasks?.count ?? 'N/A', 'tasks'],
+    ['renderPerf.longTasks.totalDurationMs', b.renderPerf?.longTasks?.totalDurationMs ?? 'N/A', c.renderPerf?.longTasks?.totalDurationMs ?? 'N/A', 'ms'],
+    ['dataHandlingReal.bcraCatalogConcurrent.upstreamCalls', b.dataHandlingReal?.bcraCatalogConcurrent?.upstreamCalls ?? 'N/A', c.dataHandlingReal?.bcraCatalogConcurrent?.upstreamCalls ?? 'N/A', 'calls'],
+    ['dataHandlingReal.bcraCatalogConcurrent.totalMs', b.dataHandlingReal?.bcraCatalogConcurrent?.totalMs ?? 'N/A', c.dataHandlingReal?.bcraCatalogConcurrent?.totalMs ?? 'N/A', 'ms'],
+    ['dataHandlingReal.cacheMiss.catalog4037P95Ms', b.dataHandlingReal?.cacheMiss?.catalog4037P95Ms ?? 'N/A', c.dataHandlingReal?.cacheMiss?.catalog4037P95Ms ?? 'N/A', 'ms'],
+    ['dataHandlingReal.cacheMiss.heavy1800P95Ms', b.dataHandlingReal?.cacheMiss?.heavy1800P95Ms ?? 'N/A', c.dataHandlingReal?.cacheMiss?.heavy1800P95Ms ?? 'N/A', 'ms'],
+    ['dataHandlingReal.frontendReal.bcraIndexFilterMs', b.dataHandlingReal?.frontendReal?.bcraIndexFilterMs ?? 'N/A', c.dataHandlingReal?.frontendReal?.bcraIndexFilterMs ?? 'N/A', 'ms'],
+    ['memoryNode.afterCatalog4037.heapUsedMB', b.memoryNode?.afterCatalog4037?.heapUsedMB ?? 'N/A', c.memoryNode?.afterCatalog4037?.heapUsedMB ?? 'N/A', 'MB'],
+    ['memoryNode.afterHeavyAndSnapshots.rssMB', b.memoryNode?.afterHeavyAndSnapshots?.rssMB ?? 'N/A', c.memoryNode?.afterHeavyAndSnapshots?.rssMB ?? 'N/A', 'MB'],
+    ['memoryNode.afterHeavyAndSnapshots.arrayBuffersMB', b.memoryNode?.afterHeavyAndSnapshots?.arrayBuffersMB ?? 'N/A', c.memoryNode?.afterHeavyAndSnapshots?.arrayBuffersMB ?? 'N/A', 'MB'],
+    ['memoryBrowser.initial.jsHeapUsedMB', b.memoryBrowser?.initial?.jsHeapUsedMB ?? 'N/A', c.memoryBrowser?.initial?.jsHeapUsedMB ?? 'N/A', 'MB'],
+    ['memoryBrowser.afterAllTabsAndDemo.jsHeapUsedMB', b.memoryBrowser?.afterAllTabsAndDemo?.jsHeapUsedMB ?? 'N/A', c.memoryBrowser?.afterAllTabsAndDemo?.jsHeapUsedMB ?? 'N/A', 'MB'],
+    ['memoryBrowser.deltas.jsHeapUsedMB', b.memoryBrowser?.deltas?.jsHeapUsedMB ?? 'N/A', c.memoryBrowser?.deltas?.jsHeapUsedMB ?? 'N/A', 'MB'],
+    ['memoryBrowser.deltas.nodes', b.memoryBrowser?.deltas?.nodes ?? 'N/A', c.memoryBrowser?.deltas?.nodes ?? 'N/A', 'nodes'],
+    ['memoryBrowser.deltas.jsEventListeners', b.memoryBrowser?.deltas?.jsEventListeners ?? 'N/A', c.memoryBrowser?.deltas?.jsEventListeners ?? 'N/A', 'listeners']
   ];
 
   console.log('\n=== BENCHMARK COMPARISON (BASELINE vs CURRENT) ===');
@@ -865,6 +890,791 @@ function printComparison(baseline, current) {
       deltaStr = ` (${Number(pct) > 0 ? '+' : ''}${pct}%)`;
     }
     console.log(`${metric.padEnd(42)} | BEFORE: ${String(beforeVal).padEnd(28)} | AFTER: ${afterVal}${unit ? ' ' + unit : ''}${deltaStr}`);
+  }
+}
+
+async function measureNodeMemory() {
+  const childScript = `
+    const http = require('node:http');
+    const path = require('node:path');
+    const snap = (label) => {
+      if (global.gc) global.gc();
+      const m = process.memoryUsage();
+      return {
+        label,
+        rssMB: Number((m.rss / 1048576).toFixed(2)),
+        heapTotalMB: Number((m.heapTotal / 1048576).toFixed(2)),
+        heapUsedMB: Number((m.heapUsed / 1048576).toFixed(2)),
+        externalMB: Number((m.external / 1048576).toFixed(2)),
+        arrayBuffersMB: Number((m.arrayBuffers / 1048576).toFixed(2))
+      };
+    };
+    (async () => {
+      const beforeRequire = snap('before_require');
+      const app = require('./server');
+      const { cacheService } = require('./services/cacheService');
+      const httpClient = require('./services/httpClient');
+      const afterRequire = snap('after_require_server');
+
+      const mockCatalog4037 = Array.from({ length: 4037 }, (_, i) => ({
+        idVariable: i + 1,
+        descripcion: 'Variable Monetaria ' + (i + 1),
+        categoria: 'Categoria ' + ((i % 13) + 1),
+        tipoSerie: 'Diaria',
+        periodicidad: 'D',
+        unidadExpresion: 'En millones de pesos',
+        moneda: 'ARS',
+        primerFechaInformada: '2010-01-01',
+        ultFechaInformada: '2026-12-22',
+        ultValorInformado: 1000 + i
+      }));
+      const heavyRows = Array.from({ length: 1800 }, (_, i) => ({
+        codigoEntidad: (i % 60) + 1,
+        descripcionEntidad: 'Banco Entidad Financiera S.A. ' + (i + 1),
+        denominacion: 'Préstamo Personal Línea ' + (i + 1) + ' con tasa fija y destino libre',
+        tasaEfectivaAnualMaxima: 65.5,
+        costoFinancieroEfectivoTotalMaximo: 88.2,
+        plazoMaximoOtorgable: 72,
+        montoMaximoOtorgable: 50000000,
+        beneficiario: 'Clientes con acreditación de haberes',
+        fechaInformacion: '2026-12-20'
+      }));
+      const origGet = httpClient.get;
+      const origReq = httpClient.request;
+      httpClient.get = async (url) => {
+        if (String(url).includes('/monetarias')) {
+          return { status: 200, data: { status: 200, metadata: { resultset: { count: 4037, offset: 0, limit: 5000 } }, results: mockCatalog4037 } };
+        }
+        throw new Error('Mock skip');
+      };
+      httpClient.request = async (cfg) => {
+        if (String(cfg?.url || '').includes('/Prestamos/Personales')) {
+          return { status: 200, data: { status: 200, results: heavyRows } };
+        }
+        return origReq.call(httpClient, cfg);
+      };
+
+      const server = http.createServer(app);
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const baseUrl = 'http://127.0.0.1:' + server.address().port;
+
+      await fetch(baseUrl + '/api/monetarias');
+      const afterCatalog4037 = snap('after_catalog4037');
+      await fetch(baseUrl + '/api/bcra-transparencia/Prestamos/Personales');
+      await fetch(baseUrl + '/api/byma/panel/public-bonds');
+      await fetch(baseUrl + '/api/indec/series?ids=145.3_INGNACUAL_DICI_M_38&limit=100');
+      const afterHeavyAndSnapshots = snap('after_heavy_and_snapshots');
+      const cacheStats = cacheService.getStats({ includeKeys: false });
+
+      server.closeAllConnections?.();
+      await new Promise((r) => server.close(r));
+      httpClient.get = origGet;
+      httpClient.request = origReq;
+      cacheService.destroy();
+      const afterDestroy = snap('after_cache_destroy');
+      console.log(JSON.stringify({
+        beforeRequire,
+        afterRequire,
+        afterCatalog4037,
+        afterHeavyAndSnapshots,
+        afterDestroy,
+        cacheStats
+      }));
+      process.exit(0);
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+  `;
+
+  const res = spawnSync(process.execPath, ['--expose-gc', '-e', childScript], {
+    cwd: ROOT_DIR,
+    env: { ...process.env, NODE_ENV: 'test' },
+    encoding: 'utf8',
+    timeout: 30000
+  });
+  if (res.status !== 0) {
+    throw new Error(`measureNodeMemory failed: ${res.stderr || res.stdout}`);
+  }
+  const lines = String(res.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+  const jsonLine = [...lines].reverse().find((l) => l.trim().startsWith('{'));
+  if (!jsonLine) throw new Error(`measureNodeMemory returned no JSON: ${res.stdout}`);
+  return JSON.parse(jsonLine);
+}
+
+// ============================================================================
+// Phase H: Real Data Handling (bcraCatalogService, cacheMiddleware MISS, ESM real funcs)
+// ============================================================================
+async function measureDataHandlingReal(baseUrl, cacheService) {
+  const bcraCatalogService = require(path.join(ROOT_DIR, 'services', 'bcraCatalogService'));
+  const httpClient = require(path.join(ROOT_DIR, 'services', 'httpClient'));
+  const origGet = httpClient.get;
+  const origRequest = httpClient.request;
+
+  // H1: Concurrent bcraCatalogService calls against mock BCRA v4 endpoint
+  let catalogUpstreamCalls = 0;
+  const mockCatalog4037 = Array.from({ length: 4037 }, (_, i) => ({
+    idVariable: i + 1,
+    descripcion: `Variable Monetaria ${i + 1}`,
+    categoria: `Categoria ${(i % 13) + 1}`,
+    tipoSerie: 'Diaria',
+    periodicidad: 'D',
+    unidadExpresion: 'En millones de pesos',
+    moneda: 'ARS',
+    primerFechaInformada: '2010-01-01',
+    ultFechaInformada: '2026-12-22',
+    ultValorInformado: 1000 + i
+  }));
+
+  const mockServer = http.createServer((req, res) => {
+    catalogUpstreamCalls++;
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 200,
+        metadata: { resultset: { count: 4037, offset: 0, limit: 5000 } },
+        results: mockCatalog4037
+      }));
+    }, 30);
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const mockBase = `http://127.0.0.1:${mockServer.address().port}`;
+
+  let bcraCatalogConcurrent;
+  try {
+    cacheService.clear();
+    const t0 = performance.now();
+    const [fullRes, slimRes] = await Promise.all([
+      bcraCatalogService.getFullMonetariasCatalog({ baseUrl: mockBase }),
+      bcraCatalogService.getFullMonetariasCatalog({ baseUrl: mockBase, slim: true })
+    ]);
+    const totalMs = round2(performance.now() - t0);
+    bcraCatalogConcurrent = {
+      upstreamCalls: catalogUpstreamCalls,
+      totalMs,
+      fullCount: fullRes?.results?.length || 0,
+      slimCount: slimRes?.results?.length || 0
+    };
+  } finally {
+    mockServer.closeAllConnections?.();
+    await new Promise((r) => mockServer.close(r));
+  }
+
+  // H2: Real cacheMiddleware MISS path (serialization + gzip on 4,037 catalog and 1,800 heavy rows)
+  const heavyRows = Array.from({ length: 1800 }, (_, i) => ({
+    codigoEntidad: (i % 60) + 1,
+    descripcionEntidad: `Banco Entidad Financiera S.A. ${i + 1}`,
+    denominacion: `Préstamo Personal Línea ${i + 1} con tasa fija y destino libre`,
+    tasaEfectivaAnualMaxima: 65.5,
+    costoFinancieroEfectivoTotalMaximo: 88.2,
+    plazoMaximoOtorgable: 72,
+    montoMaximoOtorgable: 50000000,
+    beneficiario: 'Clientes con acreditación de haberes',
+    fechaInformacion: '2026-12-20'
+  }));
+
+  let cacheMiss;
+  try {
+    httpClient.get = async (url) => {
+      if (String(url).includes('/estadisticas/v4.0/monetarias')) {
+        return {
+          status: 200,
+          data: { status: 200, metadata: { resultset: { count: 4037, offset: 0, limit: 5000 } }, results: mockCatalog4037 }
+        };
+      }
+      return origGet.call(httpClient, url);
+    };
+    httpClient.request = async (cfg) => {
+      if (String(cfg?.url || '').includes('/Prestamos/Personales')) {
+        return { status: 200, data: { status: 200, results: heavyRows } };
+      }
+      return origRequest.call(httpClient, cfg);
+    };
+
+    const catMissLat = [];
+    const heavyMissLat = [];
+    for (let i = 0; i < 5; i++) {
+      cacheService.clear();
+      const rCat = await httpGetRaw(`${baseUrl}/api/monetarias?bench=${i}`, { 'Accept-Encoding': 'gzip' });
+      catMissLat.push(rCat.latencyMs);
+      const rHeavy = await httpGetRaw(`${baseUrl}/api/bcra-transparencia/Prestamos/Personales?bench=${i}`, { 'Accept-Encoding': 'gzip' });
+      heavyMissLat.push(rHeavy.latencyMs);
+    }
+    const cStats = summarizeMs(catMissLat);
+    const hStats = summarizeMs(heavyMissLat);
+    cacheMiss = {
+      samples: 5,
+      catalog4037AvgMs: cStats.avgMs,
+      catalog4037P95Ms: cStats.p95Ms,
+      heavy1800AvgMs: hStats.avgMs,
+      heavy1800P95Ms: hStats.p95Ms
+    };
+  } finally {
+    httpClient.get = origGet;
+    httpClient.request = origRequest;
+    cacheService.clear();
+  }
+
+  // H3: Real frontend ESM functions imported directly from public/js/modules/
+  const loadMod = (rel) => import(pathToFileURL(path.join(ROOT_DIR, 'public', 'js', 'modules', rel)).href);
+  const [{ appState }, { tabBcra, buildSparklineSvg, filterOverviewSeries }, { tabIndec }, { tabDolares }, { tabByma, computeLecapMetrics }, { calcCuotaUvas }] = await Promise.all([
+    loadMod('state.js'),
+    loadMod('tabBcra.js'),
+    loadMod('tabIndec.js'),
+    loadMod('tabDolares.js'),
+    loadMod('tabByma.js'),
+    loadMod('tabComparador.js')
+  ]);
+
+  const origRenderVars = tabBcra.renderVariablesList;
+  tabBcra.renderVariablesList = () => {};
+  tabBcra.dom = {};
+  appState.bcra.variables = mockCatalog4037;
+
+  const bcraIdxSamples = [];
+  for (let i = 0; i < 10; i++) {
+    const t0 = performance.now();
+    tabBcra._indexCatalog(mockCatalog4037);
+    tabBcra.applyCatalogFilters(true);
+    bcraIdxSamples.push(performance.now() - t0);
+  }
+  tabBcra.renderVariablesList = origRenderVars;
+
+  const series1200 = Array.from({ length: 1200 }, (_, i) => {
+    const dt = new Date(Date.UTC(2023, 0, 1 + i));
+    return [dt.toISOString().slice(0, 10), 1000 + Math.sin(i * 0.05) * 150];
+  });
+  const sparkSamples = [];
+  for (let it = 0; it < 10; it++) {
+    const t0 = performance.now();
+    for (let c = 0; c < 16; c++) {
+      const sliced = filterOverviewSeries(series1200, '2025-01-01', '2026-12-31');
+      buildSparklineSvg(sliced, { id: String(c), color: '#0ea5e9', format: 'ars' });
+    }
+    sparkSamples.push(performance.now() - t0);
+  }
+
+  appState.indec.parsedData = Array.from({ length: 1000 }, (_, i) => ({
+    date: `${1943 + Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}-01`,
+    '143.3_NO_PR_2004_A_21': 100 + i * 0.1
+  }));
+  const indecIdxSamples = [];
+  for (let it = 0; it < 20; it++) {
+    const t0 = performance.now();
+    tabIndec.rebuildDateIndexMap();
+    indecIdxSamples.push(performance.now() - t0);
+  }
+
+  const dates1500 = Array.from({ length: 1500 }, (_, i) => ({
+    date: new Date(Date.UTC(2022, 0, 1 + i)).toISOString().slice(0, 10),
+    value: 500 + i * 0.5,
+    compra: 490 + i * 0.5,
+    venta: 510 + i * 0.5
+  }));
+  appState.dolares.historical.mep = dates1500;
+  appState.dolares.historical.oficial = dates1500;
+  appState.dolares.historical.blue = dates1500;
+  const dolaresIdxSamples = [];
+  for (let it = 0; it < 10; it++) {
+    const t0 = performance.now();
+    tabDolares.rebuildHistoricalIndex();
+    dolaresIdxSamples.push(performance.now() - t0);
+  }
+
+  const bonds200 = Array.from({ length: 200 }, (_, i) => ({
+    symbol: i < 10 ? `S29E${i}` : `BONO${i}`,
+    trade: 100 + i * 0.25,
+    previousSettlementPrice: 99 + i * 0.25,
+    maturityDate: '2027-06-30',
+    pagoFinal: 120
+  }));
+  const bymaSamples = [];
+  for (let it = 0; it < 20; it++) {
+    const t0 = performance.now();
+    tabByma._indexBonds(bonds200);
+    for (let j = 0; j < bonds200.length; j++) computeLecapMetrics(bonds200[j], '2026-12-31');
+    calcCuotaUvas(100000, 5.5, 240);
+    bymaSamples.push(performance.now() - t0);
+  }
+
+  return {
+    bcraCatalogConcurrent,
+    cacheMiss,
+    frontendReal: {
+      bcraIndexFilterMs: summarizeMs(bcraIdxSamples).avgMs,
+      sparkline16x1200Ms: summarizeMs(sparkSamples).avgMs,
+      indecDateIndex1000Ms: summarizeMs(indecIdxSamples).avgMs,
+      dolaresHistIndex1500Ms: summarizeMs(dolaresIdxSamples).avgMs,
+      bymaAndHipoRealMs: summarizeMs(bymaSamples).avgMs
+    }
+  };
+}
+
+// ============================================================================
+// Phase I: Deterministic Chrome CDP 4-Axis Benchmark (ESM, Render, LongTasks, Memory)
+// ============================================================================
+async function measureBrowserAxes(baseUrl, cacheService) {
+  const exe = findBrowserExecutable();
+  if (!exe) {
+    return {
+      initialEsm: { skipped: true },
+      renderPerf: { skipped: true },
+      memoryBrowser: { skipped: true }
+    };
+  }
+
+  const httpClient = require(path.join(ROOT_DIR, 'services', 'httpClient'));
+  const origGet = httpClient.get;
+  const origPost = httpClient.post;
+  const origRequest = httpClient.request;
+
+  const mockCatalog4037 = Array.from({ length: 4037 }, (_, i) => ({
+    idVariable: i + 1,
+    descripcion: i === 0 ? 'Reservas Internacionales del BCRA' : `Variable Monetaria ${i + 1}`,
+    categoria: `Categoria ${(i % 13) + 1}`,
+    tipoSerie: 'Diaria',
+    periodicidad: 'D',
+    unidadExpresion: 'En millones de pesos',
+    moneda: 'ARS',
+    primerFechaInformada: '2015-01-01',
+    ultFechaInformada: '2026-12-30',
+    ultValorInformado: 40000 + i
+  }));
+  const mockSeries3000 = Array.from({ length: 3000 }, (_, i) => ({
+    fecha: new Date(Date.UTC(2018, 0, 1 + i)).toISOString().slice(0, 10),
+    valor: 30000 + Math.sin(i * 0.02) * 4000 + i * 3
+  }));
+  const mockSeries600 = mockSeries3000.slice(-600);
+  const mockTarjetas500 = Array.from({ length: 500 }, (_, i) => ({
+    codigoEntidad: (i % 35) + 1,
+    descripcionEntidad: `Banco ${(i % 35) + 1} S.A.`,
+    nombreCompleto: `Tarjeta Crédito Gold ${i + 1}`,
+    segmento: 'Clásica / Nacional',
+    comisionMaximaAdministracionMantenimiento: 1500 + ((i * 53) % 12000),
+    comisionMaximaRenovacion: 8000 + (i % 20) * 500,
+    tasaEfectivaAnualMaximaFinanciacion: 62 + (i % 30),
+    tasaEfectivaAnualMaximaAdelantoEfectivo: 70 + (i % 25),
+    ingresoMinimoMensual: 400000,
+    territorioValidez: 'Nacional',
+    fechaInformacion: '2026-12-20'
+  }));
+  const mockIndecData = Array.from({ length: 48 }, (_, i) => [
+    `${2023 + Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}-01`,
+    3.2 + (i % 5) * 0.3,
+    1200 + i * 40,
+    950000 + i * 25000,
+    145 + (i % 6),
+    146 + (i % 6)
+  ]);
+
+  cacheService.clear();
+  httpClient.get = async (url) => {
+    const u = String(url || '');
+    if (u.includes('/estadisticas/v4.0/monetarias')) {
+      return { status: 200, data: { status: 200, metadata: { resultset: { count: 4037, offset: 0, limit: 5000 } }, results: mockCatalog4037 } };
+    }
+    if (u.includes('/estadisticas/v4.0/Monetarias/1')) {
+      return { status: 200, data: { status: 200, results: [{ idVariable: 1, detalle: mockSeries3000 }] } };
+    }
+    if (u.includes('/estadisticas/v4.0/Monetarias/')) {
+      return { status: 200, data: { status: 200, results: [{ detalle: mockSeries600 }] } };
+    }
+    if (u.includes('/estadisticas/v4.0/Metodologia/')) {
+      return { status: 200, data: { status: 200, results: [{ id: 1, detalle: 'Metodología de prueba determinística para benchmark.' }] } };
+    }
+    if (u.includes('/TarjetasCredito')) {
+      return { status: 200, data: { status: 200, results: mockTarjetas500 } };
+    }
+    if (u.includes('datos.gob.ar/series') || u.includes('indec.gob.ar')) {
+      return {
+        status: 200,
+        data: {
+          data: mockIndecData,
+          meta: [
+            { field: { id: 'indice_tiempo' } },
+            { field: { id: '145.3_INGNACUAL_DICI_M_38' } },
+            { field: { id: '148.3_INUCLEONAL_DICI_M_19' } },
+            { field: { id: '158.1_REPTE_0_0_5' } },
+            { field: { id: '143.3_NO_PR_2004_A_31' } },
+            { field: { id: '143.3_NO_PR_2004_A_21' } }
+          ],
+          count: mockIndecData.length
+        }
+      };
+    }
+    if (u.includes('dolarapi.com/v1/dolares')) {
+      return { status: 200, data: [{ casa: 'oficial', compra: 1450, venta: 1500 }, { casa: 'blue', compra: 1510, venta: 1540 }, { casa: 'bolsa', compra: 1490, venta: 1505 }, { casa: 'contadoconliqui', compra: 1510, venta: 1525 }, { casa: 'cripto', compra: 1515, venta: 1530 }] };
+    }
+    if (u.includes('argentinadatos.com')) {
+      if (u.includes('riesgo-pais/ultimo')) return { status: 200, data: { valor: 650, fecha: '2026-12-30' } };
+      if (u.includes('riesgo-pais')) return { status: 200, data: [{ fecha: '2026-12-29', valor: 660 }, { fecha: '2026-12-30', valor: 650 }] };
+      if (u.includes('dolares')) return { status: 200, data: [{ fecha: '2026-12-29', compra: 1440, venta: 1490 }, { fecha: '2026-12-30', compra: 1450, venta: 1500 }] };
+      if (u.includes('plazoFijo')) return { status: 200, data: [{ entidad: 'Banco Nación', tnaClientes: 0.34, tnaNoClientes: 0.34 }] };
+      if (u.includes('rendimientos')) return { status: 200, data: [{ entidad: 'mercadopago', rendimientos: [{ moneda: 'ARS', apy: 32.5 }] }] };
+      return { status: 200, data: [] };
+    }
+    throw new Error('Mock skip: ' + u);
+  };
+  httpClient.post = async () => { throw new Error('Mock post skip'); };
+  httpClient.request = async (cfg) => {
+    const u = String(cfg?.url || '');
+    if (u.includes('/PlazosFijos')) return { status: 200, data: { status: 200, results: [{ codigoEntidad: 11, descripcionEntidad: 'Banco Nación', tasaEfectivaMensual: 2.8, tasaNominalAnual: 34 }] } };
+    if (u.includes('/Prestamos/Hipotecarios')) return { status: 200, data: { status: 200, results: [] } };
+    return origRequest.call(httpClient, cfg);
+  };
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcra-axes-cdp-'));
+  let chrome = null;
+  let cdp = null;
+
+  try {
+    chrome = spawn(
+      exe,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${userDataDir}`,
+        '--window-size=1440,900',
+        'about:blank'
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    const cdpPort = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Chrome DevTools port timeout')), 15000);
+      let stderrBuf = '';
+      chrome.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString();
+        const match = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+        if (match) {
+          clearTimeout(timer);
+          resolve(Number(match[1]));
+        }
+      });
+      chrome.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited prematurely with code ${code}: ${stderrBuf}`));
+      });
+    });
+
+    const listResp = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
+    const targets = await listResp.json();
+    const pageTarget = targets.find((t) => t.type === 'page') || targets[0];
+    if (!pageTarget?.webSocketDebuggerUrl) throw new Error('No CDP page target found');
+
+    cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Performance.enable');
+
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__benchLongTasks = [];
+        if (typeof PerformanceObserver !== 'undefined') {
+          try {
+            const po = new PerformanceObserver((list) => {
+              for (const entry of list.getEntries()) {
+                window.__benchLongTasks.push({ name: entry.name, duration: entry.duration, startTime: entry.startTime });
+              }
+            });
+            po.observe({ entryTypes: ['longtask'] });
+          } catch (_) {}
+        }
+      })();`
+    });
+
+    let phase = 'visit1';
+    const reqMeta = new Map();
+    const netRecords = { visit1: [], visit2: [] };
+
+    cdp.on('Network.requestWillBeSent', (p) => {
+      reqMeta.set(p.requestId, { url: p.request?.url || '', status: 0, fromDiskCache: false, bytes: 0 });
+    });
+    cdp.on('Network.responseReceived', (p) => {
+      const rec = reqMeta.get(p.requestId) || { url: p.response?.url || '', bytes: 0 };
+      rec.url = p.response?.url || rec.url;
+      rec.status = Number(p.response?.status || 0);
+      rec.fromDiskCache = Boolean(p.response?.fromDiskCache);
+      reqMeta.set(p.requestId, rec);
+    });
+    cdp.on('Network.loadingFinished', (p) => {
+      const rec = reqMeta.get(p.requestId);
+      if (!rec) return;
+      rec.bytes = Number(p.encodedDataLength || 0);
+      if (netRecords[phase]) netRecords[phase].push(rec);
+    });
+
+    const summarizeLocalNet = (arr) => {
+      const local = arr.filter((r) => String(r.url || '').startsWith(baseUrl));
+      const esmSub = local.filter((r) => r.url.includes('/js/modules/'));
+      const allEsm = local.filter((r) => r.url.includes('/js/modules/') || r.url.endsWith('/app.js'));
+      const apis = local.filter((r) => r.url.includes('/api/'));
+      const statics = local.filter((r) => !r.url.includes('/api/'));
+      return {
+        localRequestCount: local.length,
+        totalLocalBytes: local.reduce((a, b) => a + b.bytes, 0),
+        staticCount: statics.length,
+        staticBytes: statics.reduce((a, b) => a + b.bytes, 0),
+        esmSubmodulesCount: esmSub.length,
+        esmSubmodulesBytes: esmSub.reduce((a, b) => a + b.bytes, 0),
+        allEsmCount: allEsm.length,
+        allEsmBytes: allEsm.reduce((a, b) => a + b.bytes, 0),
+        apiCount: apis.length,
+        apiBytes: apis.reduce((a, b) => a + b.bytes, 0),
+        status304Count: local.filter((r) => r.status === 304).length,
+        diskCacheCount: local.filter((r) => r.fromDiskCache).length
+      };
+    };
+
+    const getPerfMap = async () => {
+      const { metrics } = await cdp.send('Performance.getMetrics');
+      const map = {};
+      for (const m of metrics || []) map[m.name] = m.value;
+      return map;
+    };
+
+    const evalPage = async (expression) => {
+      const res = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      return res.result?.value;
+    };
+
+    // Visit 1: Navigate & measure time to real BCRA interactivity (catalog + 16 overview cards)
+    const load1 = cdp.waitForEvent('Page.loadEventFired', 25000);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await load1;
+
+    const ready1 = await evalPage(`(async () => {
+      const deadline = performance.now() + 15000;
+      let catalogMs = null;
+      let overviewMs = null;
+      while (performance.now() < deadline) {
+        if (catalogMs === null && document.querySelectorAll('#variablesList li[data-id]').length > 0) {
+          catalogMs = Number(performance.now().toFixed(2));
+        }
+        if (overviewMs === null && document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length === 16) {
+          overviewMs = Number(performance.now().toFixed(2));
+        }
+        if (catalogMs !== null && overviewMs !== null) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return { catalogReadyMs: catalogMs, overviewReadyMs: overviewMs };
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+
+    const v1Summary = {
+      ...summarizeLocalNet(netRecords.visit1),
+      bcraCatalogReadyMs: ready1?.catalogReadyMs ?? null,
+      bcraOverviewReadyMs: ready1?.overviewReadyMs ?? null
+    };
+
+    // Capture initial browser memory & DOM metrics before reload/tab tour
+    const heapInit = await cdp.send('Runtime.getHeapUsage');
+    const perfInit = await getPerfMap();
+
+    // Visit 2: Reload with cache enabled
+    phase = 'visit2';
+    const load2 = cdp.waitForEvent('Page.loadEventFired', 25000);
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await load2;
+    await evalPage(`(async () => {
+      const deadline = performance.now() + 15000;
+      while (performance.now() < deadline) {
+        if (document.querySelectorAll('#bcraOverviewGrid .overview-card[data-id]').length === 16) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+    const v2Summary = summarizeLocalNet(netRecords.visit2);
+
+    // Axis 2: Runtime rendering measurements (reset longtasks baseline cleanly after load)
+    phase = 'render';
+    await evalPage(`(() => { window.__benchLongTasks = []; })()`);
+
+    // 2.1 Theme toggle Oscuro -> Claro + Perf metrics delta
+    const perfBeforeTheme = await getPerfMap();
+    const themeToggleMs = await evalPage(`(async () => {
+      const t0 = performance.now();
+      document.getElementById('themeToggleBtn')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return Number((performance.now() - t0).toFixed(2));
+    })()`);
+    const perfAfterTheme = await getPerfMap();
+    await evalPage(`(async () => {
+      document.getElementById('themeToggleBtn')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
+
+    // 2.2 Select BCRA variable 1 (3,000 pts) -> Chart.js + table switch + return to overview
+    const bcraSelect3000PtsMs = await evalPage(`(async () => {
+      const t0 = performance.now();
+      const li = document.querySelector('#variablesList li[data-id="1"]') || document.querySelector('#variablesList li[data-id]');
+      if (li) li.click();
+      const deadline = performance.now() + 15000;
+      while (performance.now() < deadline) {
+        const dashVisible = !document.getElementById('dashboardContent')?.classList.contains('hidden');
+        const chartOk = typeof Chart !== 'undefined' && (Chart.getChart('monetaryChart')?.data?.datasets?.[0]?.data?.length || 0) >= 1000;
+        if (dashVisible && chartOk) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return Number((performance.now() - t0).toFixed(2));
+    })()`);
+
+    const bcraTableSwitchMs = await evalPage(`(async () => {
+      const t0 = performance.now();
+      document.getElementById('btnTabTable')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return Number((performance.now() - t0).toFixed(2));
+    })()`);
+
+    await evalPage(`(async () => {
+      document.getElementById('btnBackToBcraOverview')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
+
+    // 2.3 Overview 16 sparklines range switch (3M -> Todo -> 1M)
+    const perfBeforeRange = await getPerfMap();
+    const bcraOverviewRangeSwitchMs = await evalPage(`(async () => {
+      const t0 = performance.now();
+      document.querySelector('#overviewQuickRanges button[data-overview-range="all"]')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      document.querySelector('#overviewQuickRanges button[data-overview-range="30"]')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return Number((performance.now() - t0).toFixed(2));
+    })()`);
+    const perfAfterRange = await getPerfMap();
+
+    // 2.4 Comparador Tarjetas (500 mocked rows): load, sort column & filter
+    const comparadorHeavyRenderMs = await evalPage(`(async () => {
+      document.querySelector('.nav-tab-btn[data-tab="comparador"]')?.click();
+      const deadline1 = performance.now() + 10000;
+      while (performance.now() < deadline1) {
+        if (document.getElementById('btnShowTarjetas')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      document.getElementById('btnShowTarjetas')?.click();
+      const deadline2 = performance.now() + 10000;
+      while (performance.now() < deadline2) {
+        if (document.querySelectorAll('#tarjetasTableBody tr').length > 10) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const t0 = performance.now();
+      document.querySelector('#tarjetasTable th[data-sort-key="comisionMantenimiento"]')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const input = document.getElementById('bankSearchInput');
+      if (input) {
+        input.value = 'Banco 1';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await new Promise((r) => setTimeout(r, 220));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const elapsed = Number((performance.now() - t0).toFixed(2));
+      if (input) {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return elapsed;
+    })()`);
+
+    // Axis 4 post: Visit remaining tabs + Demo Deudor + cycle BCRA variable 2x
+    await evalPage(`(async () => {
+      for (const t of ['indec', 'dolares', 'byma', 'hipotecarios', 'consultas']) {
+        document.querySelector('.nav-tab-btn[data-tab="' + t + '"]')?.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      document.getElementById('btnEjemploDemoCuit')?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      document.getElementById('btnToggleHistoricoTable')?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      document.querySelector('.nav-tab-btn[data-tab="bcra"]')?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      for (const id of ['1', '4', '1']) {
+        const li = document.querySelector('#variablesList li[data-id="' + id + '"]');
+        if (li) li.click();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    })()`);
+
+    const longTasksRaw = await evalPage(`(() => window.__benchLongTasks || [])()`) || [];
+    const heapAfter = await cdp.send('Runtime.getHeapUsage');
+    const perfAfter = await getPerfMap();
+
+    const longTasksTotalMs = round2(longTasksRaw.reduce((a, b) => a + Number(b.duration || 0), 0));
+    const longTasksMaxMs = round2(longTasksRaw.reduce((a, b) => Math.max(a, Number(b.duration || 0)), 0));
+
+    const initHeapMB = round2((heapInit.usedSize || 0) / 1048576);
+    const afterHeapMB = round2((heapAfter.usedSize || 0) / 1048576);
+
+    return {
+      initialEsm: {
+        skipped: false,
+        visit1: v1Summary,
+        visit2: v2Summary
+      },
+      renderPerf: {
+        skipped: false,
+        themeToggleMs: round2(themeToggleMs),
+        themeToggle: {
+          recalcStyleDeltaMs: round2(((perfAfterTheme.RecalcStyleDuration || 0) - (perfBeforeTheme.RecalcStyleDuration || 0)) * 1000),
+          layoutDeltaMs: round2(((perfAfterTheme.LayoutDuration || 0) - (perfBeforeTheme.LayoutDuration || 0)) * 1000),
+          recalcStyleDeltaCount: Math.round((perfAfterTheme.RecalcStyleCount || 0) - (perfBeforeTheme.RecalcStyleCount || 0)),
+          layoutDeltaCount: Math.round((perfAfterTheme.LayoutCount || 0) - (perfBeforeTheme.LayoutCount || 0))
+        },
+        bcraSelect3000PtsMs: round2(bcraSelect3000PtsMs),
+        bcraTableSwitchMs: round2(bcraTableSwitchMs),
+        bcraOverviewRangeSwitchMs: round2(bcraOverviewRangeSwitchMs),
+        overviewRangeDelta: {
+          recalcStyleDeltaMs: round2(((perfAfterRange.RecalcStyleDuration || 0) - (perfBeforeRange.RecalcStyleDuration || 0)) * 1000),
+          layoutDeltaMs: round2(((perfAfterRange.LayoutDuration || 0) - (perfBeforeRange.LayoutDuration || 0)) * 1000)
+        },
+        comparadorHeavyRenderMs: round2(comparadorHeavyRenderMs),
+        longTasks: {
+          count: longTasksRaw.length,
+          totalDurationMs: longTasksTotalMs,
+          maxDurationMs: longTasksMaxMs
+        }
+      },
+      memoryBrowser: {
+        skipped: false,
+        initial: {
+          jsHeapUsedMB: initHeapMB,
+          jsHeapTotalMB: round2((heapInit.totalSize || 0) / 1048576),
+          nodes: Math.round(perfInit.Nodes || 0),
+          documents: Math.round(perfInit.Documents || 0),
+          jsEventListeners: Math.round(perfInit.JSEventListeners || 0)
+        },
+        afterAllTabsAndDemo: {
+          jsHeapUsedMB: afterHeapMB,
+          jsHeapTotalMB: round2((heapAfter.totalSize || 0) / 1048576),
+          nodes: Math.round(perfAfter.Nodes || 0),
+          documents: Math.round(perfAfter.Documents || 0),
+          jsEventListeners: Math.round(perfAfter.JSEventListeners || 0)
+        },
+        deltas: {
+          jsHeapUsedMB: round2(afterHeapMB - initHeapMB),
+          nodes: Math.round((perfAfter.Nodes || 0) - (perfInit.Nodes || 0)),
+          jsEventListeners: Math.round((perfAfter.JSEventListeners || 0) - (perfInit.JSEventListeners || 0))
+        }
+      }
+    };
+  } finally {
+    httpClient.get = origGet;
+    httpClient.post = origPost;
+    httpClient.request = origRequest;
+    cacheService.clear();
+    if (cdp) cdp.close();
+    if (chrome && !chrome.killed) {
+      try { chrome.kill(); } catch (_) {}
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    } catch (_) {}
   }
 }
 
@@ -1049,6 +1859,9 @@ async function main() {
   let frontendMicrobenchmarks;
   let browserCDP;
   let phaseF;
+  let memoryNode;
+  let dataHandlingReal;
+  let browserAxes;
 
   try {
     console.log('[Benchmark] Phase C: Measuring BYMA degraded flow...');
@@ -1065,6 +1878,15 @@ async function main() {
 
     console.log('[Benchmark] Phase F: Measuring 4,037 catalog, SWR, heavy payload HIT & comparador filter...');
     phaseF = await measurePhaseF(baseUrl, cacheService);
+
+    console.log('[Benchmark] Phase G: Measuring Node.js server memory snapshots (--expose-gc)...');
+    memoryNode = await measureNodeMemory();
+
+    console.log('[Benchmark] Phase H: Measuring real data-handling paths (bcraCatalogService, cache MISS, ESM modules)...');
+    dataHandlingReal = await measureDataHandlingReal(baseUrl, cacheService);
+
+    console.log('[Benchmark] Phase I: Measuring deterministic Chrome CDP 4-axis suite (ESM, render, longTasks, heap)...');
+    browserAxes = await measureBrowserAxes(baseUrl, cacheService);
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
@@ -1072,7 +1894,7 @@ async function main() {
   }
 
   const output = {
-    schemaVersion: '1.0.0',
+    schemaVersion: '1.1.0',
     capturedAt: new Date().toISOString(),
     phase: args.compare ? 'post_change' : 'baseline',
     environment: {
@@ -1088,7 +1910,12 @@ async function main() {
       staticRevalidation,
       frontendMicrobenchmarks,
       browserCDP,
-      phaseF
+      phaseF,
+      initialEsm: browserAxes.initialEsm,
+      renderPerf: browserAxes.renderPerf,
+      dataHandlingReal,
+      memoryNode,
+      memoryBrowser: browserAxes.memoryBrowser
     }
   };
 
